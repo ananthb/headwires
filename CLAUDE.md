@@ -6,14 +6,23 @@ than silently reconciling.
 
 ## What this is
 
-An opinionated OpenWrt distribution. One **HEAD** (controller, external
-hardware) manages many **WIREs** (managed units). The fabric forms itself over
-wired trunks and a 4-address wireless backhaul tree. There is no on-device UI
-and no per-device configuration.
+An opinionated OpenWrt distribution. One **HEAD** (controller — external
+hardware or a capable WIRE, singly or clustered) manages many **WIREs**
+(managed units); a **BLDR** (image builder service, hosted by default,
+self-hostable) builds the stateless images. The fabric forms itself over wired
+trunks and a 4-address wireless backhaul tree. There is no on-device UI and no
+per-device configuration.
+
+The end result must be approachable by a complete beginner: meaningful
+decisions are made convincingly in the design, not deferred to the operator
+(§1). If a change surfaces a choice a beginner cannot answer, the choice is
+wrong, not the beginner. Power-user features are welcome and held to the same
+bar — hard to misuse, never a prerequisite for the simple path. The escape
+hatch for people who want more is the code itself, not a config option.
 
 Caps are a prose convention only. Identifiers, paths and package names stay
 lowercase: `wire_id`, `wires.signed`, `head_endpoint`, `/etc/headwire/`,
-`headwire-agent`, `headwires-feed`.
+`headwire-agent`, `headwires-feed`, `bldr`.
 
 **"WIRE" always means a unit, never a cable.** Physical links are written "wired
 link", "wired uplink", "wired trunk". This matters in code comments and log
@@ -21,28 +30,43 @@ strings as much as in prose.
 
 ## Repo layout
 
+**This is a monorepo (§3).** Everything lives here, builds here, deploys from
+here. No sibling repos, nothing versioned independently. A change spanning the
+WIRE and the HEAD is one commit — if you find yourself wanting a compatibility
+shim between two things in this tree, you have misread the layout.
+
 ```
 headwires/
-  doc/design.md            the spec, section-numbered; cite §N in commits
-  feed/                     OpenWrt package feed
+  doc/design.md             the spec, section-numbered; cite §N in commits
+  flake.nix                 every toolchain; `nix develop .#head` / `.#device`
+  feed/                     OpenWrt package feed — the on-device half
     headwire-safety/        C + sh — commit-confirm watchdog, boot counter
     headwire-fabric/        C — announcements, port roles, uplink election, DPP glue
     headwire-agent/         C — Noise transport, ubus proxy
+    headwire-wifi/          C — hostapd/wpa_supplicant glue, backhaul vifs
     headwire-base/          meta-package, uci-defaults, sysupgrade.conf
-  head/                     Go — the HEAD
+  head/                     Go — the controller
     cmd/head/
-    internal/{gateway,intent,render,rf,upgrade,asu,store,ca}
+    internal/{gateway,intent,render,rf,upgrade,asu,store,ca,raft}
     ui/
+  bldr/                     Go — image builder service; deployable standalone
   test/
     harness/                PDU + managed-switch control for hardware CI
     scenarios/              failure injection, see design §10
+  deploy/                   container images, service units, release automation
 ```
 
 On-device code is C against libubox/libubus/libuci. Do not introduce Go or Rust
 on the device side without raising it first — §2 supports arbitrarily small
 hardware and binary size is a live constraint.
 
-The HEAD is Go, single static binary, embedded UI, SQLite in WAL mode.
+The HEAD is Go, single static binary, embedded UI, SQLite in WAL mode. It may
+run on external hardware or on a capable WIRE, alone or as a Raft cluster
+(§7.3, §7.4). `bldr/` is the one component that also deploys standalone,
+because a hosted instance serves many sites — that is a deployment property,
+not a development one, and it still builds from this tree. The BLDR speaks the
+ASU build API, stateless subset only (§3): no `defaults`, no site input, no
+device input.
 
 ## Hard invariants
 
@@ -78,12 +102,21 @@ If a change would violate one, stop and raise it rather than working around it.
    `gateway_eligible` and `parent_eligible` (§2.2) gate election into roles.
    Never gate on resources anywhere else.
 
+8. **Images are stateless and private keys are generated on the device.** The
+   builder is a pure function of `(release, target, profile, package_set)` — no
+   site input, no device input, no `defaults` fragment (§3). Both private keys a
+   WIRE holds, its Noise static *and* its DPP network access key, are generated
+   at first boot and never leave; only public keys go up for signature. If a
+   change would put device state into a build request, it is reintroducing the
+   per-WIRE image this design deliberately removed.
+
 ## Conventions
 
 - Commits reference the spec section: `fabric: quarantine before bridging (§5.3)`.
 - When implementation reveals the design is wrong, **update `doc/design.md` in
-  the same commit** and add a line to its decision log. The doc has been wrong
-  before and the log records those reversals deliberately.
+  the same commit**. The doc states the current design only — no "an earlier
+  revision did X", no decision log, no strikethroughs. History and reversals
+  live in git; write commit messages good enough to carry them.
 - Timers, intervals and thresholds come from the spec. Do not invent them; if one
   is missing, flag it.
 - Log strings and metric names use the spec's vocabulary exactly.
@@ -97,18 +130,26 @@ hot-standby session survival. Several later sections depend on these.
 If code needs one of these answered, say so and stop. Do not implement around an
 assumption and leave it unmarked.
 
-## Where to start
+## Where things stand
 
-Phase 1 is `headwire-safety`, before the transport and before any fabric work.
-This is deliberate: every later phase pushes configs that can sever access to a
-device, and without rollback each mistake is a site visit.
+Phase 1 (`headwire-safety`) is written: config store with the atomic symlink
+swap, 90 s commit-confirm, persistent boot counter, one-way ubus confirm, and
+both failure-injection fixtures. It compiles clean against host libubox/ubus in
+`nix develop .#device`, and has **never been built in a buildroot or run on
+hardware**. That is the next thing worth doing to it.
 
-1. Config directory layout: `running/`, `lastgood/`, `candidate/` under
-   `/etc/headwire/config/`.
-2. Apply sequence with the 90 s procd confirm timer (§6.4).
-3. Persistent boot counter with the 3-strike and 5-strike thresholds.
-4. A deliberately broken config as a test fixture — one that severs management,
-   one that reboot-loops.
+Phase 0 is written: feed skeleton with `headwire-base` complete and the other
+packages as declared skeletons, plus `head/internal/asu` and the HCL generator.
+`go build ./...` and `go vet ./...` pass; nothing has been run against a real
+ASU server.
 
-Phase 0 work (feed skeleton, self-hosted ASU, HCL generator) can proceed in
-parallel; it has no dependency on the above.
+Not started: `builder/`, `deploy/`, the transport, and everything in §5.
+
+Phase 1 before Phase 2 was deliberate and the reason still applies to whatever
+comes next: every later phase pushes configs that can sever access to a device,
+and the watchdog is what makes each mistake cost 90 seconds instead of a drive.
+
+Two things must be right from Phase 2 even though clustering lands at Phase 7
+(§11): the bootstrap blob carries `head_endpoints` and `head_statics` as lists,
+and the agent dials every endpoint it has rather than the first that answers.
+Both are free now and expensive once there is a fleet.

@@ -15,15 +15,17 @@ import (
 
 // CacheKey identifies a built image.
 //
-// §3 gives the key as (profile, package_set_hash, release). That is not
-// sufficient and the extra term here is deliberate: §5.11 bakes each WIRE's DPP
-// connector and network access key into its image at build time, so two WIREs
-// sharing a profile, package set and release still need *different* images. A
-// key that ignored the defaults fragment would serve one WIRE the image built
-// for another, complete with that WIRE's connector.
+// The key is the whole request, because §3 makes the image a pure function of
+// it. Nothing site- or device-specific is in scope, so a key computed here
+// matches one computed by an unrelated operator on the other side of the world
+// asking for the same profile and release — which is the entire argument for a
+// shared builder.
 //
-// The target is included for the same reason a profile alone is ambiguous:
-// profile names are only unique within a target.
+// An earlier revision added a defaults_hash term to keep per-WIRE images from
+// colliding. Per-WIRE images no longer exist; see the reversal in §3.
+//
+// The target is included because a profile name alone is ambiguous: profile
+// names are only unique within a target.
 func CacheKey(req BuildRequest) string {
 	pkgs := append([]string(nil), req.Packages...)
 	sort.Strings(pkgs)
@@ -31,7 +33,7 @@ func CacheKey(req BuildRequest) string {
 	h := sha256.New()
 	// Length-prefixed rather than delimiter-joined, so a package name
 	// containing the delimiter cannot collide with a different package set.
-	for _, s := range []string{req.Version, req.Target, req.Profile, req.Defaults} {
+	for _, s := range []string{req.Version, req.Target, req.Profile} {
 		fmt.Fprintf(h, "%d:%s", len(s), s)
 	}
 	for _, p := range pkgs {

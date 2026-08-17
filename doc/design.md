@@ -30,6 +30,8 @@ currently holds the WAN uplink (§5.9). Different things, never interchangeable.
 - Zero per-device configuration. WIREs are interchangeable and disposable.
 - Fabric formation is autonomous and works with the HEAD offline.
 - Wired-first, with wireless backhaul as an explicit opt-in extension.
+- The HEAD runs anywhere from an x86 box to a capable router, singly or as a
+  replicated cluster, with no difference visible to a WIRE.
 
 **Non-goals**
 
@@ -37,6 +39,17 @@ currently holds the WAN uplink (§5.9). Different things, never interchangeable.
 - Kernel patches or a forked OpenWrt tree.
 - Tunable knobs. If two behaviours are defensible, pick one and ship it.
 - Multipath L2 mesh. The wireless topology is a tree; this is deliberate.
+
+**Who this is for.** Everyone, which is a design constraint and not a slogan.
+The project makes meaningful decisions convincingly so the result is seamless:
+a beginner plugs things in and they work, and nothing asks them a question they
+are not equipped to answer. The backhaul SSID is derived, not named (§5.4);
+adoption is approve-a-fingerprint, not fill-a-form; roles are elected, not
+assigned. Power users get power — clustering, self-hosted builders, strict
+adoption — but every such feature holds the same bar: hard to misuse,
+impossible to half-configure, and never a prerequisite for the simple path.
+Anyone who wants more than that has the code, and the code is the intended
+surface for it.
 
 **Deliberate limits**
 
@@ -53,16 +66,16 @@ currently holds the WAN uplink (§5.9). Different things, never interchangeable.
 **No resource gates.** If an image builds and the device boots, it is supported.
 How well it runs is the operator's problem, and the forums'.
 
-One correction to the reasoning, because it changes what has to be built: the
-base install is **net heavier** than a stock OpenWrt AP, not lighter. Dropping
-luci and uhttpd saves a few MB of flash and very little RAM, since uhttpd only
-forks on request. Against that we add full `wpad` rather than `wpad-basic`,
-concurrent hostapd *and* wpa_supplicant on the backhaul radio, dnsmasq and
-odhcpd and fw4 on every WIRE, plus mstpd, lldpd, usteer, and the agent. Removing
-the web UI does not buy headroom; it buys flash and a smaller attack surface.
+Be clear-eyed about what that costs: the base install is **net heavier** than a
+stock OpenWrt AP, not lighter. Dropping luci and uhttpd saves a few MB of flash
+and very little RAM, since uhttpd only forks on request. Against that we add
+full `wpad` rather than `wpad-basic`, concurrent hostapd *and* wpa_supplicant
+on the backhaul radio, dnsmasq and odhcpd and fw4 on every WIRE, plus mstpd,
+lldpd, usteer, and the agent. Removing the web UI does not buy headroom; it
+buys flash and a smaller attack surface.
 
 So supporting small devices is not free — it is a feature that has to be
-engineered. Three mechanisms replace the policy that used to do this work.
+engineered. Three mechanisms do that work.
 
 ### 2.1 The line that does get held
 
@@ -95,6 +108,12 @@ ineligible WIRE is simply never chosen, with no separate enforcement path.
 The thresholds are opinionated and not configurable. A WIRE can always be
 *told* to take a role by explicit operator config; it will just never be
 *elected* into one.
+
+**Hosting a HEAD is not on this table**, and there is no `head_eligible` flag.
+Nothing elects a HEAD — an operator places it (§7.3), and the eligibility
+machinery exists specifically to keep *elections* from landing on weak
+hardware. A device capable of hosting one is a published measurement (§2.5),
+not a gate, which is the same distinction §2 draws everywhere else.
 
 ### 2.3 Graceful degradation
 
@@ -130,6 +149,11 @@ That gives people the number they need to make their own call, which is what the
 "let the forums sort it out" position actually requires to work. A list with no
 data behind it just moves the question to the forums without answering it.
 
+The list also carries whether a profile can host a HEAD (§7.3). Same treatment:
+published, not enforced. Someone who wants to run the control plane on a device
+this says is marginal is welcome to find out, and the number in front of them is
+what makes that an informed choice rather than a surprise.
+
 The wireless backhaul uses 4-address AP/STA rather than 802.11s, so there is no
 mesh-point or SAE-mesh driver requirement, and no radio capability floor: parent
 selection already scores on negotiated PHY rate (§5.4), so a weak radio produces
@@ -140,11 +164,39 @@ handles it.
 
 ## 3. Build and release
 
-No fork. A package feed plus a self-hosted Attended Sysupgrade server building
-against upstream release branches.
+No fork. A package feed plus an Attended Sysupgrade builder running against
+upstream release branches.
+
+**One repository.** Everything lives here, builds from here, and deploys from
+here — the on-device feed, the HEAD, the image builder service, the test
+harness, and the deployment tooling. There are no sibling repositories and no
+component versioned independently of the others.
 
 ```
-headwires-feed/
+headwires/
+  doc/design.md   this document
+  feed/           OpenWrt package feed — the on-device half
+  head/           Go — the controller
+  bldr/           Go — the image builder service (§3, deployable standalone)
+  test/           harness and failure-injection scenarios
+  deploy/         container images, service units, release automation
+  flake.nix       every toolchain the above needs
+```
+
+The reasoning is the same one that makes the design coherent at all: a change
+that spans the WIRE and the HEAD is one change. §5.10's link authentication is
+a C daemon and a Go key registry agreeing on a wire format; §6.4's watchdog is a
+C daemon and a Go push path agreeing on when a config is confirmed. Splitting
+those across repositories turns every such change into a version negotiation
+between two things that ship together anyway, and the compatibility matrix that
+follows is pure cost — nobody runs a mixed pair on purpose.
+
+The BLDR is the one component that also runs standalone, since a hosted
+instance serves many sites at once. It is still built and released from here;
+deployable separately is not the same as developed separately.
+
+```
+feed/
   headwire-base/      meta-package, uci-defaults, sysupgrade.conf
   headwire-safety/    commit-confirm watchdog, boot counter — its own package
   headwire-agent/     C, libubox/libubus — Noise transport, ubus proxy
@@ -152,12 +204,11 @@ headwires-feed/
   headwire-wifi/      hostapd/wpa_supplicant glue, backhaul vif management
 ```
 
-An earlier revision of this list folded the safety kernel into
-`headwire-agent`. That was wrong and is the reason it is called out here: §6.4
-requires the watchdog to be independent of the transport, and a config that
-severs the tunnel must still roll back. Sharing a package invites sharing a
-process, and sharing a process means the watchdog dies with the thing it is
-supposed to recover from. It is built first, before the transport exists.
+`headwire-safety` is its own package and shares nothing with the agent. §6.4
+requires the watchdog to be independent of the transport, since a config that
+severs the tunnel must still roll back; a shared package invites a shared
+process, and a shared process means the watchdog dies with the thing it exists
+to recover from. It is built first, before the transport exists.
 
 **Image contents.** Standard OpenWrt plus the feed, minus luci, uhttpd, and the
 rpcd HTTP transport. Add `wpad-openssl` (needed for 802.11r, SAE on client
@@ -175,18 +226,65 @@ gateway software whether or not it is currently a gateway. There is no
 start, not a reflash. This is what makes WIREs genuinely interchangeable and is
 the main argument for shipping dnsmasq everywhere (§5.9).
 
-**ASU integration.** The HEAD is the image builder. Device profile plus
-package set plus a `uci-defaults` fragment carrying the bootstrap blob goes in;
-a flashable image comes out. Cache by
-`(release, target, profile, package_set_hash, defaults_hash)`.
+**The builder is a separate service: the BLDR.** The HEAD holds build
+*policy* — profile, package set, release, the cache — and drives a BLDR over
+HTTP. It does not contain one. ImageBuilder wants serious CPU, several
+gigabytes of scratch and per-target tarballs in the hundreds of megabytes,
+which is far above the bar for running a control plane (§7.3) and would put a
+router-hosted HEAD out of reach on its own.
 
-An earlier revision of this key omitted `defaults_hash`, which was wrong.
-§5.11 bakes each WIRE's DPP connector and network access key into its image at
-build time — that is the whole point of the build being the out-of-band
-channel — so two WIREs sharing a profile, package set and release still need
-different images. Caching without the defaults term would have served one WIRE
-the image built for another, connector included. `target` is in the key for a
-duller reason: profile names are only unique within a target.
+There is **a hosted BLDR, used by default**, and it is open source so that
+anyone can run their own. Air-gapped sites, sites that will not send build
+requests off-network, and anyone who simply prefers to own the thing point the
+HEAD at their own instance and nothing else changes. Default to the shared one
+because image builds are overwhelmingly identical across users — the same
+profiles, the same package set, the same release — and a shared cache is worth
+far more than a private one that starts cold.
+
+The BLDR speaks the ASU build API — `POST /api/v1/build`, poll
+`GET /api/v1/build/{request_hash}`, fetch from `/store/` — restricted to the
+stateless subset above. One protocol means the HEAD's client is a single code
+path whether it is pointed at the hosted BLDR, a self-hosted one, or plain
+upstream ASU in a pinch.
+
+**Images are stateless.** The builder is a pure function of
+`(release, target, profile, package_set)` and nothing else. No site data, no
+device data, no secrets, no `defaults` fragment. Two operators on opposite sides
+of the world asking for the same profile and release get byte-identical images,
+so the cache key *is* the request and a hit is the overwhelmingly common case.
+The service holds no state between requests and can be scaled, restarted or
+thrown away at will.
+
+**No private key is ever built into an image, because none needs to travel.**
+The WIRE generates its X25519 static at first boot and never lets it leave. It
+generates its **DPP network access key the same way**, and the HEAD signs a
+connector over the public half — which is how DPP is designed to work: the
+enrollee owns its key, the configurator signs a binding for it. Only public keys
+go up for signature.
+
+**Everything the device needs to know is public, and arrives as a seed.**
+`site_id`, `head_endpoints`, `head_statics`, `head_verify`, `mgmt_vlan` — none
+of it is secret. It reaches a device two ways:
+
+1. **Over the fabric at adoption.** The WIRE is cabled to an adopted neighbour,
+   lands pending, is approved by fingerprint, and the seed arrives over that
+   session. This is the normal path and it covers every device at a site after
+   the first.
+2. **In the sysupgrade config archive**, when the HEAD re-images a WIRE it has
+   already adopted. Stock OpenWrt mechanism, no image surgery.
+
+**Adoption is trust on first contact, in both directions.** The operator
+approves the WIRE by matching its key fingerprint against the device label; the
+WIRE takes the `head_verify` key it is handed over its pending session. Neither
+side had prior knowledge of the other, and the operator's confirmation is what
+substitutes for it. The exposure is what it sounds like: someone who controls a
+trunk port and goes unnoticed in the pending list can adopt a WIRE to
+themselves. `strict` adoption policy (§5.11) narrows the window by requiring an
+operator to arm the port first.
+
+The first device at a site has no adopted neighbour to be cabled to, so it is
+seeded by hand — the operator writes `bootstrap.json` and restarts the agent.
+Once one WIRE is adopted, every subsequent one comes up through route 1.
 
 **Bootstrap blob** — the only device-local persistent state, preserved across
 sysupgrade via `sysupgrade.conf`:
@@ -194,31 +292,41 @@ sysupgrade via `sysupgrade.conf`:
 ```
 /etc/headwire/bootstrap.json
   site_id
-  head_endpoint
-  head_static            X25519 public key, pinned — no TOFU on first contact
-  head_verify            Ed25519 public key, verifies signed WIRE lists
-  backhaul_ssid          hidden; absent when meshing is off
+  head_endpoints         every member of the founding cluster; one is normal
+  head_statics           X25519 public keys; the agent will talk to no others
+  head_verify            Ed25519 public key, verifies signed WIRE and HEAD lists
   mgmt_vlan
 
 /etc/headwire/identity/
   static.key             X25519 private, generated at first boot, never leaves
   static.pub             registered at adoption
-  dpp_connector          DPP connector, signed by the HEAD's configurator key
-  dpp_netaccesskey       this WIRE's DPP network access private key
-  dpp_csign              HEAD's configurator signing public key
+  dpp_netaccesskey       DPP network access private, generated at first boot,
+                         never leaves — same rule, same reason
+  dpp_netaccesskey.pub   submitted for signing at adoption
+  dpp_connector          JWS over the above, signed by the HEAD at approval
+  dpp_csign              HEAD's configurator signing public key, from the seed
 
 /etc/headwire/wires.signed   authorised WIREs, Ed25519-signed by the HEAD
+/etc/headwire/heads.signed   HEAD cluster membership, same signature (§7.4)
 ```
 
-**There are no shared secrets.** `site_id` is a plaintext discriminator (§5.2),
-`backhaul_ssid` is hidden but not secret, and every credential is per-WIRE: its
-own X25519 static for Noise, its own DPP network access key and connector for
-the backhaul BSS. Nothing in the design is a password that two WIREs both know.
-Compromising one WIRE yields that WIRE's credentials and nothing else.
+The bootstrap blob is the seed. It holds nothing secret and pins the *founding*
+cluster; `heads.signed` supersedes it as membership changes, so a HEAD added two
+years later needs no reflash and no bootstrap edit — the same property
+`wires.signed` gives on the other side.
 
-The one thing this does *not* cover is client SSID passphrases. Those are user
-data — they are meant to be shared, that is what they are for — and they sit
-outside the infrastructure trust model entirely.
+Both private keys are generated on the device and neither is in any image, any
+build request, or any backup. The only thing that leaves is a public key going
+up for signature.
+
+**Every WIRE credential is that WIRE's alone.** `site_id` is a plaintext
+discriminator (§5.2), and each WIRE holds its own X25519 static and its own DPP
+network access key. Compromising one WIRE yields that WIRE's credentials and
+nothing else.
+
+Two things sit outside that. Client SSID passphrases are user data — meant to be
+shared, that is what they are for — and are not part of the infrastructure trust
+model. And a HEAD cluster shares one signing key across its members (§7.4).
 
 `wire_id` is the first 6 bytes of `BLAKE2s(static.pub)`, not a MAC. Identity is
 bound to key material rather than to something spoofable, and the HEAD
@@ -227,10 +335,9 @@ enrolled.
 
 No X.509 anywhere. These devices have no battery-backed RTC, and certificate
 validity checking needs a correct clock, which needs NTP, which needs a network,
-which needs authentication — a genuine deadlock whose every workaround is
-trust-on-first-use wearing a PKI costume. Raw keys have no expiry, no clock
-dependency, and no chain to validate. A spare WIRE in a cupboard for eighteen
-months still joins.
+which needs authentication — a genuine deadlock. Raw keys have no expiry, no
+clock dependency, and no chain to validate. A spare WIRE in a cupboard for
+eighteen months still joins.
 
 Everything else is re-pushed by the HEAD after upgrade. There is no
 config to migrate.
@@ -328,34 +435,27 @@ struct hw_announce {
 `lldpd` still runs, but for operator-facing neighbour visibility, not for
 fabric decisions.
 
-**Announcements are unauthenticated, deliberately.** An earlier revision carried
-an HMAC keyed by a site-wide secret. It was removed because it did not work:
-announcements ride in a **beacon IE**, broadcast in clear to anyone within
-range, so the HMAC was observable and replayable verbatim by any attacker who
-could scan. Making it replay-resistant needs a nonce or timestamp, and these
-devices have no RTC and no shared counter — so the fix costs real machinery to
-restore a property that was never there.
+**Announcements are unauthenticated, deliberately.** They ride in a **beacon
+IE**, broadcast in clear to anyone within range, so any signature over them is
+observable and replayable verbatim by anyone who can scan. Making one
+replay-resistant needs a nonce or a timestamp, and these devices have no RTC and
+no shared counter. There is no cheap authentication to be had at this layer, and
+a mechanism shaped like authentication that does not authenticate is worse than
+none — someone will eventually rely on it.
 
-It was also the last site-wide shared secret outside the RF layer: unrotatable
-without partitioning the fabric mid-rotation, leaked by any single WIRE
-compromise, and — worst — shaped exactly like authentication, which someone
-would eventually mistake it for.
-
-What replaces it:
+Three things carry the weight instead:
 
 - **`site_id` in plaintext.** Discards other sites sharing a broadcast domain,
-  which was the only thing the HMAC reliably achieved.
+  which is all a site-scoped check can honestly do.
 - **Per-port handshake rate limiting**, one attempt per 2 s with exponential
-  backoff on failure. This is what actually prevents announcement spam from
-  triggering X25519 storms — relevant now that arbitrarily weak CPUs are
-  supported (§2).
+  backoff on failure. This is what prevents announcement spam from triggering
+  X25519 storms, which matters because arbitrarily weak CPUs are supported (§2).
 - **Negative cache.** A static key that fails authorisation is not retried for
   15 minutes.
 
-Authentication was never this layer's job. It belongs to the Noise handshake in
+Authentication is not this layer's job. It belongs to the Noise handshake in
 §5.10, which runs before any port is bridged and which no amount of forged
-announcement traffic can substitute for. Removing the HMAC makes that boundary
-legible instead of blurring it across two mechanisms.
+announcement traffic can substitute for.
 
 Nothing in this payload is trusted. An announcement is a *hint* that a peer may
 be present and worth handshaking; it is never evidence that one is ours.
@@ -388,6 +488,14 @@ UniFi-shaped: a hidden backhaul SSID per participating WIRE, and downstream
 WIREs associate to it as 4-address stations. The topology is a tree by
 construction, so there is no loop for a mesh routing protocol to arbitrate and
 no BPDU-carrying problem to solve.
+
+**The backhaul SSID is not configurable and never shown.** It is derived:
+`hw-` followed by the first 12 hex characters of `BLAKE2s(site_id)`. Every WIRE
+computes the same name from the seed it already holds, no operator ever types
+it, and no UI displays it. It is infrastructure in the same sense as a bridge
+name — the SSID exists because 802.11 requires one, distinguishes co-located
+sites because it is derived from `site_id`, and is hidden because clients have
+no business seeing it. There is nothing to choose, so nothing is choosable.
 
 Both vifs live on the backhaul radio: `bh-ap` (hostapd, hidden, DPP key
 management) and `bh-sta` (wpa_supplicant, 4-addr). On a three-radio device the backhaul radio is
@@ -584,11 +692,10 @@ be loud, not inferred later from client complaints.
 
 ### 5.10 Fabric link authentication
 
-Before §5.10 the wireless backhaul was authenticated by a site-wide PSK and wired
-trunks were authenticated by nothing — announcement frames are unauthenticated
-hints (§5.2), and prove nothing about the data path. Anyone plugging into a
-trunk port got every site VLAN. This closes that asymmetry, and treats both
-transports identically.
+Announcement frames are unauthenticated hints (§5.2) and prove nothing about the
+data path, so every fabric link — wired trunk and wireless backhaul alike — is
+authenticated the same way before it carries anything. One mechanism, both
+transports.
 
 **Handshake: `Noise_XX_25519_ChaChaPoly_BLAKE2s`**, run over the same ethertype
 `0x8899` framing on the quarantined port, before any bridge membership exists.
@@ -720,7 +827,8 @@ correlate of the incident that motivated the revocation.
 
 Wired adoption falls out of §5.10 with no separate enrollment protocol:
 
-1. New WIRE boots, generates its X25519 static, begins announcing.
+1. New WIRE boots, generates its X25519 static *and its DPP network access key*
+   (§3), begins announcing.
 2. Adopted neighbour handshakes, finds the key unknown, bridges **mgmt VLAN
    only**, and reports the pending WIRE — key fingerprint, `wire_id`, observed
    port — to the HEAD over its own session.
@@ -737,32 +845,37 @@ and keep nothing else on it. Sites wanting more can set adoption policy to
 the port from the HEAD first. Default is `open`, because it preserves
 zero-touch and the residual exposure is small.
 
-**Wireless adoption.** The connector is baked in at image build, so a WIRE
-arrives already able to associate to the backhaul BSS. There is no credential to
-pre-propagate and no ordering constraint — the HEAD signs the connector offline
-with its configurator key, and every existing AP will validate it on sight.
+**Once adopted, a WIRE goes anywhere.** Approval is when the HEAD signs a
+connector over the network access public key the device generated for itself,
+and `identity/` survives sysupgrade (§3), so a WIRE adopted over a cable can be
+unplugged and re-sited anywhere in the backhaul tree. Association, Noise
+handshake, config — all of it works from then on with no cable and no reflash.
+This is the ordinary lifecycle, and it needs no credential pre-propagated and no
+build-time step.
 
-Power-on is therefore zero-touch through the same funnel as the wired flow: the
-WIRE associates via DPP Network Introduction, runs the Noise handshake, lands in
-**pending** because its X25519 static is unknown, and waits for approval.
+**A never-cabled WIRE is the exception.** Images are stateless (§3), so a unit
+that has never been on the fabric holds no connector, cannot associate, and
+cannot be reached over the air to be given one. First contact is one of:
 
-**The image build is the out-of-band channel.** DPP normally bootstraps by
-scanning a QR code on the device label, but that label carries the *vendor's*
-key, which is meaningless once the device is reflashed. Since the HEAD builds
-the image, it can generate the connector and network access key itself and embed
-them — which is strictly better than a QR scan, because it needs no physical
-access and no camera.
+- **A cable, once.** §1 is wired-first; this costs one patch lead at
+  commissioning and nothing afterwards.
+- **Over-the-air DPP**, below, bootstrapped by QR code or PKEX, for sites that
+  cannot cable a unit even once.
 
-The trust split is preserved and is worth being explicit about: the connector
-grants RF access only. A unit stolen in transit can associate and reach the mgmt
-VLAN; it cannot join the fabric, because nobody approved its identity key.
+A useful side effect of images carrying nothing: a unit stolen in transit
+arrives with no credentials at all, not even RF association.
 
-**Over-the-air DPP stays available** for the case the baked connector cannot
-cover: re-adopting a WIRE to a different HEAD without reflashing. Here the HEAD
-runs as DPP **Controller** and WIREs act as **Relays**, tunnelling DPP frames
-from the enrollee over their existing sessions — the Controller/Relay split
-added in DPP R2 maps onto the HEAD/WIRE split exactly. Bootstrapping is by QR
-code or PKEX. This is a second-phase capability, not needed for first light.
+**Over-the-air DPP** covers both the never-cabled case and re-adopting a WIRE to
+a different HEAD without reflashing. The HEAD runs as DPP **Controller** and
+WIREs act as **Relays**, tunnelling DPP frames from the enrollee over their
+existing sessions — the Controller/Relay split added in DPP R2 maps onto the
+HEAD/WIRE split exactly. Bootstrapping is by QR code or PKEX.
+
+PKEX uses a code both sides know. It is bounded — the code authorises one
+bootstrap exchange, not fabric membership, and the WIRE still lands **pending**
+until its identity key is approved — but QR is the better default where someone
+is physically present anyway, since the enrollee's own bootstrapping key is what
+gets scanned and nothing is shared.
 
 ---
 
@@ -777,9 +890,10 @@ implementation in the image and one identity system, not two.
 - **Device dials out.** The HEAD may be remote or behind NAT, and a
   dialling device works from anywhere on the fabric. The session is
   bidirectional once established, so the HEAD can still issue requests.
-- **HEAD static key is pinned in the bootstrap blob**, so the device
-  authenticates the HEAD on first contact. No trust-on-first-use in either
-  direction.
+- **The agent talks only to HEAD keys it holds** — from the seed at adoption,
+  then from `heads.signed` as membership changes. With a cluster (§7.4) the
+  device holds one session per member and treats them identically; it has no
+  notion of which one is leader and never acquires one.
 - Device presents its static; HEAD checks it against the adopted set.
 - 25 s keepalive for liveness and NAT binding; rekey hourly; reconnect with
   exponential backoff capped at 60 s.
@@ -801,8 +915,7 @@ where size is tighter.
 `ubus` multiplexed over the Noise session. No custom RPC protocol at all.
 
 A small C daemon proxies the ubus socket over the established session. Because
-the device dials out, there is **no inbound listener anywhere on the WIRE** —
-strictly better than the WireGuard arrangement it replaces, which required one.
+the device dials out, there is **no inbound listener anywhere on the WIRE**.
 
 **Subscribe, don't poll.** `ubus subscribe` on `network.interface`, `hostapd.*`,
 and the fabric daemon's own object gives event-driven link, station, and
@@ -886,8 +999,20 @@ disconnect:
 
 ## 7. HEAD
 
-Single static Go binary, embedded UI, SQLite in WAL mode. Runs on external
-hardware — x86 box, Pi, container.
+Single static Go binary, embedded UI, SQLite in WAL mode.
+
+**Where it runs.** x86 box, Pi, NAS, container — or a router with resources to
+spare. A GL.iNet MT6000 or a Mikrotik with a container runtime is comfortably
+above the line.
+
+"Can it run a container runtime" is the proxy used for *enough resources*,
+because it happens to bundle the right things: about a gigabyte of RAM, a real
+writable filesystem, and storage that is not raw NOR flash. It is a proxy, not
+a requirement. The HEAD is a single static binary and does not run *in* a
+container unless someone wants it to — containers are a supported deployment
+strategy, not the mechanism. Judging a router by its container support and then
+not using containers on it is deliberate: the capability is a convenient
+shorthand for a hardware class, and nothing more.
 
 | Subsystem | Responsibility |
 |---|---|
@@ -895,7 +1020,8 @@ hardware — x86 box, Pi, container.
 | Key registry | WIRE static keys, adoption approval, `wires.signed` issuance and signing |
 | Intent store | Sites, SSIDs, VLANs, zones, port profiles — generation-numbered |
 | Renderer | Intent → complete UCI file set per WIRE |
-| ASU proxy | Image builds, cached by profile and package set |
+| ASU proxy | Image builds, cached by profile, package set and defaults |
+| Consensus | Raft membership, leader election, intent replication (§7.4) |
 | RF planner | Channel and power assignment |
 | Upgrade orchestrator | Topology-ordered waves |
 | Telemetry | Event ingest, drift detection, alerting |
@@ -955,6 +1081,130 @@ Note the backhaul is *not* on this list: DPP connectors are validated by
 signature, so backhaul AP config is O(1) and does not regenerate on membership
 change at all (§5.10). Only client-facing roaming state scales quadratically.
 
+### 7.3 The HEAD on a WIRE
+
+A capable router can be both a WIRE and a HEAD. This is not a special mode and
+needs no separate image — the HEAD binary runs alongside the agent on a device
+that is otherwise an ordinary managed unit.
+
+It looks circular and is not, for one reason: **the fabric already forms with
+the HEAD unreachable**. Port roles, uplink election, the claim protocol, parent
+selection and link authentication are all local, so a HEAD living inside the
+fabric it manages depends on nothing that depends on it. Every argument for
+that property was made before this deployment existed; this is the case that
+collects the dividend.
+
+The interesting failure is self-inflicted: the HEAD pushes a config to the WIRE
+hosting it and severs its own reachability. §6.4 handles it without knowing
+anything special is going on. No confirm arrives — it cannot, the HEAD just cut
+its own path — the 90 s window expires, `lastgood` is restored, and the HEAD
+comes back. A co-hosted HEAD is if anything *better* protected than a remote
+one, because the config that breaks it and the watchdog that reverts it are on
+the same device.
+
+**What a router-hosted HEAD cannot do is build images**, which is why §3 makes
+the builder a separate, stateless service driven over HTTP. On an x86 HEAD the
+builder is often the same host and the separation is invisible; on an MT6000 it
+is structural. Images are stateless and seeds travel over the fabric or the
+sysupgrade archive (§3), so the HEAD's whole build path is fetching a cached
+image — nothing about it strains the hardware class §7.3 is about.
+
+Two consequences worth stating rather than discovering:
+
+- **Flash wear.** SQLite in WAL mode plus a Raft log (§7.4) on eMMC is a
+  different proposition from the same thing on an SSD. Intent changes are rare
+  and telemetry is deliberately not replicated, so the write rate should be
+  low — but "should be" is doing work there, and §12 carries it.
+- **OOM ordering.** §2.4 orders the kills on a WIRE. A co-hosted HEAD is a
+  large resident process on that same WIRE and has to take its place in that
+  order, below `headwire-safety` and below the fabric daemon. A device that
+  OOM-kills its own fabric to keep a management UI alive has the priorities
+  exactly backwards.
+
+### 7.4 More than one HEAD
+
+One HEAD is the common deployment and stays first-class. Beyond that, HEADs
+form a **Raft cluster**: one leader takes writes, the rest replicate, and
+leadership moves on failure without anyone being told.
+
+**Cluster sizes are 1, 3 or 5.** Even sizes are refused rather than discouraged:
+four nodes tolerate the same single failure three do, while adding a node that
+can fail. This is not a tunable — there is no defensible fourth value.
+
+**`hashicorp/raft`**, with `raft-boltdb` for the log and stable store. Consul
+and etcd both came up; both are *services*, and bundling either would mean
+running a second daemon in-process with its own RPC stack and dependency tree,
+which is not a single static binary in any sense that matters. What is actually
+wanted from them is the consensus library underneath — Consul's, in this case.
+`etcd-io/raft` is an equally sound core but supplies only the protocol, leaving
+transport, snapshotting and membership to be written here. `hashicorp/raft`
+brings all three. The pattern of a SQLite state machine behind it is
+well-travelled; rqlite is exactly this shape.
+
+This is the HEAD's first external dependency of any weight, which is worth
+noticing given how hard §3 works to keep the device side thin. The asymmetry is
+intentional: the HEAD runs on hardware chosen for having resources, and the
+constraint that governs the WIRE does not govern it.
+
+**What is replicated, and what is emphatically not:**
+
+| State | Replicated | Why |
+|---|---|---|
+| Intent — sites, SSIDs, VLANs, zones, port profiles | Yes | The durable, decision-shaped state; generation-numbered already |
+| Key registry, adoption approvals, `wires.signed` version | Yes | Authorisation must not depend on which HEAD an operator happened to reach |
+| RF plan | Yes | Site-wide by construction; two HEADs planning independently would fight |
+| Telemetry, events, drift history | **No** | Volume, and it does not need agreement |
+| Image cache | **No** | Reproducible from the cache key; replicating built images is absurd |
+
+Pushing telemetry through Raft would turn a consensus log into an event
+firehose, and consensus is the wrong tool for data nobody needs to agree about.
+Instead: **every WIRE holds a session to every HEAD.** Sessions are cheap, the
+device dials out already (§6.1), and three sessions per WIRE at a few hundred
+WIREs is nothing. Each HEAD therefore ingests the full event stream directly and
+holds complete telemetry locally, with no replication and nothing lost when
+leadership moves.
+
+**WIREs know nothing about any of this.** No leader discovery, no redirect
+handling, no Raft awareness on the device — the agent dials the endpoints it
+has and answers whoever asks. Only the leader issues config pushes; the others
+hold their sessions open and listen. A WIRE cannot tell a leadership change
+happened, which is the point: §4 keeps the device dumb, and consensus is exactly
+the kind of thing that leaks into a client if you let it.
+
+**Reads and writes.** Writes — intent changes, adoption approvals, RF plans —
+forward to the leader and return once committed. Reads split: replicated state
+is served locally by whichever HEAD the operator is talking to, so the UI works
+on any node; telemetry is local anyway. The staleness on a follower is bounded
+by Raft apply latency and is invisible at human timescales. Anything needing
+read-your-writes reads from the leader.
+
+**Quorum loss is not an outage.** Lose the majority and writes stop: no intent
+changes, no adoptions, no RF re-plans. Networking is untouched, WIREs run their
+last-applied config indefinitely, the fabric re-forms without any HEAD at all,
+and telemetry keeps arriving at every surviving node. This is the same
+degradation §7's availability note already promised, arrived at from a different
+direction — a HEAD cluster that cannot agree is exactly as harmful as no HEAD,
+which is to say barely.
+
+**Cluster identity.** Each HEAD has its own X25519 static for Noise sessions;
+nothing about that is shared. Membership reaches WIREs as **`heads.signed`** — a
+monotonically versioned list of `(head_id, static.pub, endpoint)`, Ed25519
+signed, rejected below the version already held. That is deliberately the same
+machinery as `wires.signed` (§5.10): it carries no secrets, so any WIRE can
+relay it, and adding or removing a HEAD propagates across the fabric even while
+part of the cluster is down.
+
+The Ed25519 signing key behind both lists is **cluster-scoped and held by every
+member**, established at cluster formation and replicated through Raft. This is
+deliberate, and it is consistent with §3's per-WIRE credential rule: that rule
+exists because a secret two WIREs share means one compromised WIRE compromises
+the fabric and cannot be rotated without partitioning it. A key every HEAD
+holds grants a HEAD nothing it did not already have — HEADs render all config
+and approve all adoptions, so compromising one is already total — and the
+cluster can rotate it by consensus without partitioning anything. Per-HEAD
+signing keys would make list validation a chain rather than a signature check,
+and chains want revocation, which wants a clock these devices do not have (§3).
+
 ---
 
 ## 8. Upgrades
@@ -970,6 +1220,19 @@ Never the whole fabric at once, and never a parent before its children.
 
 Config is not preserved — only the bootstrap blob, via `sysupgrade.conf`. The
 HEAD re-pushes everything once the WIRE reconnects.
+
+**Upgrading the HEAD cluster** follows the same rule for the same reason: never
+all at once. Followers first, one at a time, each rejoining and catching up
+before the next is taken. The leader goes last and steps down first, so
+leadership moves on a schedule rather than on a timeout. A three-node cluster
+therefore keeps quorum throughout, and an upgrade that breaks a node is caught
+while the other two still form a majority.
+
+A HEAD co-hosted on a WIRE (§7.3) is upgraded as a WIRE — it is in a wave like
+any other, and the wave ordering already puts the gateway last. Where the HEAD
+sits in that order is a scheduling question the orchestrator has to answer
+explicitly rather than inherit, since the node running the orchestrator going
+down mid-run is a distinctive way to lose a run.
 
 ---
 
@@ -1055,10 +1318,21 @@ recovery time, RSTP topology change count during a run, upgrade wave duration.
 | 4 | Wireless backhaul: AP/STA vifs, parent selection, hot standby, claim protocol |
 | 5 | RF planner, 802.11r key distribution, usteer |
 | 6 | Upgrade orchestration, telemetry, alerting |
-| 7 | Device matrix expansion, hardware CI |
+| 7 | HEAD clustering: Raft, `heads.signed`, leader-forwarded writes (§7.4) |
+| 8 | Device matrix expansion, hardware CI |
 
 Phase 1 before Phase 2 is deliberate. The watchdog is what makes remote
 iteration on everything else non-destructive.
+
+Clustering lands late, and not because it is optional. Everything before it
+assumes a store the HEAD writes to directly, and retrofitting consensus under a
+store is much easier than retrofitting it under a store *and* the assumptions
+its callers grew. The two things that must be right from Phase 2 are cheap: the
+bootstrap blob carries `head_endpoints` and `head_statics` as lists from the
+first release, and the agent dials every endpoint it has rather than the first
+one that answers. Both are trivial before there is a fleet and neither is
+trivial after — a WIRE in a cupboard for eighteen months has to be able to join
+a cluster that did not exist when its image was built.
 
 ---
 
@@ -1077,8 +1351,8 @@ iteration on everything else non-destructive.
 - **Announcement interval cost.** 1 s on wired is free. Confirm the beacon IE
   adds no measurable airtime at typical beacon intervals.
 - **procd OOM score support.** Confirm the parameter name and that procd
-  actually applies `oom_score_adj` per service — §2.4 depends on it, and it is
-  the mechanism that replaced the RAM floor.
+  actually applies `oom_score_adj` per service — §2.4's entire kill ordering
+  rests on it.
 - **Behaviour of the smallest device that boots.** Take the least capable
   profile that builds, run it as a leaf AP under client load, and observe what
   the OOM ordering does in practice. This is now a supported configuration, so
@@ -1089,26 +1363,23 @@ iteration on everything else non-destructive.
 - **Hot-standby Noise session survival.** §5.4's sub-100 ms failover now assumes
   the standby link holds a live Noise session while unbridged. Confirm the
   heartbeat keeps it alive and that bridge-add triggers no re-handshake.
-- **DPP in OpenWrt's wpad.** *Resolved from source, not hardware.* An earlier
-  revision of this list asserted DPP needed OpenSSL or wolfSSL and not mbedTLS.
-  That was wrong in both halves. In OpenWrt's hostapd Makefile, `CONFIG_DPP` and
-  `CONFIG_DPP2` are set only under `LOCAL_VARIANT=full`, and there only for the
-  **openssl** and **mbedtls** backends — the wolfssl `full` block omits DPP
-  entirely. So `wpad-wolfssl` is disqualified, `wpad-mbedtls` is viable, and the
-  real constraint is `full`: no `basic`, `mini`, `mesh` or `p2p` variant has DPP,
-  which rules out the stock `wpad-basic-mbedtls`. `CONFIG_DPP3` is set nowhere.
-  What remains unverified is whether mbedtls' EC backend covers DPP's curve
-  operations at *runtime* — compiled-in is not working. Until that is measured,
+- **mbedtls EC coverage for DPP at runtime.** In OpenWrt's hostapd Makefile,
+  `CONFIG_DPP` and `CONFIG_DPP2` are set only for the `full` variant, and there
+  only for the **openssl** and **mbedtls** backends — wolfssl's `full` build
+  omits DPP, and no `basic`/`mini`/`mesh`/`p2p` variant has it, which rules out
+  the stock `wpad-basic-mbedtls`. `CONFIG_DPP3` is set nowhere. That much is
+  from source; what needs hardware is whether mbedtls' EC backend covers DPP's
+  curve operations at runtime — compiled-in is not working. Until measured,
   build against `wpad-openssl` and treat `wpad-mbedtls` as the size optimisation
   to try afterwards.
-- **UCI can express the backhaul BSS.** *Resolved from source.* Config
-  generation moved out of the hostapd package into `wifi-scripts`
-  (`package/network/config/wifi-scripts/files/lib/netifd/hostapd.sh`), which
+- **UCI expresses the backhaul BSS.** *Resolved from source.* OpenWrt's config
+  generation (`package/network/config/wifi-scripts/files/lib/netifd/hostapd.sh`)
   handles `encryption 'dpp'` → `wpa_key_mgmt=DPP` and emits `dpp_connector`,
   `dpp_csign` and `dpp_netaccesskey` into both the AP's bss config and the
   supplicant's network block. No feed patch is needed to generate §5.10's config
-  on either end. Note the separate `option dpp` boolean, which appends DPP
-  *alongside* another AKM — a mixed-mode BSS, and not what this design wants.
+  on either end. Use `encryption 'dpp'`, not the separate `option dpp` boolean —
+  the boolean appends DPP *alongside* another AKM, a mixed-mode BSS this design
+  does not want.
 - **`wds_sta` with no bridge at all.** §5.10 requires the backhaul AP to set
   neither `bridge` nor `wds_bridge`, which leaves `hostapd_set_wds_sta()`
   passing a NULL bridge to the driver. Confirm nl80211 creates the per-STA
@@ -1128,55 +1399,33 @@ iteration on everything else non-destructive.
      crypto-controlled devices means this wants the real target silicon, not
      whatever is on the bench.
   3. *All three together*, only once 1 and 2 pass.
-- **Backhaul SSID is fixed at image build.** The SSID travels in the DPP
-  configuration object and the connector is baked into the image (§5.11), so
-  changing the backhaul SSID is a reflash of every WIRE. This is a consequence
-  rather than an assumption, but it was not stated anywhere and it should be
-  agreed rather than discovered.
 - **DPP Network Introduction timing.** Measure the PMK derivation cost on the
   weakest target; it is EC work on every association, and a re-parenting storm
   after a gateway failure will run many at once.
 - **Noise library size and maintenance.** Measure `noise-c` versus Monocypher
   plus a hand-written state machine in the built image, and assess upstream
   maintenance status before committing.
+- **Write volume of a co-hosted HEAD on eMMC.** §7.3 puts SQLite in WAL mode
+  and a Raft log on router storage. Intent changes are rare and telemetry is not
+  replicated, so the rate *should* be low — measure it over a week of normal
+  operation on an MT6000 before trusting that. Flash wear is the failure that
+  shows up in year three, not week one.
+- **`hashicorp/raft` in the HEAD binary.** Measure the size it adds. Not a
+  device constraint, but §7 claims a single static binary and it is worth
+  knowing what consensus costs before that claim gets load-bearing.
+- **Three Noise sessions on the weakest WIRE.** §7.4 has every WIRE holding a
+  session per HEAD, with 25 s keepalives and hourly rekeys on each. On a 32 MB
+  device running a five-node cluster that is five sessions, and the memory and
+  wakeup cost needs measuring rather than assuming.
+- **Session survival across leader change.** §7.4 claims a WIRE cannot tell
+  leadership moved. Confirm no session is dropped, no reconnect happens, and no
+  config push is lost mid-flight when the leader steps down.
+- **A co-hosted HEAD under §2.4's OOM ordering.** The HEAD is a large resident
+  process on a device whose OOM order was designed without it. Confirm it sits
+  below `headwire-safety` and the fabric daemon in practice and not merely in
+  the configuration.
 - **Gateway promotion time.** End-to-end from WAN loss on the old root to
   clients holding usable leases from the new one. Determines whether
   `dhcp-authoritative` plus short leases is sufficient or lease replication has
   to become load-bearing.
 
----
-
-## Appendix: decision log
-
-| Decision | Rationale |
-|---|---|
-| No OpenWrt fork; ASU + feed | Device breadth is inherited, not maintained |
-| No resource gates at all | If it builds and boots, it ships; the forums own the rest |
-| Role eligibility instead | Self-inflicted degradation is fine; becoming load-bearing while weak is not |
-| Explicit OOM ordering | Replaces the RAM floor with a defined failure order rather than a random one |
-| dnsmasq on every WIRE | Gateway becomes a runtime role, not an image variant |
-| DHCP bound to elected root | Shipping a DHCP server everywhere makes rogue DHCP a live risk |
-| WAN designation explicit | Inferring WAN from a lease promotes a WIRE plugged into the office LAN |
-| Wired: trunk + RSTP | Preserves DSA and flow offload |
-| Wireless: 4-addr AP/STA tree | Tree by construction; no loop to arbitrate |
-| Rejected: batman-adv | Software netdev defeats offload; multipath not needed for a tree |
-| Rejected: 802.11s + RSTP | One bridge port hides N peerings; STP cannot see the topology it must fix |
-| Thin agent, brains in HEAD | Except the safety kernel, which cannot depend on the tunnel |
-| Noise_XX, one stack for links and management | Same code authenticates a cable and the HEAD session |
-| Raw X25519 keys, no X.509 | No RTC, so cert validity needs a clock that needs the network that needs auth |
-| Authenticate links, don't encrypt them | MACsec forces every frame to the CPU and kills DSA offload |
-| Signed peer list, gossiped by version | Revocation must propagate with the HEAD down |
-| No `site_key`; announcements unauthenticated | An HMAC broadcast in a beacon is replayable, so it secured nothing |
-| DPP for the backhaul BSS | Removes the last shared secret without adding a distribution problem |
-| DPP connectors, not per-WIRE SAE | Signature validation makes backhaul AP config O(1) instead of O(N) |
-| Connectors issued without expiry | No RTC; revocation lives in the Noise layer where it needs no clock |
-| Connector baked at image build | The HEAD builds images, so the build *is* the out-of-band channel |
-| Image cache key includes the defaults fragment | The connector is baked per WIRE, so the image is per WIRE, not per profile |
-| Safety is its own package, not part of the agent | A shared package invites a shared process, and the watchdog must outlive the transport |
-| `running`/`lastgood`/`candidate` are symlinks | A three-way directory rename has no atomic form; a power cut mid-swap must not leave no config |
-| Confirm is one-way; absence rolls back | The watchdog cannot depend on the transport it exists to recover from |
-| Bridge membership never delegated to hostapd | `wds_sta` auto-bridges at association, before the handshake that authorises it |
-| Backhaul AP is not a bridge port | Per-STA netdevs are bridged individually; a shared quarantine bridge would connect unenrolled peers |
-| `wpad-openssl` for first light | DPP is `full`-variant only; wolfssl has none, mbedtls is unproven at runtime |
-| Uplink from path cost, not carrier | Carrier up with no path is a real and silent failure |
-| Meshing default off | Silent wireless fallback is the failure mode being designed against |

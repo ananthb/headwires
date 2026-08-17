@@ -19,17 +19,22 @@ import (
 
 // BuildRequest is the subset of ASU's POST /api/v1/build body this uses. The
 // field names are from the server's published OpenAPI schema.
+//
+// Note what is absent: ASU accepts a `defaults` fragment, and this deliberately
+// does not carry one. §3 makes images stateless — a pure function of release,
+// target, profile and package set — so that every operator asking for the same
+// profile gets the same bytes and the cache key is the request. Site and device
+// state reaches a WIRE as a seed, and both of its private keys are generated on
+// the device and never travel.
+//
+// The field is left out rather than left empty on purpose. An unused struct
+// field is an invitation; a missing one makes "just pass the connector through
+// to the builder" a compile error instead of a code review.
 type BuildRequest struct {
 	Version  string   `json:"version"`
 	Target   string   `json:"target"`
 	Profile  string   `json:"profile"`
 	Packages []string `json:"packages,omitempty"`
-
-	// Defaults is a shell fragment installed as /etc/uci-defaults and run on
-	// first boot. This is how the bootstrap blob reaches the device, and per
-	// §5.11 also how the DPP connector does — which is what makes the image
-	// per-WIRE rather than per-profile. See CacheKey.
-	Defaults string `json:"defaults,omitempty"`
 }
 
 // Image is one artefact of a completed build.

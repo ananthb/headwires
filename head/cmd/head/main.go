@@ -110,7 +110,6 @@ func runBuild(ctx context.Context, args []string) error {
 	target := fs.String("target", "", "target, e.g. ath79/generic")
 	profile := fs.String("profile", "", "device profile")
 	packages := fs.String("packages", "headwire-base", "comma-separated package set")
-	defaults := fs.String("defaults", "", "uci-defaults fragment to embed (file)")
 	cacheDir := fs.String("cache", "", "image cache directory")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -123,19 +122,13 @@ func runBuild(ctx context.Context, args []string) error {
 		return fmt.Errorf("-cache is required")
 	}
 
+	// No per-site or per-device input: the image is stateless (§3), and
+	// seeding happens locally after the build.
 	req := asu.BuildRequest{
 		Version:  *version,
 		Target:   *target,
 		Profile:  *profile,
 		Packages: splitPackages(*packages),
-	}
-
-	if *defaults != "" {
-		raw, err := os.ReadFile(*defaults)
-		if err != nil {
-			return fmt.Errorf("read defaults fragment: %w", err)
-		}
-		req.Defaults = string(raw)
 	}
 
 	path, err := asu.New(*server).BuildCached(ctx, asu.NewCache(*cacheDir), req)
