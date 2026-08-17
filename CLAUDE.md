@@ -141,7 +141,13 @@ packages as declared skeletons, plus `head/internal/asu` and the HCL generator.
 `go build ./...` and `go vet ./...` pass; nothing has been run against a real
 ASU server.
 
-Not started: `builder/`, `deploy/`, the transport, and everything in §5.
+The intent store and renderer are written and tested: `internal/intent`
+(SQLite WAL, append-only generations, rollback-as-new-generation) and
+`internal/render` (deterministic UCI file sets per §6.3's tarball layout,
+runtime state never rendered). `head render` exercises the path from a JSON
+intent file. Rendered output has never been applied to a real device.
+
+Not started: `deploy/`, the transport, and everything in §5.
 
 Phase 1 before Phase 2 was deliberate and the reason still applies to whatever
 comes next: every later phase pushes configs that can sever access to a device,

@@ -659,7 +659,14 @@ demote:    reverse, in reverse order — DHCP off first
 ```
 
 Both rulesets are pre-staged on every WIRE so promotion needs no HEAD
-round-trip.
+round-trip: the rendered set carries `gateway/dhcp` and `gateway/firewall`
+alongside the live config (§6.3), and `headwire-apply` stages them under
+`/etc/headwire/gateway/`.
+
+Pool shape is fixed, not configurable: hosts `.100` through `.249` of each
+VLAN's subnet, 1 h leases. The gateway addresses itself at each subnet's first
+host, applied by the promote script — gateway is a role, and roles are not
+rendered.
 
 **Lease state across failover.** The new gateway does not have the old one's
 lease file, which risks duplicate allocation. Three mitigations, in order of
@@ -922,6 +929,23 @@ The HEAD renders complete `/etc/config/*` file contents and ships a
 tarball. The device swaps atomically. No merging, no diffing, no per-device
 state worth preserving — wholesale replacement is only safe because of the
 watchdog below, and it is much simpler than incremental UCI transactions.
+
+Tarball layout:
+
+```
+config/          → /etc/config, wholesale
+gateway/         → /etc/headwire/gateway, the pre-staged rulesets (§5.9)
+manifest.json    generation number, wire_id, per-file sha256
+```
+
+The manifest is what §9's drift detection compares: rendering is
+deterministic — same intent, same WIRE, same hardware, same bytes — so config
+drift is a hash mismatch, not a diff.
+
+Rendered config carries only operator decisions and the anchors runtime state
+attaches to. Bridge port membership, uplink choice, gateway role and backhaul
+vifs never appear in it; those are the fabric daemon's, because they must keep
+working with the HEAD unreachable.
 
 ### 6.4 Commit-confirm watchdog
 

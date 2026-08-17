@@ -37,6 +37,22 @@ for src in "$RUNNING"/config/*; do
 	}
 done
 
+# Pre-stage the gateway rulesets (design section 5.9): both variants ship in
+# every generation so promotion needs no HEAD round-trip. Replaced wholesale,
+# same rule as /etc/config.
+GATEWAY_DST=/etc/headwire/gateway
+rm -rf "$GATEWAY_DST"
+if [ -d "$RUNNING/gateway" ]; then
+	mkdir -p "$GATEWAY_DST"
+	for src in "$RUNNING"/gateway/*; do
+		[ -f "$src" ] || continue
+		cp "$src" "$GATEWAY_DST/$(basename "$src")" || {
+			echo "headwire-apply: copy of $src failed" >&2
+			exit 1
+		}
+	done
+fi
+
 sync
 
 # reload_config walks the procd triggers for whatever changed. It is the only
