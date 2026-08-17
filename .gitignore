@@ -3,5 +3,5 @@ result
 result-*
 .direnv/
 
-# out-of-tree cmake builds
-build/
+# out-of-tree cmake builds, repo root only — bldr/internal/build is source
+/build/

@@ -1,7 +1,7 @@
 // Package hcl generates the hardware compatibility list (design §2.5).
 //
-// The list is published, not enforced. For every profile it attempts an ASU
-// build and records the outcome; for devices in the CI rig it carries measured
+// The list is published, not enforced. For every profile it attempts a
+// BLDR build and records the outcome; for devices in the CI rig it carries measured
 // free RAM after boot under the Headwire base, and it accepts community figures
 // for the rest. Nothing here filters, excludes, or gates — §2 supports any
 // device that builds and boots, and the forums own the rest. A generator that
@@ -18,7 +18,7 @@ import (
 	"sort"
 	"time"
 
-	"github.com/headwires/head/internal/asu"
+	"github.com/headwires/head/internal/bldr"
 )
 
 // Profile is one device the list covers.
@@ -29,7 +29,7 @@ type Profile struct {
 	Model   string `json:"model,omitempty"`
 }
 
-// BuildStatus is the outcome of the ASU build attempt.
+// BuildStatus is the outcome of the BLDR build attempt.
 type BuildStatus string
 
 const (
@@ -74,11 +74,11 @@ type Measurement struct {
 }
 
 type Generator struct {
-	Client   *asu.Client
+	Client   *bldr.Client
 	Version  string
 	Packages []string
 
-	// Concurrency bounds parallel build attempts. ASU queues server-side, so
+	// Concurrency bounds parallel build attempts. the BLDR queues server-side, so
 	// this is politeness toward a shared builder rather than a throughput
 	// knob.
 	Concurrency int
@@ -110,7 +110,7 @@ func (g *Generator) Generate(ctx context.Context, profiles []Profile, measured [
 		concurrency = 1
 	}
 
-	pkgHash := asu.PackageSetHash(g.Packages)
+	pkgHash := bldr.PackageSetHash(g.Packages)
 	entries := make([]Entry, len(profiles))
 	sem := make(chan struct{}, concurrency)
 	done := make(chan struct{})
@@ -154,7 +154,7 @@ func (g *Generator) attempt(ctx context.Context, p Profile, pkgHash string, m Me
 	// No Defaults here on purpose. The HCL asks whether a profile builds at
 	// all; a per-WIRE bootstrap fragment would make every row a cache miss
 	// and would not change the answer.
-	_, err := g.Client.Build(ctx, asu.BuildRequest{
+	_, err := g.Client.Build(ctx, bldr.BuildRequest{
 		Version:  g.Version,
 		Target:   p.Target,
 		Profile:  p.Profile,
@@ -168,7 +168,7 @@ func (g *Generator) attempt(ctx context.Context, p Profile, pkgHash string, m Me
 		e.Build = BuildUnknown
 		e.BuildError = "run cancelled before this profile was attempted"
 	default:
-		var be *asu.BuildError
+		var be *bldr.BuildError
 		if errors.As(err, &be) {
 			// The server built and refused. That is a fact about the
 			// device and belongs in the published list.
