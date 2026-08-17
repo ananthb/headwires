@@ -1,0 +1,49 @@
+#!/bin/sh
+#
+# headwire-apply — copy the running generation over /etc/config and reload.
+#
+# Called only by headwire-safety, never by the agent. Exit non-zero if the
+# reload fails; design section 6.4 step 6 turns that into a reboot, so the
+# status this returns is load-bearing rather than informational.
+
+RUNNING=/etc/headwire/config/running
+TARGET=/etc/config
+
+set -u
+
+[ -d "$RUNNING/config" ] || {
+	echo "headwire-apply: $RUNNING/config missing" >&2
+	exit 1
+}
+
+# Wholesale replacement, per design section 6.3 and invariant 4: the HEAD
+# renders the complete set, so a file absent from the generation is absent by
+# intent. Merging here would be the device-side diffing the design rules out.
+for existing in "$TARGET"/*; do
+	[ -f "$existing" ] || continue
+	name=$(basename "$existing")
+	[ -f "$RUNNING/config/$name" ] || rm -f "$existing"
+done
+
+# Only regular files directly in config/ are copied. The tarball is unpacked
+# into a fresh generation directory (store.c), and this is the second half of
+# that containment: anything the unpack created outside this shape is ignored
+# rather than installed.
+for src in "$RUNNING"/config/*; do
+	[ -f "$src" ] || continue
+	cp "$src" "$TARGET/$(basename "$src")" || {
+		echo "headwire-apply: copy of $src failed" >&2
+		exit 1
+	}
+done
+
+sync
+
+# reload_config walks the procd triggers for whatever changed. It is the only
+# thing here that can legitimately take a while.
+reload_config || {
+	echo "headwire-apply: reload_config failed" >&2
+	exit 1
+}
+
+exit 0

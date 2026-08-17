@@ -1,0 +1,30 @@
+# Fixture: a config that severs management without rebooting.
+#
+# Exercises design section 6.4 steps 4-6 and section 10's "corrupt config push
+# -> verify watchdog rollback". The device stays up and healthy by every local
+# measure; what it cannot do is reach the HEAD, so no confirm arrives and the
+# 90 s window has to expire on its own.
+#
+# This is the case the watchdog exists for, and the one no amount of local
+# health checking would catch: nothing here is malformed.
+
+config interface 'loopback'
+	option device 'lo'
+	option proto 'static'
+	option ipaddr '127.0.0.1'
+	option netmask '255.0.0.0'
+
+config device
+	option name 'br-fabric'
+	option type 'bridge'
+
+# The management interface comes up, gets an address, and is on a subnet with
+# no route to anything. Link state is up, the bridge is fine, uci is valid.
+config interface 'mgmt'
+	option device 'br-fabric'
+	option proto 'static'
+	option ipaddr '10.255.255.2'
+	option netmask '255.255.255.252'
+
+# No default route on purpose. The agent dials out (section 6.1), so removing
+# the route is enough to sever it without touching the agent's own config.

@@ -1,0 +1,19 @@
+# Paths preserved across sysupgrade (design §3).
+#
+# The bootstrap blob and the identity directory are the only device-local
+# persistent state there is. Everything else is re-pushed by the HEAD after
+# upgrade — there is no config to migrate, which is the whole point of the
+# HEAD rendering config wholesale (invariant 4).
+
+/etc/headwire/bootstrap.json
+/etc/headwire/identity
+/etc/headwire/wires.signed
+
+# Deliberately not preserved:
+#
+#   /etc/headwire/config/    HEAD re-pushes; a stale generation surviving an
+#                            upgrade is a config from a different firmware.
+#   /etc/headwire/bootcount  Counts boots of the running image. Carrying it
+#                            across an upgrade would let a pre-upgrade loop
+#                            trip the 3-strike revert on a fresh image that
+#                            has not failed at anything yet.

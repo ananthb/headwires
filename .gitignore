@@ -1,0 +1,7 @@
+# nix
+result
+result-*
+.direnv/
+
+# out-of-tree cmake builds
+build/

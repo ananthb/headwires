@@ -1,0 +1,32 @@
+#!/bin/sh
+#
+# headwire-base first-boot setup (design §3).
+#
+# Deliberately small. This runs on every WIRE regardless of profile or role, so
+# it contains only what is invariant across all of them. Anything site-shaped
+# arrives from the HEAD as a rendered config (invariant 4), and anything
+# per-device arrives in the ASU-injected bootstrap fragment.
+
+set -e
+
+# The identity directory holds this WIRE's X25519 private key, generated at
+# first boot by headwire-agent and never leaving the device (§3). Created here
+# with the right mode so the key is never briefly world-readable at the moment
+# it is written.
+mkdir -p /etc/headwire/identity
+chmod 0700 /etc/headwire/identity
+chmod 0755 /etc/headwire
+
+# Config generations are owned by headwire-safety (§6.4). Created here so the
+# watchdog does not have to decide what to do about a missing store on the one
+# boot where it matters most.
+mkdir -p /etc/headwire/config/gen
+chmod 0700 /etc/headwire/config
+
+# No inbound listener anywhere on the WIRE (§6.2). The agent dials out, so
+# rpcd's HTTP transport has nothing to serve and no reason to be listening.
+[ -f /etc/config/rpcd ] && uci -q delete rpcd.@rpcd[0].socket
+
+uci commit
+
+exit 0

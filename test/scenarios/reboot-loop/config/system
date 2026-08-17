@@ -1,0 +1,23 @@
+# Fixture: a config that reboots the device shortly after applying.
+#
+# Exercises design section 6.4's boot-loop recovery and section 10's
+# "reboot-loop config -> verify boot counter recovery". The distinction from
+# sever-management is the whole reason the boot counter exists: there, the
+# 90 s timer gets to expire and roll back. Here it never does, because the
+# device is gone before it fires, so recovery has to come from state that
+# survives a reboot rather than from a timer that does not.
+#
+# Expected: bootcount reaches 4 and lastgood is restored. If lastgood is also
+# bad, it reaches 6 and the bootstrap config is restored.
+#
+# NOTE: the reboot mechanism below is hardware-dependent and unverified — see
+# the caveat in ../README.md. What is under test is the counter, not this.
+
+config system
+	option hostname 'headwire-rebootloop'
+	option timezone 'UTC'
+
+	# procd opens /dev/watchdog and pets it on this interval. One second
+	# leaves no margin on a loaded boot, so the hardware watchdog fires
+	# before the system finishes coming up.
+	option watchdog_timeout '1'
