@@ -168,16 +168,15 @@ No fork. A package feed plus an Attended Sysupgrade builder running against
 upstream release branches.
 
 **One repository.** Everything lives here, builds from here, and deploys from
-here — the on-device feed, the HEAD, the image builder service, the test
-harness, and the deployment tooling. There are no sibling repositories and no
-component versioned independently of the others.
+here — the on-device feed, the HEAD, the test harness, and the deployment
+tooling. There are no sibling repositories and no component versioned
+independently of the others.
 
 ```
 headwires/
   doc/design.md   this document
   feed/           OpenWrt package feed — the on-device half
   head/           Go — the controller
-  bldr/           Go — the image builder service (§3, deployable standalone)
   test/           harness and failure-injection scenarios
   deploy/         container images, service units, release automation
   flake.nix       every toolchain the above needs
@@ -190,10 +189,6 @@ C daemon and a Go push path agreeing on when a config is confirmed. Splitting
 those across repositories turns every such change into a version negotiation
 between two things that ship together anyway, and the compatibility matrix that
 follows is pure cost — nobody runs a mixed pair on purpose.
-
-The BLDR is the one component that also runs standalone, since a hosted
-instance serves many sites at once. It is still built and released from here;
-deployable separately is not the same as developed separately.
 
 ```
 feed/
@@ -226,26 +221,25 @@ gateway software whether or not it is currently a gateway. There is no
 start, not a reflash. This is what makes WIREs genuinely interchangeable and is
 the main argument for shipping dnsmasq everywhere (§5.9).
 
-**The builder is a separate service: the BLDR.** The HEAD holds build
-*policy* — profile, package set, release, the cache — and drives a BLDR over
-HTTP. It does not contain one. ImageBuilder wants serious CPU, several
-gigabytes of scratch and per-target tarballs in the hundreds of megabytes,
-which is far above the bar for running a control plane (§7.3) and would put a
-router-hosted HEAD out of reach on its own.
+**The builder is ASU — upstream's, not ours.** The HEAD holds build *policy* —
+profile, package set, release, the cache — and drives an Attended Sysupgrade
+server over its API. It does not contain a builder, and this project does not
+write one: ASU already is the stateless image service described above, and
+reimplementing it would violate the same tenet as forking OpenWrt. ImageBuilder
+also wants serious CPU and gigabytes of scratch, far above the bar for running
+a control plane (§7.3).
 
-There is **a hosted BLDR, used by default**, and it is open source so that
-anyone can run their own. Air-gapped sites, sites that will not send build
-requests off-network, and anyone who simply prefers to own the thing point the
-HEAD at their own instance and nothing else changes. Default to the shared one
-because image builds are overwhelmingly identical across users — the same
-profiles, the same package set, the same release — and a shared cache is worth
-far more than a private one that starts cold.
+Which instance, in order of preference:
 
-The BLDR speaks the ASU build API — `POST /api/v1/build`, poll
-`GET /api/v1/build/{request_hash}`, fetch from `/store/` — restricted to the
-stateless subset above. One protocol means the HEAD's client is a single code
-path whether it is pointed at the hosted BLDR, a self-hosted one, or plain
-upstream ASU in a pinch.
+1. **Upstream's hosted ASU**, if headwires' usage is acceptable there — builds
+   are cached by request, and the request carries the headwires feed through
+   ASU's external-repository mechanism (§12 verifies the public instance
+   permits that).
+2. **A headwires-hosted ASU instance**, stood up for our users if the load
+   would tax upstream or the feed mechanism is not accepted publicly. Same
+   software, zero code of ours.
+3. **A self-hosted ASU**, for air-gapped sites and anyone who prefers to own
+   it. Point the HEAD at it; nothing else changes.
 
 **Images are stateless.** The builder is a pure function of
 `(release, target, profile, package_set)` and nothing else. No site data, no
@@ -1020,7 +1014,7 @@ shorthand for a hardware class, and nothing more.
 | Key registry | WIRE static keys, adoption approval, `wires.signed` issuance and signing |
 | Intent store | Sites, SSIDs, VLANs, zones, port profiles — generation-numbered |
 | Renderer | Intent → complete UCI file set per WIRE |
-| ASU proxy | Image builds, cached by profile, package set and defaults |
+| ASU client | Image builds via upstream ASU, cached by release, target, profile and package set |
 | Consensus | Raft membership, leader election, intent replication (§7.4) |
 | RF planner | Channel and power assignment |
 | Upgrade orchestrator | Topology-ordered waves |
@@ -1102,12 +1096,11 @@ comes back. A co-hosted HEAD is if anything *better* protected than a remote
 one, because the config that breaks it and the watchdog that reverts it are on
 the same device.
 
-**What a router-hosted HEAD cannot do is build images**, which is why §3 makes
-the builder a separate, stateless service driven over HTTP. On an x86 HEAD the
-builder is often the same host and the separation is invisible; on an MT6000 it
-is structural. Images are stateless and seeds travel over the fabric or the
-sysupgrade archive (§3), so the HEAD's whole build path is fetching a cached
-image — nothing about it strains the hardware class §7.3 is about.
+**What a router-hosted HEAD cannot do is build images**, and it never needs
+to: the builder is ASU, driven over HTTP (§3). Images are stateless and seeds
+travel over the fabric or the sysupgrade archive, so the HEAD's whole build
+path is requesting a cached image from a server that is elsewhere — nothing
+about it strains the hardware class §7.3 is about.
 
 Two consequences worth stating rather than discovering:
 
@@ -1311,7 +1304,7 @@ recovery time, RSTP topology change count during a run, upgrade wave duration.
 
 | Phase | Deliverable |
 |---|---|
-| 0 | Feed skeleton, self-hosted ASU, reference hardware selected, HCL generator (§2.5 — attempts an ASU build per profile and publishes the result alongside measured free RAM; a *published* hardware compatibility list, not a gate) |
+| 0 | Feed skeleton, ASU integration, reference hardware selected, HCL generator (§2.5 — attempts an ASU build per profile and publishes the result alongside measured free RAM; a *published* hardware compatibility list, not a gate) |
 | 1 | Watchdog and boot-counter recovery — **first**, so everything after is safe to iterate on |
 | 2 | Noise transport, ubus proxy, adoption, config push |
 | 3 | Wired fabric: announcement protocol, link authentication, port role detection, RSTP, VLANs |
@@ -1363,6 +1356,12 @@ a cluster that did not exist when its image was built.
 - **Hot-standby Noise session survival.** §5.4's sub-100 ms failover now assumes
   the standby link holds a live Noise session while unbridged. Confirm the
   heartbeat keeps it alive and that bridge-add triggers no re-handshake.
+- **The headwires feed through public ASU.** §3 prefers upstream's hosted ASU,
+  which requires its build requests to accept an external repository (the ASU
+  API carries `repositories` and `repository_keys` fields). Confirm the public
+  instance permits them, and how its cache keys a request that includes them.
+  If it does not, option 2 — a headwires-hosted ASU with the feed configured
+  server-side — is the fallback and needs no code either way.
 - **mbedtls EC coverage for DPP at runtime.** In OpenWrt's hostapd Makefile,
   `CONFIG_DPP` and `CONFIG_DPP2` are set only for the `full` variant, and there
   only for the **openssl** and **mbedtls** backends — wolfssl's `full` build

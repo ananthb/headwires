@@ -8,10 +8,10 @@ than silently reconciling.
 
 An opinionated OpenWrt distribution. One **HEAD** (controller — external
 hardware or a capable WIRE, singly or clustered) manages many **WIREs**
-(managed units); a **BLDR** (image builder service, hosted by default,
-self-hostable) builds the stateless images. The fabric forms itself over wired
-trunks and a 4-address wireless backhaul tree. There is no on-device UI and no
-per-device configuration.
+(managed units). Images are built by upstream **ASU** — hosted, ours, or
+self-hosted; there is no builder code in this repo and none should appear (§3).
+The fabric forms itself over wired trunks and a 4-address wireless backhaul
+tree. There is no on-device UI and no per-device configuration.
 
 The end result must be approachable by a complete beginner: meaningful
 decisions are made convincingly in the design, not deferred to the operator
@@ -22,7 +22,7 @@ hatch for people who want more is the code itself, not a config option.
 
 Caps are a prose convention only. Identifiers, paths and package names stay
 lowercase: `wire_id`, `wires.signed`, `head_endpoint`, `/etc/headwire/`,
-`headwire-agent`, `headwires-feed`, `bldr`.
+`headwire-agent`, `headwires-feed`.
 
 **"WIRE" always means a unit, never a cable.** Physical links are written "wired
 link", "wired uplink", "wired trunk". This matters in code comments and log
@@ -49,7 +49,6 @@ headwires/
     cmd/head/
     internal/{gateway,intent,render,rf,upgrade,asu,store,ca,raft}
     ui/
-  bldr/                     Go — image builder service; deployable standalone
   test/
     harness/                PDU + managed-switch control for hardware CI
     scenarios/              failure injection, see design §10
@@ -62,11 +61,10 @@ hardware and binary size is a live constraint.
 
 The HEAD is Go, single static binary, embedded UI, SQLite in WAL mode. It may
 run on external hardware or on a capable WIRE, alone or as a Raft cluster
-(§7.3, §7.4). `bldr/` is the one component that also deploys standalone,
-because a hosted instance serves many sites — that is a deployment property,
-not a development one, and it still builds from this tree. The BLDR speaks the
-ASU build API, stateless subset only (§3): no `defaults`, no site input, no
-device input.
+(§7.3, §7.4). Its ASU client sends only the stateless subset of the build
+API (§3): release, target, profile, packages. No `defaults`, no site input,
+no device input — and no builder implementation here, ever; that is upstream
+ASU's job.
 
 ## Hard invariants
 

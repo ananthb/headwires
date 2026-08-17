@@ -1,13 +1,13 @@
-// Package bldr is the HEAD's client for a BLDR, the image builder service
+// Package asu is the HEAD's client for an Attended Sysupgrade server
 // (design §3).
 //
-// The BLDR speaks the ASU build API restricted to its stateless subset, so
-// this client works identically against the hosted BLDR, a self-hosted one,
-// or plain upstream ASU. Device profile, package set and release go in; a
-// flashable image comes out. There is no fork and no local buildroot — the
-// BLDR wraps upstream ImageBuilder against release branches, which is what
-// makes device breadth something inherited rather than maintained.
-package bldr
+// The builder is upstream ASU, not something of ours: the hosted instance by
+// default, a self-hosted one for air-gapped sites or if our load would tax
+// upstream. This client sends only the stateless subset of the build API —
+// release, target, profile, package set — so images are a pure function of
+// the request and cache identically everywhere. Device state never enters a
+// build (§3).
+package asu
 
 import (
 	"bytes"
@@ -119,7 +119,7 @@ func (c *Client) Build(ctx context.Context, req BuildRequest) (*BuildResult, err
 	}
 
 	if res.result.RequestHash == "" {
-		return nil, fmt.Errorf("bldr accepted the build but returned no request_hash (status %d)", res.status)
+		return nil, fmt.Errorf("asu accepted the build but returned no request_hash (status %d)", res.status)
 	}
 
 	return c.poll(ctx, res.result.RequestHash)
@@ -181,7 +181,7 @@ func (c *Client) do(req *http.Request) (*response, error) {
 	case hres.StatusCode == http.StatusOK, hres.StatusCode == http.StatusAccepted:
 		return res, nil
 	case hres.StatusCode >= 500:
-		return nil, fmt.Errorf("bldr server error %d on %s: %s", hres.StatusCode, req.URL.Path, truncate(body))
+		return nil, fmt.Errorf("asu server error %d on %s: %s", hres.StatusCode, req.URL.Path, truncate(body))
 	default:
 		return nil, &BuildError{Status: hres.StatusCode, Detail: res.result.Detail, Body: truncate(body)}
 	}

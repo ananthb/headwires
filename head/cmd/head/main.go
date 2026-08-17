@@ -1,6 +1,6 @@
 // Command head is the Headwires controller (design §7).
 //
-// Phase 0 wires up the build path only: the BLDR client and the hardware
+// Phase 0 wires up the build path only: the ASU client and the hardware
 // compatibility list generator. The intent store, renderer, RF planner and UI
 // land in later phases.
 package main
@@ -15,7 +15,7 @@ import (
 	"strings"
 	"syscall"
 
-	"github.com/headwires/head/internal/bldr"
+	"github.com/headwires/head/internal/asu"
 	"github.com/headwires/head/internal/hcl"
 )
 
@@ -49,13 +49,13 @@ func usage() {
 	fmt.Fprint(os.Stderr, `head — Headwires controller
 
   head hcl    generate the hardware compatibility list (§2.5)
-  head build  build one image via a BLDR (§3)
+  head build  build one image via ASU (§3)
 `)
 }
 
 func runHCL(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("hcl", flag.ExitOnError)
-	server := fs.String("server", "", "BLDR base URL")
+	server := fs.String("server", "", "ASU base URL")
 	version := fs.String("version", "", "OpenWrt release to build against")
 	profiles := fs.String("profiles", "", "JSON file listing profiles to attempt")
 	measured := fs.String("measured", "", "JSON file of free-RAM measurements (optional)")
@@ -83,7 +83,7 @@ func runHCL(ctx context.Context, args []string) error {
 	}
 
 	g := &hcl.Generator{
-		Client:      bldr.New(*server),
+		Client:      asu.New(*server),
 		Version:     *version,
 		Packages:    splitPackages(*packages),
 		Concurrency: *parallel,
@@ -105,7 +105,7 @@ func runHCL(ctx context.Context, args []string) error {
 
 func runBuild(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("build", flag.ExitOnError)
-	server := fs.String("server", "", "BLDR base URL")
+	server := fs.String("server", "", "ASU base URL")
 	version := fs.String("version", "", "OpenWrt release to build against")
 	target := fs.String("target", "", "target, e.g. ath79/generic")
 	profile := fs.String("profile", "", "device profile")
@@ -124,14 +124,14 @@ func runBuild(ctx context.Context, args []string) error {
 
 	// No per-site or per-device input: the image is stateless (§3), and
 	// seeding happens locally after the build.
-	req := bldr.BuildRequest{
+	req := asu.BuildRequest{
 		Version:  *version,
 		Target:   *target,
 		Profile:  *profile,
 		Packages: splitPackages(*packages),
 	}
 
-	path, err := bldr.New(*server).BuildCached(ctx, bldr.NewCache(*cacheDir), req)
+	path, err := asu.New(*server).BuildCached(ctx, asu.NewCache(*cacheDir), req)
 	if err != nil {
 		return err
 	}
