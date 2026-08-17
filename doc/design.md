@@ -30,6 +30,11 @@ currently holds the WAN uplink (§5.9). Different things, never interchangeable.
 - Zero per-device configuration. WIREs are interchangeable and disposable.
 - Fabric formation is autonomous and works with the HEAD offline.
 - Wired-first, with wireless backhaul as an explicit opt-in extension.
+- IPv6-native: infrastructure addressing is derived ULA, client networks get
+  delegated global prefixes by default, and IPv4 is a compatibility layer
+  (§5.12). Nothing in the infrastructure depends on IPv4.
+- One flat LAN and a many-VLAN site are the same design; VLANs are additive,
+  not a mode switch (§5.12).
 - The HEAD runs anywhere from an x86 box to a capable router, singly or as a
   replicated cluster, with no difference visible to a WIRE.
 
@@ -644,18 +649,25 @@ small device is never *volunteered* into being the site's single point of
 failure. If no eligible WIRE has a WAN, that is reported as a site fault rather
 than silently resolved by promoting whatever is available.
 
-**DHCP runs iff you are the elected root**, per VLAN. Non-root WIREs run
-dnsmasq with `--no-dhcp-interface` on every fabric interface, DNS only. The
+**Address service runs iff you are the elected root**, per VLAN, all three
+families at once: DHCPv4 pools, RAs and DHCPv6 (with the delegated prefix when
+the WAN provides one, ULA always, §5.12). Non-root WIREs run dnsmasq with
+`--no-dhcp-interface` on every fabric interface, DNS only, RAs off. The
 transition is driven by the fabric daemon, not the HEAD, because failover
 must work with the tunnel down.
 
-Role switch is one script handling three things together, since a half-applied
+The management VLAN is not served at all — management addresses are derived,
+not leased (§5.12), so the management plane has no dependency on this
+machinery.
+
+Role switch is one script handling four things together, since a half-applied
 promotion is worse than either state:
 
 ```
-promote:   bring up WAN proto, load gateway fw4 ruleset (NAT + zones),
-           enable dnsmasq DHCP pools, set flags.serving_dhcp
-demote:    reverse, in reverse order — DHCP off first
+promote:   bring up WAN proto (v4 + DHCPv6-PD), load gateway fw4 ruleset
+           (NAT + zones), enable dnsmasq DHCP pools, enable RA/DHCPv6 per
+           VLAN, set flags.serving_dhcp
+demote:    reverse, in reverse order — address service off first
 ```
 
 Both rulesets are pre-staged on every WIRE so promotion needs no HEAD
@@ -663,10 +675,10 @@ round-trip: the rendered set carries `gateway/dhcp` and `gateway/firewall`
 alongside the live config (§6.3), and `headwire-apply` stages them under
 `/etc/headwire/gateway/`.
 
-Pool shape is fixed, not configurable: hosts `.100` through `.249` of each
-VLAN's subnet, 1 h leases. The gateway addresses itself at each subnet's first
-host, applied by the promote script — gateway is a role, and roles are not
-rendered.
+Pool shape is fixed, not configurable: DHCPv4 serves hosts `.100` through
+`.249` of each VLAN's IPv4 subnet, 1 h leases. The gateway addresses itself at
+each subnet's first host and `<vlan-ula>::1`, applied by the promote script —
+gateway is a role, and roles are not rendered.
 
 **Lease state across failover.** The new gateway does not have the old one's
 lease file, which risks duplicate allocation. Three mitigations, in order of
@@ -877,6 +889,49 @@ bootstrap exchange, not fabric membership, and the WIRE still lands **pending**
 until its identity key is approved — but QR is the better default where someone
 is physically present anyway, since the enrollee's own bootstrapping key is what
 gets scanned and nothing is shared.
+
+### 5.12 Addressing
+
+Headwires is **IPv6-native**. Infrastructure addressing is ULA, derived rather
+than configured; client networks are dual-stack with global IPv6 from upstream
+prefix delegation; IPv4 is a compatibility layer for clients, and the
+infrastructure itself never depends on it.
+
+**The site ULA prefix is derived from `site_id`.** RFC 4193 wants a
+pseudorandom 40-bit global ID — a domain-separated `BLAKE2s` over `site_id`
+is exactly that (same derivation discipline as the backhaul SSID, §5.4),
+giving `fdXX:XXXX:XXXX::/48`. Every WIRE computes it from the seed, nothing
+configures it, and two sites sharing a broadcast domain derive different
+prefixes. Each VLAN's ULA subnet is `<site-prefix>:<vlan-id>::/64`.
+
+**Management addressing needs no protocol at all.** A WIRE's management
+address is `<site-prefix>:<mgmt-vlan>::<wire_id>/64` — the 48-bit `wire_id` is
+the interface identifier. Fully deterministic: no DHCP on the management VLAN,
+no pool, no lease state, no dependency on the root election for a WIRE to be
+reachable, and the HEAD can compute any WIRE's address from the peer list
+alone. The management VLAN carries no IPv4.
+
+**Client networks get three address families, in order of authority:**
+
+- **Global IPv6 via prefix delegation**, on by default. The gateway requests a
+  prefix on its WAN (DHCPv6-PD), subdivides per VLAN, and the elected root
+  serves RAs and DHCPv6 per VLAN — role-gated exactly like DHCPv4 (§5.9).
+- **ULA**, always present, from the derived /48. Local traffic and DNS keep
+  working when the upstream — and its delegated prefix — is down.
+- **IPv4** for compatibility: each VLAN's subnet defaults to
+  `10.x.y.0/24` with `x.y` derived from `BLAKE2s(site_id ‖ vlan-id)`, and
+  intent may override it where a site must interoperate with existing
+  numbering. Derived defaults collide with nothing on-site by construction;
+  cross-site collisions do not matter because sites are separate L2 domains.
+
+**VLANs are optional.** A site with no declared VLANs is a valid site: one
+implicit `lan` network (VLAN 1 internally — an implementation detail the
+operator never sees), all access ports untagged into it, SSIDs bound to it,
+one zone with internet access. Declaring a first VLAN later is additive, not a
+migration. The management VLAN exists in both shapes and is invisible in both.
+Creating a network is: name it, done — subnetting, addressing and firewalling
+all follow from derivation and defaults, and every derived value can be read
+back but none of them ask to be chosen.
 
 ---
 
@@ -1386,6 +1441,16 @@ a cluster that did not exist when its image was built.
   instance permits them, and how its cache keys a request that includes them.
   If it does not, option 2 — a headwires-hosted ASU with the feed configured
   server-side — is the fallback and needs no code either way.
+- **NDP and RA across the 4-addr backhaul.** IPv6 leans on multicast —
+  neighbour solicitation, router advertisement — and the backhaul converts
+  multicast to unicast (§5.1). Confirm ND, DAD and RAs traverse a bridged
+  4-addr link correctly under `multicast_to_unicast`, on real silicon; §5.12
+  makes the whole management plane depend on it.
+- **DHCPv6-PD subdivision at promotion.** The gateway takes a delegated prefix
+  and fans /64s out per VLAN at runtime (§5.9, §5.12). Confirm odhcpd handles
+  acquiring, subdividing and withdrawing the prefix cleanly across promote and
+  demote, including the failover case where the new root re-requests PD and
+  the old prefix is still being advertised by hosts' cached RAs.
 - **mbedtls EC coverage for DPP at runtime.** In OpenWrt's hostapd Makefile,
   `CONFIG_DPP` and `CONFIG_DPP2` are set only for the `full` variant, and there
   only for the **openssl** and **mbedtls** backends — wolfssl's `full` build

@@ -57,10 +57,14 @@ func Render(it *intent.Intent, w *intent.Wire, dev *Device, gen int64) (map[stri
 	if err := it.Validate(); err != nil {
 		return nil, fmt.Errorf("refusing to render an invalid intent: %w", err)
 	}
+	mgmtAddr, err := MgmtAddr(it.Site.SiteID, it.Site.MgmtVLAN, w.WireID)
+	if err != nil {
+		return nil, err
+	}
 
 	files := map[string][]byte{
 		"config/system":    renderSystem(it, w),
-		"config/network":   renderNetwork(it, w),
+		"config/network":   renderNetwork(it, w, mgmtAddr),
 		"config/wireless":  renderWireless(it, dev),
 		"config/dhcp":      renderDHCP(it, false),
 		"config/firewall":  renderFirewall(it, false),
@@ -94,6 +98,48 @@ func BackhaulSSID(siteID string) string {
 	return "hw-" + hex.EncodeToString(sum[:])[:12]
 }
 
+// ULAPrefix derives the site's RFC 4193 /48 from site_id (§5.12): fd plus a
+// 40-bit global ID from the same well as the backhaul SSID. The RFC wants the
+// global ID pseudorandom; a hash of the site identity is exactly that, and it
+// makes the prefix derivable everywhere instead of configured anywhere.
+func ULAPrefix(siteID string) netip.Prefix {
+	sum := blake2s.Sum256([]byte("hw-ula:" + siteID))
+	var a [16]byte
+	a[0] = 0xfd
+	copy(a[1:6], sum[:5])
+	return netip.PrefixFrom(netip.AddrFrom16(a), 48)
+}
+
+// VLANULA is a VLAN's /64 inside the site prefix: <site>:<vlan-id>::/64.
+func VLANULA(siteID string, vlan int) netip.Prefix {
+	a := ULAPrefix(siteID).Addr().As16()
+	a[6] = byte(vlan >> 8)
+	a[7] = byte(vlan)
+	return netip.PrefixFrom(netip.AddrFrom16(a), 64)
+}
+
+// MgmtAddr is a WIRE's management address: the 48-bit wire_id as the
+// interface identifier in the management VLAN's ULA /64 (§5.12). Derived on
+// both ends — no DHCP, no lease, and the HEAD computes any WIRE's address
+// from the peer list alone.
+func MgmtAddr(siteID string, mgmtVLAN int, wireID string) (netip.Addr, error) {
+	raw, err := hex.DecodeString(wireID)
+	if err != nil || len(raw) != 6 {
+		return netip.Addr{}, fmt.Errorf("wire_id %q is not 12 hex characters", wireID)
+	}
+	a := VLANULA(siteID, mgmtVLAN).Addr().As16()
+	copy(a[10:16], raw)
+	return netip.AddrFrom16(a), nil
+}
+
+// IPv4Subnet is a VLAN's derived compatibility subnet: 10.x.y.0/24 with x.y
+// from BLAKE2s(site_id ‖ vlan-id) (§5.12). Intent may override it; the
+// infrastructure itself never depends on it.
+func IPv4Subnet(siteID string, vlan int) string {
+	sum := blake2s.Sum256([]byte(fmt.Sprintf("hw-v4:%s:%d", siteID, vlan)))
+	return fmt.Sprintf("10.%d.%d.0/24", sum[0], sum[1])
+}
+
 func hostname(w *intent.Wire) string {
 	if w.Name != "" {
 		return w.Name
@@ -110,7 +156,7 @@ func renderSystem(it *intent.Intent, w *intent.Wire) []byte {
 	return f.bytes()
 }
 
-func renderNetwork(it *intent.Intent, w *intent.Wire) []byte {
+func renderNetwork(it *intent.Intent, w *intent.Wire, mgmtAddr netip.Addr) []byte {
 	var f uciFile
 
 	f.section("interface", "loopback")
@@ -118,6 +164,12 @@ func renderNetwork(it *intent.Intent, w *intent.Wire) []byte {
 	f.option("proto", "static")
 	f.option("ipaddr", "127.0.0.1")
 	f.option("netmask", "255.0.0.0")
+
+	// The derived site ULA (§5.12). netifd assigns per-interface /64s from
+	// it; the value is computable from the seed and is written here so every
+	// consumer on the device agrees without re-deriving.
+	f.section("globals", "globals")
+	f.option("ula_prefix", ULAPrefix(it.Site.SiteID).String())
 
 	// One VLAN-filtering bridge (§5.1). No ports are rendered: membership is
 	// runtime state owned by headwire-fabric — quarantine first, bridge after
@@ -131,7 +183,7 @@ func renderNetwork(it *intent.Intent, w *intent.Wire) []byte {
 	// bridge-vlan sections declare the VLAN set so the fabric daemon knows
 	// what a trunk carries; port lists stay runtime.
 	vlanIDs := []int{it.Site.MgmtVLAN}
-	for _, v := range it.VLANs {
+	for _, v := range effectiveVLANs(it) {
 		vlanIDs = append(vlanIDs, v.ID)
 	}
 	sort.Ints(vlanIDs)
@@ -141,28 +193,38 @@ func renderNetwork(it *intent.Intent, w *intent.Wire) []byte {
 		f.optionInt("vlan", id)
 	}
 
-	// Management interface: DHCP client toward the elected root (§5.9).
+	// Management interface: static derived ULA, wire_id as the interface
+	// identifier (§5.12). No DHCP, no lease, no dependency on the root
+	// election — a WIRE is reachable the moment its trunk authenticates.
 	f.section("interface", "mgmt")
 	f.option("device", fmt.Sprintf("br-fabric.%d", it.Site.MgmtVLAN))
-	f.option("proto", "dhcp")
-	f.option("hostname", hostname(w))
+	f.option("proto", "static")
+	f.option("ip6addr", mgmtAddr.String()+"/64")
 
 	// One anchor interface per VLAN: proto none, no addressing. Wireless
 	// ifaces and firewall zones attach here; traffic switches, it does not
-	// route, except at the gateway.
-	for _, v := range sortedVLANs(it) {
+	// route, except at the gateway — where promotion adds the addresses at
+	// runtime (§5.9).
+	for _, v := range effectiveVLANs(it) {
 		f.section("interface", vlanIfname(v.ID))
 		f.option("device", fmt.Sprintf("br-fabric.%d", v.ID))
 		f.option("proto", "none")
 	}
 
-	// The WAN interface exists wherever a WAN port is designated (§5.9),
-	// down until promotion brings it up. Explicit designation only — port
-	// role detection has no WAN outcome.
+	// WAN interfaces exist wherever a WAN port is designated (§5.9), down
+	// until promotion brings them up. Explicit designation only — port role
+	// detection has no WAN outcome. wan6 requests prefix delegation (§5.12).
 	if w.WANPort != "" {
 		f.section("interface", "wan")
 		f.option("device", w.WANPort)
 		f.option("proto", "dhcp")
+		f.optionBool("auto", false)
+
+		f.section("interface", "wan6")
+		f.option("device", w.WANPort)
+		f.option("proto", "dhcpv6")
+		f.option("reqaddress", "try")
+		f.option("reqprefix", "auto")
 		f.optionBool("auto", false)
 	}
 
@@ -203,7 +265,12 @@ func renderWireless(it *intent.Intent, dev *Device) []byte {
 			f.option("ssid", s.Name)
 			f.option("encryption", s.Security)
 			f.option("key", s.Passphrase)
-			f.option("network", vlanIfname(s.VLAN))
+			// VLAN 0 is an SSID on the implicit lan network (§5.12).
+			net := s.VLAN
+			if net == 0 {
+				net = 1
+			}
+			f.option("network", vlanIfname(net))
 			if s.Isolate {
 				f.optionBool("isolate", true)
 			}
@@ -236,16 +303,11 @@ func renderDHCP(it *intent.Intent, gateway bool) []byte {
 		f.optionBool("authoritative", true)
 	}
 
-	// The mgmt VLAN pool: WIREs themselves are the clients (§5.9).
-	f.section("dhcp", "mgmt")
-	f.option("interface", "mgmt")
-	f.optionInt("start", 100)
-	f.optionInt("limit", 150)
-	f.option("leasetime", "1h")
-	f.optionBool("ignore", !gateway)
+	// No pool for the management VLAN: management addresses are derived, not
+	// leased (§5.12).
 
-	for _, v := range sortedVLANs(it) {
-		if !v.DHCP {
+	for _, v := range effectiveVLANs(it) {
+		if v.NoDHCP {
 			continue
 		}
 		f.section("dhcp", vlanIfname(v.ID))
@@ -254,6 +316,13 @@ func renderDHCP(it *intent.Intent, gateway bool) []byte {
 		f.optionInt("limit", 150)
 		f.option("leasetime", "1h")
 		f.optionBool("ignore", !gateway)
+		if gateway {
+			// The elected root is the site's router advertisement and
+			// DHCPv6 source, delegated prefix plus ULA (§5.12). Role-gated
+			// exactly like the v4 pool.
+			f.option("ra", "server")
+			f.option("dhcpv6", "server")
+		}
 	}
 
 	return f.bytes()
@@ -279,8 +348,7 @@ func renderFirewall(it *intent.Intent, gateway bool) []byte {
 	f.option("output", "ACCEPT")
 	f.option("forward", "REJECT")
 
-	zones := append([]intent.Zone(nil), it.Zones...)
-	sort.Slice(zones, func(a, b int) bool { return zones[a].Name < zones[b].Name })
+	zones := effectiveZones(it)
 
 	for _, z := range zones {
 		f.section("zone", "")
@@ -310,6 +378,7 @@ func renderFirewall(it *intent.Intent, gateway bool) []byte {
 		f.section("zone", "")
 		f.option("name", "wan")
 		f.list("network", "wan")
+		f.list("network", "wan6")
 		f.option("input", "REJECT")
 		f.option("output", "ACCEPT")
 		f.option("forward", "REJECT")
@@ -370,13 +439,39 @@ func renderHeadwire(it *intent.Intent, w *intent.Wire, gen int64) []byte {
 	return f.bytes()
 }
 
-func sortedVLANs(it *intent.Intent) []intent.VLAN {
+// effectiveVLANs is the VLAN set the renderer works from: the declared VLANs,
+// or the implicit lan network when the site declares none (§5.12). VLAN 1 is
+// internal to that synthesis and never operator-visible.
+func effectiveVLANs(it *intent.Intent) []intent.VLAN {
+	if len(it.VLANs) == 0 {
+		return []intent.VLAN{{ID: 1, Name: "lan"}}
+	}
 	vs := append([]intent.VLAN(nil), it.VLANs...)
 	sort.Slice(vs, func(a, b int) bool { return vs[a].ID < vs[b].ID })
 	return vs
 }
 
+// effectiveZones is the declared zones, or a default that matches why anyone
+// declares a VLAN at all: each VLAN its own zone with internet access.
+// Separation is the default, sharing is a declaration — a VLAN created and
+// not zoned must not silently forward into its neighbours (§5.12).
+func effectiveZones(it *intent.Intent) []intent.Zone {
+	if len(it.Zones) > 0 {
+		zs := append([]intent.Zone(nil), it.Zones...)
+		sort.Slice(zs, func(a, b int) bool { return zs[a].Name < zs[b].Name })
+		return zs
+	}
+	var zs []intent.Zone
+	for _, v := range effectiveVLANs(it) {
+		zs = append(zs, intent.Zone{Name: v.Name, VLANs: []int{v.ID}, Internet: true})
+	}
+	return zs
+}
+
 func vlanIfname(id int) string {
+	if id == 1 {
+		return "lan"
+	}
 	return fmt.Sprintf("vlan%d", id)
 }
 

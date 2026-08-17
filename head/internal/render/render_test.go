@@ -12,11 +12,11 @@ func testIntent() *intent.Intent {
 	return &intent.Intent{
 		Site: intent.Site{
 			SiteID: "example-site", Name: "example", Domain: "lan",
-			Country: "DE", MgmtVLAN: 99, MgmtSubnet: "10.99.0.0/16",
+			Country: "DE", MgmtVLAN: 99,
 		},
 		VLANs: []intent.VLAN{
-			{ID: 20, Name: "guest", Subnet: "10.0.20.0/24", DHCP: true},
-			{ID: 10, Name: "office", Subnet: "10.0.10.0/24", DHCP: true},
+			{ID: 20, Name: "guest", IPv4Subnet: "10.0.20.0/24"},
+			{ID: 10, Name: "office"},
 		},
 		Zones: []intent.Zone{
 			{Name: "office", VLANs: []int{10}, Internet: true},
@@ -132,6 +132,113 @@ func TestRenderShape(t *testing.T) {
 	}
 	if !strings.Contains(hw, "option wan_port 'eth1'") {
 		t.Error("wan designation not rendered (§5.9)")
+	}
+}
+
+func TestIPv6Native(t *testing.T) {
+	files := render(t)
+	network := string(files["config/network"])
+
+	ula := ULAPrefix("example-site")
+	if !strings.Contains(network, "option ula_prefix '"+ula.String()+"'") {
+		t.Error("derived site ULA not in network config (§5.12)")
+	}
+
+	// Management is static derived ULA — no DHCP, no lease, no v4 (§5.12).
+	mgmt, err := MgmtAddr("example-site", 99, "a1b2c3d4e5f6")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(network, "option ip6addr '"+mgmt.String()+"/64'") {
+		t.Error("mgmt interface lacks the derived ULA address")
+	}
+	if !strings.HasSuffix(mgmt.String(), "a1b2:c3d4:e5f6") {
+		t.Errorf("wire_id not the interface identifier: %s", mgmt)
+	}
+	if strings.Contains(string(files["config/dhcp"]), "'mgmt'") {
+		t.Error("dhcp config touches the management VLAN; mgmt addresses are derived, not leased")
+	}
+
+	// PD requested on wan6, down until promotion (§5.12, §5.9).
+	if !strings.Contains(network, "option reqprefix 'auto'") {
+		t.Error("wan6 does not request prefix delegation")
+	}
+
+	// RA/DHCPv6 service is role-gated exactly like the v4 pool (§5.9).
+	if strings.Contains(string(files["config/dhcp"]), "option ra 'server'") {
+		t.Error("baseline serves RAs; address service is the elected root's")
+	}
+	if !strings.Contains(string(files["gateway/dhcp"]), "option ra 'server'") {
+		t.Error("gateway variant does not serve RAs")
+	}
+}
+
+func TestSingleLANMode(t *testing.T) {
+	it := testIntent()
+	it.VLANs = nil
+	it.Zones = nil
+	it.PortProfiles = nil
+	it.Wires[0].Ports = nil
+	for i := range it.SSIDs {
+		it.SSIDs[i].VLAN = 0
+	}
+
+	files, err := Render(it, &it.Wires[0], testDevice(), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	network := string(files["config/network"])
+	if !strings.Contains(network, "config interface 'lan'") {
+		t.Error("no implicit lan network (§5.12)")
+	}
+	if !strings.Contains(string(files["config/wireless"]), "option network 'lan'") {
+		t.Error("SSIDs not bound to the implicit lan")
+	}
+	if !strings.Contains(string(files["gateway/firewall"]), "option src 'lan'") {
+		t.Error("implicit lan has no internet forwarding")
+	}
+	if !strings.Contains(string(files["gateway/dhcp"]), "config dhcp 'lan'") {
+		t.Error("implicit lan has no address service")
+	}
+}
+
+func TestDefaultZonesIsolate(t *testing.T) {
+	it := testIntent()
+	it.Zones = nil // two declared VLANs, no zones: each gets its own zone
+	files, err := Render(it, &it.Wires[0], testDevice(), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gw := string(files["gateway/firewall"])
+	if strings.Count(gw, "option dest 'wan'") != 2 {
+		t.Error("default zoning should give each VLAN its own internet forwarding")
+	}
+	if strings.Count(string(files["config/firewall"]), "config zone") != 3 { // mgmt + 2
+		t.Error("default zoning should isolate each VLAN in its own zone")
+	}
+}
+
+func TestULADerivation(t *testing.T) {
+	a, b := ULAPrefix("site-a"), ULAPrefix("site-b")
+	if a == b {
+		t.Error("different sites derive the same ULA prefix")
+	}
+	if a.Bits() != 48 || a.Addr().As16()[0] != 0xfd {
+		t.Errorf("not an fd00::/8 /48: %s", a)
+	}
+	v := VLANULA("site-a", 99)
+	if v.Bits() != 64 || !a.Contains(v.Addr()) {
+		t.Errorf("VLAN /64 not inside the site /48: %s", v)
+	}
+
+	// The compatibility subnet is derived per (site, vlan) inside 10/8.
+	s1, s2 := IPv4Subnet("site-a", 10), IPv4Subnet("site-a", 20)
+	if s1 == s2 {
+		t.Error("different vlans derive the same v4 subnet")
+	}
+	if !strings.HasPrefix(s1, "10.") || !strings.HasSuffix(s1, ".0/24") {
+		t.Errorf("unexpected v4 shape: %s", s1)
 	}
 }
 

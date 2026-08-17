@@ -11,7 +11,10 @@ hardware or a capable WIRE, singly or clustered) manages many **WIREs**
 (managed units). Images are built by upstream **ASU** — hosted, ours, or
 self-hosted; there is no builder code in this repo and none should appear (§3).
 The fabric forms itself over wired trunks and a 4-address wireless backhaul
-tree. There is no on-device UI and no per-device configuration.
+tree. There is no on-device UI and no per-device configuration. IPv6-native:
+infrastructure addressing is derived ULA (§5.12), management addresses embed
+`wire_id`, and IPv4 is a client compatibility layer — never add an
+infrastructure dependency on IPv4.
 
 The end result must be approachable by a complete beginner: meaningful
 decisions are made convincingly in the design, not deferred to the operator

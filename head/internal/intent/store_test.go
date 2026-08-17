@@ -10,11 +10,11 @@ func testIntent() *Intent {
 	return &Intent{
 		Site: Site{
 			SiteID: "example-site", Name: "example", Domain: "lan",
-			Country: "DE", MgmtVLAN: 99, MgmtSubnet: "10.99.0.0/16",
+			Country: "DE", MgmtVLAN: 99,
 		},
 		VLANs: []VLAN{
-			{ID: 10, Name: "office", Subnet: "10.0.10.0/24", DHCP: true},
-			{ID: 20, Name: "guest", Subnet: "10.0.20.0/24", DHCP: true},
+			{ID: 10, Name: "office"},
+			{ID: 20, Name: "guest", IPv4Subnet: "10.0.20.0/24"},
 		},
 		Zones: []Zone{
 			{Name: "office", VLANs: []int{10}, Internet: true},
@@ -123,7 +123,7 @@ func TestValidateCatches(t *testing.T) {
 		{"profile pvid missing", func(it *Intent) { it.PortProfiles[0].PVID = 30 }},
 		{"port profile dangling", func(it *Intent) { it.Wires[0].Ports["lan2"] = "nope" }},
 		{"profile on wan port", func(it *Intent) { it.Wires[0].Ports["eth1"] = "office" }},
-		{"host bits in subnet", func(it *Intent) { it.VLANs[0].Subnet = "10.0.10.1/24" }},
+		{"host bits in subnet", func(it *Intent) { it.VLANs[0].IPv4Subnet = "10.0.10.1/24" }},
 		{"lowercase country", func(it *Intent) { it.Site.Country = "de" }},
 	}
 	for _, c := range cases {

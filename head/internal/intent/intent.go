@@ -39,8 +39,9 @@ type Site struct {
 	// Country is the regulatory domain, ISO 3166-1 alpha-2.
 	Country string `json:"country"`
 
-	MgmtVLAN   int    `json:"mgmt_vlan"`
-	MgmtSubnet string `json:"mgmt_subnet"`
+	// MgmtVLAN carries derived ULA addressing only (§5.12) — there is no
+	// subnet to configure and no IPv4 on it.
+	MgmtVLAN int `json:"mgmt_vlan"`
 
 	// Meshing is the site-level default (§5.8), off unless enabled. Per-WIRE
 	// override lives on the Wire.
@@ -50,18 +51,24 @@ type Site struct {
 	Adoption string `json:"adoption,omitempty"`
 }
 
+// VLAN is a client network. IPv6 needs no declaration: the ULA /64 is derived
+// from the site prefix and the VLAN id, and global addressing arrives by
+// prefix delegation (§5.12).
+//
+// VLANs are optional. A site with none runs one implicit lan network; the
+// first declared VLAN is additive, not a migration (§5.12).
 type VLAN struct {
 	ID   int    `json:"id"`
 	Name string `json:"name"`
 
-	// Subnet is the VLAN's IPv4 subnet in CIDR form. The gateway addresses
-	// itself at the first host and serves the DHCP pool from it (§5.9).
-	Subnet string `json:"subnet"`
+	// IPv4Subnet overrides the derived 10.x.y.0/24 compatibility subnet
+	// (§5.12), for sites that must match existing numbering. Usually empty.
+	IPv4Subnet string `json:"ipv4_subnet,omitempty"`
 
-	// DHCP enables a pool for this VLAN on whichever WIRE is the elected
-	// root. The pool itself is rendered everywhere and armed only by
-	// promotion (§5.9).
-	DHCP bool `json:"dhcp,omitempty"`
+	// NoDHCP disables the v4 pool and RA/DHCPv6 service for this VLAN on the
+	// elected root. Address service is on by default (§5.12) — opting out is
+	// for networks that bring their own.
+	NoDHCP bool `json:"no_dhcp,omitempty"`
 }
 
 // Zone groups VLANs under one forwarding policy. Traffic forwards freely
@@ -74,8 +81,11 @@ type Zone struct {
 }
 
 type SSID struct {
-	Name       string `json:"name"`
-	VLAN       int    `json:"vlan"`
+	Name string `json:"name"`
+
+	// VLAN binds the SSID to a declared VLAN. Zero binds it to the implicit
+	// lan network, and is only valid when the site declares no VLANs (§5.12).
+	VLAN       int    `json:"vlan,omitempty"`
 	Passphrase string `json:"passphrase"`
 
 	// Security is psk2, sae, or sae-mixed. Client SSIDs keep ordinary PSK and
@@ -137,11 +147,9 @@ func (it *Intent) Validate() error {
 	if len(s.Country) != 2 || strings.ToUpper(s.Country) != s.Country {
 		return fmt.Errorf("site: country %q is not ISO 3166-1 alpha-2", s.Country)
 	}
-	if s.MgmtVLAN < 1 || s.MgmtVLAN > 4094 {
-		return fmt.Errorf("site: mgmt_vlan %d out of range", s.MgmtVLAN)
-	}
-	if err := validSubnet(s.MgmtSubnet); err != nil {
-		return fmt.Errorf("site: mgmt_subnet: %w", err)
+	if s.MgmtVLAN < 2 || s.MgmtVLAN > 4094 {
+		// 1 is reserved for the implicit lan network (§5.12).
+		return fmt.Errorf("site: mgmt_vlan %d out of range (2-4094)", s.MgmtVLAN)
 	}
 	switch s.Adoption {
 	case "", "open", "strict":
@@ -152,8 +160,10 @@ func (it *Intent) Validate() error {
 	vlans := make(map[int]*VLAN, len(it.VLANs))
 	for i := range it.VLANs {
 		v := &it.VLANs[i]
-		if v.ID < 1 || v.ID > 4094 {
-			return fmt.Errorf("vlan %d: id out of range", v.ID)
+		if v.ID < 2 || v.ID > 4094 {
+			// 1 is the implicit lan network (§5.12), which exists only when
+			// nothing is declared; declaring it defeats the point.
+			return fmt.Errorf("vlan %d: id out of range (2-4094)", v.ID)
 		}
 		if v.ID == s.MgmtVLAN {
 			return fmt.Errorf("vlan %d: collides with mgmt_vlan; the management VLAN is infrastructure and carries no user traffic", v.ID)
@@ -164,8 +174,10 @@ func (it *Intent) Validate() error {
 		if _, dup := vlans[v.ID]; dup {
 			return fmt.Errorf("vlan %d: duplicate id", v.ID)
 		}
-		if err := validSubnet(v.Subnet); err != nil {
-			return fmt.Errorf("vlan %d: subnet: %w", v.ID, err)
+		if v.IPv4Subnet != "" {
+			if err := validSubnet(v.IPv4Subnet); err != nil {
+				return fmt.Errorf("vlan %d: ipv4_subnet: %w", v.ID, err)
+			}
 		}
 		vlans[v.ID] = v
 	}
@@ -198,7 +210,11 @@ func (it *Intent) Validate() error {
 			return fmt.Errorf("ssid %q: duplicate", w.Name)
 		}
 		ssids[w.Name] = true
-		if _, ok := vlans[w.VLAN]; !ok {
+		if len(it.VLANs) == 0 {
+			if w.VLAN != 0 {
+				return fmt.Errorf("ssid %q: vlan %d referenced but the site declares no vlans — omit vlan to use the lan network (§5.12)", w.Name, w.VLAN)
+			}
+		} else if _, ok := vlans[w.VLAN]; !ok {
 			return fmt.Errorf("ssid %q: vlan %d does not exist", w.Name, w.VLAN)
 		}
 		if len(w.Passphrase) < 8 || len(w.Passphrase) > 63 {
