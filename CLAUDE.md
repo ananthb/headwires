@@ -144,6 +144,10 @@ packages as declared skeletons, plus `head/internal/asu` and the HCL generator.
 `go build ./...` and `go vet ./...` pass; nothing has been run against a real
 ASU server.
 
+Discovery is written and tested live: `internal/discovery` — DNS-SD per
+§6.5, `_headwire._tcp` announce/browse with site filtering. The device side
+(umdns query via ubus) lands with `headwire-agent`.
+
 The gateway transport is written and tested: `internal/gateway` — Noise XX
 responder per §6.1 (port, prologue, framing, frame types now pinned in the
 doc), registry-backed authorisation, session table with reconnect

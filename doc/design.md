@@ -1107,6 +1107,45 @@ disconnect:
   tunnel, nothing else. The WIRE comes back reachable and unconfigured, which is
   always recoverable.
 
+### 6.5 Discovery
+
+Management-plane discovery is **DNS-SD over mDNS**, the same shape as
+Matter's operational discovery, and scoped the same way: it runs on an
+already-formed network. Fabric formation stays on §5.2's L2 announcements —
+quarantined ports have no bridge membership and no IP, and multicast across
+an unauthenticated port is what quarantine exists to prevent. The two layers
+do not blur.
+
+**Every HEAD advertises `_headwire._tcp` on the management VLAN**: instance
+name is the `head_id`, port is 7788, TXT carries `site=<site_id8 hex>` and
+`id=<head_id hex>`. The `site` key is a discriminator for co-located sites,
+exactly like the announcement field (§5.2) — not a secret and not
+authentication.
+
+**Discovery is a hint, never trust.** The agent merges discovered candidates
+with the endpoints it holds from the seed and `heads.signed`, and dials all
+of them (§7.4); the pinned HEAD statics decide which sockets are real. A
+forged advertisement can point a WIRE at a socket that fails its handshake,
+and nothing more — the same standing §5.2's announcements have, applied at
+the IP layer.
+
+What this buys, concretely: **`head_endpoints` in the seed becomes optional
+when the HEAD is on-site.** A seeded first WIRE finds its HEAD with no
+address in the seed at all; `heads.signed` then carries the endpoints
+forward. Remote and NATed HEADs still need seeded endpoints — mDNS is
+site-local by nature, and that limit is inherent, not a gap.
+
+**WIREs advertise nothing.** There is no inbound listener anywhere on a WIRE
+(§6.2), an mDNS responder is a listener, and nothing needs to find a WIRE —
+management addresses are derived (§5.12), so the HEAD computes every WIRE's
+address from the peer list alone.
+
+Device-side resolution uses **umdns**, OpenWrt's own mDNS daemon, which the
+agent queries over ubus — no new resolver code on the device. The HEAD's UI
+is advertised as `_http._tcp` (`headwires.local`) so an operator's browser
+finds it without being told an address; which networks the UI listens on is
+settled with the UI itself (§7).
+
 ---
 
 ## 7. HEAD
@@ -1480,11 +1519,13 @@ a cluster that did not exist when its image was built.
   instance permits them, and how its cache keys a request that includes them.
   If it does not, option 2 — a headwires-hosted ASU with the feed configured
   server-side — is the fallback and needs no code either way.
-- **NDP and RA across the 4-addr backhaul.** IPv6 leans on multicast —
-  neighbour solicitation, router advertisement — and the backhaul converts
-  multicast to unicast (§5.1). Confirm ND, DAD and RAs traverse a bridged
-  4-addr link correctly under `multicast_to_unicast`, on real silicon; §5.12
-  makes the whole management plane depend on it.
+- **NDP, RA and mDNS across the 4-addr backhaul.** IPv6 leans on multicast —
+  neighbour solicitation, router advertisement — and so does discovery
+  (§6.5); the backhaul converts multicast to unicast (§5.1). Confirm ND, DAD,
+  RAs and mDNS queries/responses traverse a bridged 4-addr link correctly
+  under `multicast_to_unicast`, on real silicon; §5.12 makes the whole
+  management plane depend on the first three, and §6.5's zero-endpoint
+  bootstrap on the last.
 - **DHCPv6-PD subdivision at promotion.** The gateway takes a delegated prefix
   and fans /64s out per VLAN at runtime (§5.9, §5.12). Confirm odhcpd handles
   acquiring, subdividing and withdrawing the prefix cleanly across promote and

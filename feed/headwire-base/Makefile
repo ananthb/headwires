@@ -26,6 +26,11 @@ define Package/headwire-base
   # wpad-openssl, not a basic variant: DPP is compiled in only for the `full`
   # variant (§12), and the backhaul security model is entirely DPP.
   #
+  #
+  # umdns is the device side of section 6.5: the agent discovers on-site
+  # HEADs by querying it over ubus. WIREs advertise nothing — resolution
+  # only.
+  #
   DEPENDS:= \
 	+headwire-safety \
 	+headwire-agent \
@@ -37,7 +42,8 @@ define Package/headwire-base
 	+usteer \
 	+dnsmasq \
 	+odhcpd \
-	+firewall4
+	+firewall4 \
+	+umdns
 endef
 
 define Package/headwire-base/description
