@@ -144,6 +144,13 @@ packages as declared skeletons, plus `head/internal/asu` and the HCL generator.
 `go build ./...` and `go vet ./...` pass; nothing has been run against a real
 ASU server.
 
+The gateway transport is written and tested: `internal/gateway` — Noise XX
+responder per §6.1 (port, prologue, framing, frame types now pinned in the
+doc), registry-backed authorisation, session table with reconnect
+replacement, keepalive, bidirectional rekey. The `Dial` side is the reference
+the C agent must match. The ubus-over-session half is not started; it lands
+with `headwire-agent`.
+
 The key registry is written and tested: `internal/registry` — pending/approve/
 revoke per §5.11, `wires.signed` and `heads.signed` issuance in the §5.10
 binary format (signature over literal bytes, site-bound, monotonic), with

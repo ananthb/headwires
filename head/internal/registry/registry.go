@@ -390,6 +390,28 @@ func (r *Registry) issueHeads(tx *sql.Tx) (uint64, []byte, error) {
 	return version, blob, nil
 }
 
+// IsApproved reports whether a static public key belongs to an enrolled
+// WIRE. This is the gateway's authorisation check (§6.1): the handshake
+// proves possession, this proves enrollment, and neither substitutes for the
+// other.
+func (r *Registry) IsApproved(pubkey []byte) (bool, error) {
+	if len(pubkey) != 32 {
+		return false, nil
+	}
+	id := WireID(pubkey)
+	var stored []byte
+	err := r.db.QueryRow(`SELECT pubkey FROM approved WHERE wire_id = ?`, hex.EncodeToString(id[:])).Scan(&stored)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	// The id matched but the key must too — a colliding id with a different
+	// key is exactly the §3 case, and it does not get a session.
+	return bytes.Equal(stored, pubkey), nil
+}
+
 // PendingList is what the approval UI shows (§5.11): fingerprint, when, and
 // through which neighbour and port.
 func (r *Registry) PendingList() ([]Pending, error) {

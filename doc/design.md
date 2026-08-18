@@ -975,6 +975,26 @@ implementation in the image and one identity system, not two.
 - Framing is length-prefixed Noise transport messages. Nothing else — no TLS
   record layer, no ASN.1, no certificate chain.
 
+The concrete values both ends implement:
+
+- **Port 7788** on the HEAD's management ULA.
+- **Prologue** `"headwire-mgmt-1:" ‖ site_id[8]` (§5.2's 8-byte form) — binds
+  the handshake to the protocol revision and the site.
+- **Framing** is `u16 length, big-endian` before every Noise message,
+  handshake and transport alike.
+- **Inside the session**, every plaintext starts with one type byte:
+  `0x00` data (the multiplexed ubus stream, §6.2), `0x01` ping, `0x02` pong,
+  `0x03` rekey. A rekey frame means the sender rotated its sending key;
+  the receiver rotates its receiving key on receipt. Each direction rekeys
+  independently on its own hourly clock — no negotiation.
+- **Three missed keepalive intervals** close the session, the same
+  missed-count shape as §5.10's fabric heartbeat.
+- A frame that fails to decrypt closes the session. There is no skip-and-
+  continue: a desynced or tampered stream is not this session anymore.
+- An unknown static completes the handshake and is then refused — no
+  session, and no pending report either, because adoption reports travel
+  through neighbours (§5.11), never through a direct dial.
+
 Why not WireGuard: it is an encapsulating L3 overlay riding on the very fabric
 the WIRE is responsible for forming, and it brings a second identity system
 alongside the one fabric links already need. Why not X.509 mTLS: it is a layer
