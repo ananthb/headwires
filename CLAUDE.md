@@ -50,7 +50,7 @@ headwires/
     headwire-base/          meta-package, uci-defaults, sysupgrade.conf
   head/                     Go — the controller
     cmd/head/
-    internal/{gateway,intent,render,rf,upgrade,asu,store,ca,raft}
+    internal/{gateway,intent,render,rf,upgrade,asu,registry,raft}
     ui/
   test/
     harness/                PDU + managed-switch control for hardware CI
@@ -143,6 +143,12 @@ Phase 0 is written: feed skeleton with `headwire-base` complete and the other
 packages as declared skeletons, plus `head/internal/asu` and the HCL generator.
 `go build ./...` and `go vet ./...` pass; nothing has been run against a real
 ASU server.
+
+The key registry is written and tested: `internal/registry` — pending/approve/
+revoke per §5.11, `wires.signed` and `heads.signed` issuance in the §5.10
+binary format (signature over literal bytes, site-bound, monotonic), with
+device-side verification helpers the C implementation must match byte for
+byte.
 
 The intent store and renderer are written and tested: `internal/intent`
 (SQLite WAL, append-only generations, rollback-as-new-generation) and

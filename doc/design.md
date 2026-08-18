@@ -415,7 +415,8 @@ struct hw_announce {
                         bits 8-15 reserved
   u8   wire_id[6];      BLAKE2s(static.pub)[0:6]
   u8   root_id[6];
-  u8   site_id[8];      plaintext discriminator, not a secret
+  u8   site_id[8];      domain-separated BLAKE2s over the seed's site_id
+                        string; plaintext discriminator, not a secret
   u32  path_cost;       0xFFFFFFFF = no path to gateway
   u32  wires_version;   highest signed peer list this WIRE holds (§5.10)
   u8   hop_count;
@@ -824,7 +825,25 @@ remains a single bridge-add and stays sub-100 ms.
 **WIRE list distribution and revocation.** The HEAD pushes
 `wires.signed` — a monotonically versioned list of
 `(wire_id, static.pub, flags)`, signed Ed25519. WIREs reject a version lower
-than the one they hold, which prevents rollback. The list carries no secrets —
+than the one they hold, which prevents rollback.
+
+The file format, which the HEAD's registry and the device daemons must agree
+on byte for byte:
+
+```
+wires.signed, format 1, big-endian:
+  "HWWS" ‖ format u8 = 1 ‖ pad u8[3] ‖ site_id u8[8] ‖ version u64
+  ‖ count u32 ‖ count × ( wire_id u8[6] ‖ flags u16 ‖ static.pub u8[32] )
+  ‖ Ed25519 signature over every preceding byte
+```
+
+Entries are sorted by `wire_id`, so issuance is deterministic. `flags` is
+reserved and zero. The signature covers the literal serialized bytes — a
+consumer verifies first and parses second, so there is no canonical-form
+question — and it covers `site_id`, so a signed list cannot be replayed onto
+a different site. `heads.signed` (§7.4) is the same container with magic
+`"HWHS"` and entries `( head_id u8[6] ‖ static.pub u8[32] ‖ len u16 ‖
+endpoint )`. The list carries no secrets —
 DPP moved credential material out of it — so WIRE-to-WIRE relay is free, and the
 Ed25519 signature is what makes relaying safe without trusting the relay.
 
