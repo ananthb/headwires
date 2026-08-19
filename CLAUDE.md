@@ -144,6 +144,14 @@ packages as declared skeletons, plus `head/internal/asu` and the HCL generator.
 `go build ./...` and `go vet ./...` pass; nothing has been run against a real
 ASU server.
 
+The device-side Noise core is written and interop-proven:
+`feed/headwire-agent/src/hwnoise.c` — XX both roles over Monocypher plus
+vendored BLAKE2s (§6.1's implementation choice, §12's item retired).
+`nix develop --command sh test/interop/run.sh` dials the real Go gateway
+from C and exercises handshake, pinning, data, ping and rekey. The agent
+daemon around it (procd, seed parsing, umdns browse, dial-all loop, ubus
+proxy, safety confirm) is not started.
+
 Discovery is written and tested live: `internal/discovery` — DNS-SD per
 §6.5, `_headwire._tcp` announce/browse with site filtering. The device side
 (umdns query via ubus) lands with `headwire-agent`.

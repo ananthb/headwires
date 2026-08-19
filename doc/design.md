@@ -1001,9 +1001,20 @@ alongside the one fabric links already need. Why not X.509 mTLS: it is a layer
 *up* from WireGuard, not down — more userspace parser surface, plus the RTC
 problem described in §3.
 
-Roughly 100 KB of code including the Noise implementation. Candidates: `noise-c`
-for the protocol state machine, or Monocypher plus a hand-written state machine
-where size is tighter.
+The device-side implementation is **Monocypher plus a hand-written XX state
+machine** (`feed/headwire-agent/src/hwnoise.c`), with BLAKE2s vendored per
+RFC 7693 — Monocypher ships only BLAKE2b, and everything identity-shaped
+here is BLAKE2s. `noise-c` was rejected on maintenance and on shape: it is
+effectively unmaintained, allocates, and carries a pattern-negotiation
+surface this design needs exactly none of. One pattern, one suite, zero
+allocation, ~6 KB of our own object code at `-Os` before Monocypher's
+contribution. Both roles live in the same core: the agent initiates (§6.1),
+the fabric daemon responds (§5.10).
+
+The two implementations are interop-tested against each other on every
+`test/interop/run.sh` run — C dialler against the Go gateway, covering the
+handshake, the pin check, data frames, ping/pong and rekey. Byte agreement
+is a test result, not an aspiration.
 
 ### 6.2 Control protocol
 
@@ -1570,9 +1581,12 @@ a cluster that did not exist when its image was built.
 - **DPP Network Introduction timing.** Measure the PMK derivation cost on the
   weakest target; it is EC work on every association, and a re-parenting storm
   after a gateway failure will run many at once.
-- **Noise library size and maintenance.** Measure `noise-c` versus Monocypher
-  plus a hand-written state machine in the built image, and assess upstream
-  maintenance status before committing.
+- **hwnoise footprint in the built image.** The implementation choice is
+  made and interop-proven (§6.1); what remains is measuring the linked
+  contribution — hwnoise plus the used subset of Monocypher under
+  `--gc-sections` — in an actual image on the smallest target. Host `-Os`
+  numbers (~6 KB own code) say it will be fine; the buildroot says whether
+  it is.
 - **Write volume of a co-hosted HEAD on eMMC.** §7.3 puts SQLite in WAL mode
   and a Raft log on router storage. Intent changes are rare and telemetry is not
   replicated, so the rate *should* be low — measure it over a week of normal

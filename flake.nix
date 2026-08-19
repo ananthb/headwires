@@ -10,7 +10,28 @@
         nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
     in
     {
-      devShells = forAllSystems (pkgs: rec {
+      devShells = forAllSystems (pkgs:
+        let
+          # Monocypher's makefile hardcodes GNU ld's -soname, so the nixpkgs
+          # package is linux-only for real. The static library is all the
+          # compile-check needs and it is portable C — build just that from
+          # the same pinned source.
+          monocypher-static = pkgs.stdenv.mkDerivation {
+            pname = "monocypher-static";
+            inherit (pkgs.monocypher) version src;
+            dontConfigure = true;
+            buildPhase = ''
+              $CC -O2 -I src -c src/monocypher.c -o monocypher.o
+              $AR cr libmonocypher.a monocypher.o
+            '';
+            installPhase = ''
+              mkdir -p $out/lib $out/include
+              cp libmonocypher.a $out/lib/
+              cp src/monocypher.h $out/include/
+            '';
+          };
+        in
+        rec {
 
         # head/ — Go, single static binary, embedded UI (design §7).
         head = pkgs.mkShell {
@@ -45,6 +66,7 @@
             pkg-config
             libubox
             ubus
+            monocypher-static
             shellcheck
           ];
           shellHook = ''
