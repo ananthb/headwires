@@ -144,13 +144,16 @@ packages as declared skeletons, plus `head/internal/asu` and the HCL generator.
 `go build ./...` and `go vet ./...` pass; nothing has been run against a real
 ASU server.
 
-The device-side Noise core is written and interop-proven:
-`feed/headwire-agent/src/hwnoise.c` — XX both roles over Monocypher plus
-vendored BLAKE2s (§6.1's implementation choice, §12's item retired).
-`nix develop --command sh test/interop/run.sh` dials the real Go gateway
-from C and exercises handshake, pinning, data, ping and rekey. The agent
-daemon around it (procd, seed parsing, umdns browse, dial-all loop, ubus
-proxy, safety confirm) is not started.
+`headwire-agent` is written and end-to-end tested on the host:
+`feed/headwire-agent/src/` — hwnoise (XX both roles over Monocypher plus
+vendored BLAKE2s, §6.1's implementation choice), first-boot identity,
+seed parsing, umdns browse (§6.5), dial-all with 1 s→60 s backoff, and the
+§6.2 relay: each session is one ubusd client connection, byte-for-byte, no
+RPC vocabulary of its own — the §6.4 confirm is a ubus call the HEAD makes
+through it. `nix develop --command sh test/interop/run.sh` proves the core
+against the Go gateway *and* runs the full daemon against a second gateway
+with a mock ubusd (RELAY_OK). Never built in a buildroot, never run against
+a real ubusd or umdns; the Go-side ubus client does not exist yet.
 
 Discovery is written and tested live: `internal/discovery` — DNS-SD per
 §6.5, `_headwire._tcp` announce/browse with site filtering. The device side

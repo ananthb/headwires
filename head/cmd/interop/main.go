@@ -27,6 +27,9 @@ import (
 func main() {
 	envOut := flag.String("env-out", "", "file to write the client's environment to")
 	site := flag.String("site", "example-site", "site_id")
+	writeKey := flag.String("write-key", "", "also write the client private key (binary) here, for the agent daemon's identity dir")
+	ubusSock := flag.String("ubus-sock", "", "serve a unix echo socket here, standing in for ubusd")
+	statusOut := flag.String("status-out", "", "write RELAY_OK here once a probe round-trips through the agent's relay")
 	flag.Parse()
 
 	if *envOut == "" {
@@ -69,13 +72,57 @@ func main() {
 		log.Fatal(err)
 	}
 
+	if *writeKey != "" {
+		if err := os.WriteFile(*writeKey, clientPriv, 0o600); err != nil {
+			log.Fatal(err)
+		}
+	}
+
+	// The mock ubusd: a unix stream echo. The relay is a byte pipe with no
+	// protocol knowledge (§6.2), so an echo through
+	// gateway → agent → unix → agent → gateway proves the whole path.
+	if *ubusSock != "" {
+		uln, err := net.Listen("unix", *ubusSock)
+		if err != nil {
+			log.Fatal(err)
+		}
+		go func() {
+			for {
+				c, err := uln.Accept()
+				if err != nil {
+					return
+				}
+				go func() {
+					buf := make([]byte, 4096)
+					for {
+						n, err := c.Read(buf)
+						if err != nil {
+							return
+						}
+						c.Write(buf[:n])
+					}
+				}()
+			}
+		}()
+	}
+
+	const probe = "hw-relay-probe"
 	srv := &gateway.Server{
 		Registry: reg,
 		Static:   headStatic,
 		SiteID:   *site,
 		OnData: func(s *gateway.Session, b []byte) {
+			if *statusOut != "" && string(b) == probe {
+				os.WriteFile(*statusOut, []byte("RELAY_OK\n"), 0o600)
+				return
+			}
 			s.Send(append([]byte("re: "), b...))
 		},
+	}
+	if *statusOut != "" {
+		srv.OnSessionUp = func(s *gateway.Session) {
+			s.Send([]byte(probe))
+		}
 	}
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -85,10 +132,11 @@ func main() {
 
 	host, port, _ := net.SplitHostPort(ln.Addr().String())
 	env := fmt.Sprintf(
-		"HW_HOST=%s\nHW_PORT=%s\nHW_SITE=%s\nHW_PRIV=%s\nHW_HEAD_PUB=%s\n",
+		"HW_HOST=%s\nHW_PORT=%s\nHW_SITE=%s\nHW_PRIV=%s\nHW_HEAD_PUB=%s\nHW_HEAD_VERIFY=%s\n",
 		host, port, *site,
 		hex.EncodeToString(clientPriv),
 		hex.EncodeToString(headStatic.Public),
+		hex.EncodeToString(reg.VerifyKey()),
 	)
 	if err := os.WriteFile(*envOut, []byte(env), 0o600); err != nil {
 		log.Fatal(err)

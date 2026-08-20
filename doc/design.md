@@ -971,7 +971,7 @@ implementation in the image and one identity system, not two.
   notion of which one is leader and never acquires one.
 - Device presents its static; HEAD checks it against the adopted set.
 - 25 s keepalive for liveness and NAT binding; rekey hourly; reconnect with
-  exponential backoff capped at 60 s.
+  exponential backoff, base 1 s, capped at 60 s.
 - Framing is length-prefixed Noise transport messages. Nothing else — no TLS
   record layer, no ASN.1, no certificate chain.
 
@@ -1020,8 +1020,17 @@ is a test result, not an aspiration.
 
 `ubus` multiplexed over the Noise session. No custom RPC protocol at all.
 
-A small C daemon proxies the ubus socket over the established session. Because
-the device dials out, there is **no inbound listener anywhere on the WIRE**.
+The agent implements that literally: each session's data channel is **one
+ubusd client connection, relayed byte for byte**. The agent opens a unix
+connection to ubusd when a session comes up and shovels bytes both ways; it
+parses nothing, and the HEAD speaks the ubus wire protocol end to end. Every
+management operation — config apply, the §6.4 confirm, subscriptions — is a
+plain ubus call with the HEAD as the client, so the agent has no message
+vocabulary that could drift. If ubusd hangs up, the session restarts to get a
+fresh connection.
+
+Because the device dials out, there is **no inbound listener anywhere on the
+WIRE**.
 
 **Subscribe, don't poll.** `ubus subscribe` on `network.interface`, `hostapd.*`,
 and the fabric daemon's own object gives event-driven link, station, and
@@ -1085,10 +1094,11 @@ Apply sequence:
 
 **The confirm is one-way, and absence is the trigger.** `headwire-safety`
 exposes a ubus object with a single `confirm` method and never calls out to
-anything. When the HEAD acks over the re-established tunnel, `headwire-agent`
-calls it. The watchdog does not ask the agent whether the tunnel is up, does not
-read its state, and does not care whether it is running — it waits to be told,
-and rolls back if it is not.
+anything. The HEAD calls it — a plain ubus call over the re-established
+session, which the agent relays like any other byte (§6.2); the agent holds no
+confirmation logic at all and cannot be wrong about it. The watchdog does not
+ask the agent whether the tunnel is up, does not read its state, and does not
+care whether it is running — it waits to be told, and rolls back if it is not.
 
 That direction is the whole point. A severed transport, a crashed agent, a
 wedged ubusd and a HEAD that never acks are indistinguishable to the watchdog,
@@ -1099,9 +1109,11 @@ state — makes it depend on the thing it exists to recover from, and its failur
 mode is a device that stays broken. Invariant: nothing in `headwire-safety`
 links the agent, shares its process, or blocks on it.
 
-The agent must confirm **the HEAD's ack**, never its own liveness. An agent that
-dials out successfully under a config that has broken everything else is exactly
-the case commit-confirm exists to catch.
+The confirm expresses **the HEAD's judgment**, never the agent's liveness —
+which the relay design makes structural: only the HEAD can originate the call,
+and an agent that dials out successfully under a config that has broken
+everything else confirms nothing, which is exactly the case commit-confirm
+exists to catch.
 
 Boot-loop recovery, because a bad config can reboot rather than merely
 disconnect:
@@ -1581,6 +1593,17 @@ a cluster that did not exist when its image was built.
 - **DPP Network Introduction timing.** Measure the PMK derivation cost on the
   weakest target; it is EC work on every association, and a re-parenting storm
   after a gateway failure will run many at once.
+- **umdns browse output shape.** The agent's §6.5 browse parses umdns's ubus
+  reply as observed, not as specified — service table, per-instance `port`,
+  `txt`, `ipv6` fields, `array: true` for TXT records. Verify against the
+  umdns version the images actually ship, on hardware; the parser is
+  deliberately tolerant, and a shape mismatch degrades to seeded-endpoints-
+  only, but silent degradation is still degradation.
+- **ubus message size over the relay.** The relay chunks the ubusd stream
+  into 4 KB data frames, which is fine for a stream — but confirm ubusd's
+  max message size and the HEAD-side client agree on limits once the Go ubus
+  client exists; a §6.3 config tarball rides inside a ubus call and is the
+  largest thing the channel carries.
 - **hwnoise footprint in the built image.** The implementation choice is
   made and interop-proven (§6.1); what remains is measuring the linked
   contribution — hwnoise plus the used subset of Monocypher under

@@ -1,0 +1,25 @@
+#!/bin/sh /etc/rc.common
+#
+# headwire-agent — design section 6.1, 6.2
+#
+# Starts after the network. Deliberately unrelated to headwire-safety
+# (invariant 2): the watchdog starts earlier, depends on nothing here, and
+# rolls back precisely when this daemon cannot reach a HEAD.
+
+START=80
+STOP=20
+
+USE_PROCD=1
+PROG=/sbin/headwire-agent
+
+start_service() {
+	procd_open_instance
+	procd_set_param command "$PROG"
+	procd_set_param stderr 1
+	procd_set_param respawn
+	# Section 2.4 wants this daemon expendable under memory pressure —
+	# killing it costs a reconnect, and the watchdog reads its silence
+	# correctly. The oom_score_adj parameter is section 12-unverified, so
+	# nothing is set here yet rather than guessing the procd syntax.
+	procd_close_instance
+}
