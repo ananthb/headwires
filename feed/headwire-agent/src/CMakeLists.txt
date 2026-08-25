@@ -43,8 +43,11 @@ add_executable(headwire-agent
 )
 target_link_libraries(headwire-agent hwnoise ${ubox} ${ubus} ${blobmsg_json})
 
-# Interop test binary; not installed on devices.
+# Interop test binaries; not installed on devices.
 add_executable(hwnoise-test-dial test_dial.c)
 target_link_libraries(hwnoise-test-dial hwnoise)
+
+add_executable(hwtest-provider test_provider.c)
+target_link_libraries(hwtest-provider ${ubox} ${ubus})
 
 install(TARGETS headwire-agent RUNTIME DESTINATION sbin)

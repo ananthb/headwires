@@ -12,8 +12,14 @@ root=$(cd "$(dirname "$0")/../.." && pwd)
 work=$(mktemp -d)
 pid=""
 
+ubusd_pid=""
+provider_pid=""
+agent_pid=""
+
 cleanup() {
-	[ -n "$pid" ] && kill "$pid" 2>/dev/null || true
+	for p in "$pid" "$ubusd_pid" "$provider_pid" "$agent_pid"; do
+		[ -n "$p" ] && kill "$p" 2>/dev/null || true
+	done
 	rm -rf "$work"
 }
 trap cleanup EXIT INT TERM
@@ -95,5 +101,70 @@ done
 kill "$agent_pid" 2>/dev/null || true
 grep -q RELAY_OK "$work/status"
 echo "== relay: $(cat "$work/status")"
+
+# Phase 3: the §6.2 proof in full. A real ubusd, a real C ubus object, and
+# the Go ubus client calling it through the Noise session and the agent's
+# relay — the exact path a config apply and the §6.4 confirm take.
+echo "== ubus over the fabric"
+kill "$pid" 2>/dev/null || true
+wait "$pid" 2>/dev/null || true
+
+ubusd -s "$work/ubusd.sock" >/dev/null 2>&1 &
+ubusd_pid=$!
+i=0
+while [ ! -S "$work/ubusd.sock" ]; do
+	i=$((i + 1))
+	[ "$i" -gt 50 ] && { echo "ubusd never came up" >&2; exit 1; }
+	sleep 0.1
+done
+
+"$work/build/hwtest-provider" "$work/ubusd.sock" > "$work/provider.log" 2>&1 &
+provider_pid=$!
+sleep 0.3
+
+echo "== ubus client direct (unix socket)"
+"$work/interop" -ubus-direct "$work/ubusd.sock"
+
+state2="$work/state2"
+mkdir -p "$state2/identity"
+
+"$work/interop" -env-out "$work/env3" \
+	-write-key "$state2/identity/static.key" \
+	-ubus-call hwtest \
+	-status-out "$work/status3" &
+pid=$!
+
+i=0
+while [ ! -s "$work/env3" ]; do
+	i=$((i + 1))
+	[ "$i" -gt 50 ] && { echo "gateway never wrote env3" >&2; exit 1; }
+	sleep 0.1
+done
+
+# shellcheck disable=SC1091
+. "$work/env3"
+
+cat > "$state2/bootstrap.json" <<EOF
+{
+  "site_id": "$HW_SITE",
+  "head_endpoints": ["$HW_HOST:$HW_PORT"],
+  "head_statics": ["$HW_HEAD_PUB"],
+  "head_verify": "$HW_HEAD_VERIFY",
+  "mgmt_vlan": 99
+}
+EOF
+
+"$work/build/headwire-agent" -d "$state2" -u "$work/ubusd.sock" -B &
+agent_pid=$!
+
+i=0
+while [ ! -s "$work/status3" ]; do
+	i=$((i + 1))
+	[ "$i" -gt 100 ] && { echo "ubus call over the fabric never completed" >&2; kill "$agent_pid" "$ubusd_pid" "$provider_pid" 2>/dev/null; exit 1; }
+	sleep 0.1
+done
+kill "$agent_pid" "$ubusd_pid" "$provider_pid" 2>/dev/null || true
+grep -q UBUS_OK "$work/status3"
+echo "== ubus: $(cat "$work/status3")"
 
 echo "== INTEROP OK"

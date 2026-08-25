@@ -152,8 +152,9 @@ seed parsing, umdns browse (§6.5), dial-all with 1 s→60 s backoff, and the
 RPC vocabulary of its own — the §6.4 confirm is a ubus call the HEAD makes
 through it. `nix develop --command sh test/interop/run.sh` proves the core
 against the Go gateway *and* runs the full daemon against a second gateway
-with a mock ubusd (RELAY_OK). Never built in a buildroot, never run against
-a real ubusd or umdns; the Go-side ubus client does not exist yet.
+with a mock ubusd (RELAY_OK), and phase 3 calls a real C ubus object
+through a real ubusd over the full tunnel with the Go ubus client
+(UBUS_OK). Never built in a buildroot; umdns browse still unverified.
 
 Discovery is written and tested live: `internal/discovery` — DNS-SD per
 §6.5, `_headwire._tcp` announce/browse with site filtering. The device side
@@ -163,8 +164,11 @@ The gateway transport is written and tested: `internal/gateway` — Noise XX
 responder per §6.1 (port, prologue, framing, frame types now pinned in the
 doc), registry-backed authorisation, session table with reconnect
 replacement, keepalive, bidirectional rekey. The `Dial` side is the reference
-the C agent must match. The ubus-over-session half is not started; it lands
-with `headwire-agent`.
+the C agent must match. `internal/ubus` is the ubus wire protocol client
+(blob/blobmsg, hello/lookup/invoke) running over `gateway.StreamConn` or a
+unix socket — proven against a real ubusd both ways. Config push and the
+§6.4 confirm are now `Call("headwire.safety", ...)` away; subscriptions
+land with telemetry.
 
 The key registry is written and tested: `internal/registry` — pending/approve/
 revoke per §5.11, `wires.signed` and `heads.signed` issuance in the §5.10
