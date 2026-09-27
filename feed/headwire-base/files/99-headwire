@@ -4,8 +4,9 @@
 #
 # Deliberately small. This runs on every WIRE regardless of profile or role, so
 # it contains only what is invariant across all of them. Anything site-shaped
-# arrives from the HEAD as a rendered config (invariant 4), and anything
-# per-device arrives in the ASU-injected bootstrap fragment.
+# arrives from the HEAD as a rendered config (invariant 4). Nothing per-device is
+# in the image (§3): the seed arrives at adoption as bootstrap.json, and the
+# identity keys are generated here at first boot.
 
 set -e
 

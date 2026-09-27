@@ -775,8 +775,9 @@ so it needs no knowledge of which WIREs exist. That eliminates the O(N²)
 credential distribution that per-WIRE SAE would have required, and removes a
 whole class of failure where one AP's credential list is stale relative to
 another's. It also removes the ordering problem that forced a separate
-credential identifier: the connector is issued at image build, and needs to know
-nothing about the WIRE's Noise identity.
+credential identifier: the HEAD signs the connector at approval, over the
+network access key the WIRE generated itself (§3), and it needs to know nothing
+about the WIRE's Noise identity.
 
 **Association is not bridging, over the air either.** With `wds_sta=1` hostapd
 creates a per-STA 4-address netdev at association and adds it to a bridge
