@@ -26,14 +26,22 @@
 
 static int read_exact(const char *path, uint8_t *buf, size_t len)
 {
-	int fd = open(path, O_RDONLY);
+	/* One byte of headroom so an overlong file reads as wrong, not truncated. */
+	uint8_t tmp[64];
+	int fd;
 	ssize_t n;
 
+	if (len >= sizeof(tmp))
+		return -1;
+	fd = open(path, O_RDONLY);
 	if (fd < 0)
 		return -1;
-	n = read(fd, buf, len + 1);
+	n = read(fd, tmp, len + 1);
 	close(fd);
-	return (size_t)n == len ? 0 : -1;
+	if ((size_t)n != len)
+		return -1;
+	memcpy(buf, tmp, len);
+	return 0;
 }
 
 static int write_atomic(const char *path, const uint8_t *buf, size_t len, mode_t mode)
