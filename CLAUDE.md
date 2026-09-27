@@ -135,14 +135,15 @@ assumption and leave it unmarked.
 
 Phase 1 (`headwire-safety`) is written: config store with the atomic symlink
 swap, 90 s commit-confirm, persistent boot counter, one-way ubus confirm, and
-both failure-injection fixtures. It compiles clean against host libubox/ubus in
-`nix develop .#device`, and has **never been built in a buildroot or run on
-hardware**. That is the next thing worth doing to it.
+both failure-injection fixtures. The whole feed builds with the OpenWrt
+25.12.5 SDK for mediatek/filogic (`feed/sdk-build.sh`); **nothing has run on
+hardware yet**. The bench is three GL.iNet Beryl AX (GL-MT3000), driven by hand
+with `test/bench/hw-bench`.
 
 Phase 0 is written: feed skeleton with `headwire-base` complete and the other
 packages as declared skeletons, plus `head/internal/asu` and the HCL generator.
-`go build ./...` and `go vet ./...` pass; nothing has been run against a real
-ASU server.
+`head build` has built a GL-MT3000 image on the public ASU
+(sysupgrade.openwrt.org) and verifies downloads against the result's sha256.
 
 `headwire-agent` is written and end-to-end tested on the host:
 `feed/headwire-agent/src/` — hwnoise (XX both roles over Monocypher plus
@@ -154,7 +155,7 @@ through it. `nix develop --command sh test/interop/run.sh` proves the core
 against the Go gateway *and* runs the full daemon against a second gateway
 with a mock ubusd (RELAY_OK), and phase 3 calls a real C ubus object
 through a real ubusd over the full tunnel with the Go ubus client
-(UBUS_OK). Never built in a buildroot; umdns browse still unverified.
+(UBUS_OK). Builds in the SDK (77 KB installed); umdns browse still unverified.
 
 Discovery is written and tested live: `internal/discovery` — DNS-SD per
 §6.5, `_headwire._tcp` announce/browse with site filtering. The device side

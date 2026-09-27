@@ -1,0 +1,49 @@
+#!/bin/sh
+# Manual bench driver, run on a WIRE over ssh. Stands in for the HEAD's side
+# of §6.4 until there is a HEAD on the bench: it stages generations through
+# the real headwire.safety ubus object and confirms (or pointedly does not).
+#
+#   hw-bench baseline   snapshot /etc/config as a generation, apply, confirm
+#   hw-bench apply F    apply fixture tarball F and do NOT confirm
+#   hw-bench confirm    confirm whatever is pending
+#   hw-bench status     safety status, store links, bootcount, recent log
+#
+# Run baseline first on a fresh device. Until something has been confirmed,
+# lastgood is /etc/headwire/bootstrap, which nothing creates yet — a fixture
+# applied first would have nothing to roll back to.
+set -eu
+
+store=/etc/headwire/config
+
+status() {
+	ubus call headwire.safety status || true
+	for l in running lastgood candidate; do
+		printf '%-10s %s\n' "$l" "$(readlink "$store/$l" 2>/dev/null || echo -)"
+	done
+	printf '%-10s %s\n' bootcount "$(cat /etc/headwire/bootcount 2>/dev/null || echo -)"
+	logread -e headwire | tail -n 15
+}
+
+case "${1:-}" in
+baseline)
+	tar -czf /tmp/hw-baseline.tar.gz -C /etc config
+	ubus call headwire.safety apply '{"tarball":"/tmp/hw-baseline.tar.gz"}'
+	ubus call headwire.safety confirm
+	status
+	;;
+apply)
+	[ -f "${2:-}" ] || { echo "usage: hw-bench apply <tarball>" >&2; exit 2; }
+	ubus call headwire.safety apply "{\"tarball\":\"$2\"}"
+	echo "applied $2; not confirming. Rollback is due in 90 s."
+	;;
+confirm)
+	ubus call headwire.safety confirm
+	;;
+status)
+	status
+	;;
+*)
+	sed -n '5,10p' "$0" | cut -c3-
+	exit 2
+	;;
+esac
