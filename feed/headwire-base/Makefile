@@ -55,6 +55,10 @@ define Package/headwire-base/description
   has no inbound listener at all.
 endef
 
+# Nothing to compile: a dependency set plus two files.
+define Build/Compile
+endef
+
 define Package/headwire-base/install
 	$(INSTALL_DIR) $(1)/etc/uci-defaults
 	$(INSTALL_BIN) ./files/99-headwire $(1)/etc/uci-defaults/99-headwire

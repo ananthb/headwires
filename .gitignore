@@ -5,3 +5,6 @@ result-*
 
 # out-of-tree cmake builds, repo root only — bldr/internal/build is source
 /build/
+
+# OpenWrt SDKs unpacked by feed/sdk-build.sh
+/.sdk/

@@ -15,7 +15,20 @@ This is not the buildroot: it says nothing about binary size (§2) or about the
 target's own libubox, and it links with Apple's `ld` rather than GNU's. A clean
 compile here means correct C against the right API, and nothing more.
 
-## Wiring it into a buildroot
+## Building for a target
+
+```sh
+nix run .#sdk -- feed/sdk-build.sh mediatek/filogic   # all packages
+nix run .#sdk -- feed/sdk-build.sh mediatek/filogic headwire-agent
+```
+
+The upstream OpenWrt SDK for the target, pinned in `flake.nix`, run in an FHS
+environment (x86_64 Linux hosts only). Packages land in
+`build/feed/<target>/`. The first run compiles the feed's upstream
+dependencies and repackages the SDK's kmods, which takes a while; later runs
+rebuild only what changed. Add a target by pinning its SDK in `flake.nix`.
+
+## Wiring it into a full buildroot
 
 ```sh
 echo "src-link headwires $(pwd)/feed" >> openwrt/feeds.conf

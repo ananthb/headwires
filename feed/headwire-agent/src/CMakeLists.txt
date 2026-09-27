@@ -17,6 +17,7 @@ endif()
 # library comes from the toolchain (nix). Same code either way.
 if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/monocypher.c)
   add_library(monocypher_lib STATIC monocypher.c)
+  target_include_directories(monocypher_lib PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
   set(monocypher monocypher_lib)
 else()
   find_library(monocypher NAMES monocypher)

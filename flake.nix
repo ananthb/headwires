@@ -94,10 +94,46 @@
             echo "headwires dev shell"
             echo "  nix develop .#head    Go toolchain only"
             echo "  nix develop .#device  C toolchain, libubox/ubus, shellcheck"
+            echo "  nix run .#sdk         OpenWrt SDK environment (x86_64 Linux)"
           '';
         };
       });
 
+      # The SDK's toolchain is prebuilt for a conventional Linux filesystem, so
+      # it runs inside an FHS environment: `nix run .#sdk -- feed/sdk-build.sh`,
+      # or `nix run .#sdk` for a shell. x86_64 Linux only — the only host
+      # upstream builds SDKs for.
+      packages.x86_64-linux.sdk =
+        let
+          pkgs = nixpkgs.legacyPackages.x86_64-linux;
+
+          # Upstream's prebuilt cross toolchain plus each target's own
+          # libubox/ubus. This, not the host shell, is what says whether the
+          # feed builds for a WIRE. Hashes are the release's sha256sums.
+          release = "25.12.5";
+          sdks = {
+            "mediatek/filogic" = pkgs.fetchurl {
+              url = "https://downloads.openwrt.org/releases/${release}/targets/mediatek/filogic/openwrt-sdk-${release}-mediatek-filogic_gcc-14.3.0_musl.Linux-x86_64.tar.zst";
+              sha256 = "ff4a38a397caa2cfe1c39e18f84ddede14878221b3593c3f2c4cfe24e3ec4c25";
+            };
+          };
+        in
+        pkgs.buildFHSEnv {
+          name = "headwires-sdk";
+          targetPkgs = p: with p; [
+            bash coreutils findutils gnugrep gnused gawk diffutils patch
+            gnumake gcc binutils pkg-config file which
+            perl python3 git wget curl rsync unzip zstd xz bzip2 gzip gnutar
+            ncurses ncurses.dev zlib zlib.dev openssl openssl.dev
+            gettext swig
+          ];
+          profile = ''
+            export HW_OPENWRT_RELEASE=${release}
+          '' + pkgs.lib.concatStrings (pkgs.lib.mapAttrsToList (t: src: ''
+            export HW_SDK_${builtins.replaceStrings [ "/" ] [ "_" ] t}=${src}
+          '') sdks);
+          runScript = "bash";
+        };
       formatter = forAllSystems (pkgs: pkgs.nixpkgs-fmt);
     };
 }
