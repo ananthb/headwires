@@ -1,0 +1,142 @@
+From 5ee50a6b9cb5eed9da3213c425b03509db860de0 Mon Sep 17 00:00:00 2001
+From: Ananth Bhaskararaman <antsub@gmail.com>
+Date: Sun, 27 Sep 2026 16:03:55 +0000
+Subject: [PATCH] ubus: accept the bridge priority from netifd
+
+The CIST bridge priority had no way in, so every bridge used the default
+and root election came down to MAC addresses. Take priority in the bridge
+config, in the same units as the kernel bridge priority, and apply it when
+the bridge is created. Absent means the default, so removing the option
+restores it.
+
+Signed-off-by: Ananth Bhaskararaman <antsub@gmail.com>
+---
+ bridge_track.c |  3 ++-
+ bridge_track.h |  2 +-
+ config.h       |  1 +
+ ubus.c         | 15 +++++++++++++++
+ worker.c       |  2 +-
+ worker.h       |  1 +
+ 6 files changed, 21 insertions(+), 3 deletions(-)
+
+diff --git a/bridge_track.c b/bridge_track.c
+index 151a03c..aab34a5 100644
+--- a/bridge_track.c
++++ b/bridge_track.c
+@@ -642,7 +642,7 @@ static int get_port_list(const char *br_ifname, struct dirent ***namelist)
+ 	return scandir(buf, namelist, not_dot_dotdot, versionsort);
+ }
+ 
+-int bridge_create(int bridge_idx, CIST_BridgeConfig *cfg)
++int bridge_create(int bridge_idx, CIST_BridgeConfig *cfg, __u8 priority)
+ {
+ 	struct dirent **namelist;
+ 	int *port_list, n_ports;
+@@ -659,6 +659,7 @@ int bridge_create(int bridge_idx, CIST_BridgeConfig *cfg)
+ 		return -1;
+ 
+ 	MSTP_IN_set_cist_bridge_config(br, cfg);
++	MSTP_IN_set_msti_bridge_config(GET_CIST_TREE(br), priority);
+ 
+ 	flags = get_flags(br->sysdeps.name);
+ 	if (flags >= 0)
+diff --git a/bridge_track.h b/bridge_track.h
+index 6c0bd4c..e1bb836 100644
+--- a/bridge_track.h
++++ b/bridge_track.h
+@@ -23,7 +23,7 @@
+ 
+ #include "mstp.h"
+ 
+-int bridge_create(int bridge_idx, CIST_BridgeConfig *cfg);
++int bridge_create(int bridge_idx, CIST_BridgeConfig *cfg, __u8 priority);
+ void bridge_delete(int bridge_idx);
+ int bridge_track_fini(void);
+ 
+diff --git a/config.h b/config.h
+index e28b463..5ecaa34 100644
+--- a/config.h
++++ b/config.h
+@@ -24,6 +24,7 @@ struct bridge_config {
+ 	struct avl_node node;
+ 	uint32_t timestamp;
+ 	CIST_BridgeConfig config;
++	__u8 priority;	/* 802.1D bridge priority, top four bits */
+ };
+ 
+ struct bridge_config *bridge_config_get(const char *name, bool create);
+diff --git a/ubus.c b/ubus.c
+index 201761c..3cc4ead 100644
+--- a/ubus.c
++++ b/ubus.c
+@@ -27,6 +27,7 @@ enum bridge_config_attr {
+ 	BRIDGE_CONFIG_HELLO_TIME,
+ 	BRIDGE_CONFIG_MAX_AGE,
+ 	BRIDGE_CONFIG_AGEING_TIME,
++	BRIDGE_CONFIG_PRIORITY,
+ 	__BRIDGE_CONFIG_MAX
+ };
+ 
+@@ -37,6 +38,7 @@ static const struct blobmsg_policy bridge_config_policy[__BRIDGE_CONFIG_MAX] = {
+ 	[BRIDGE_CONFIG_HELLO_TIME] = { "hello_time", BLOBMSG_TYPE_INT32 },
+ 	[BRIDGE_CONFIG_MAX_AGE] = { "max_age", BLOBMSG_TYPE_INT32 },
+ 	[BRIDGE_CONFIG_AGEING_TIME] = { "ageing_time", BLOBMSG_TYPE_INT32 },
++	[BRIDGE_CONFIG_PRIORITY] = { "priority", BLOBMSG_TYPE_INT32 },
+ };
+ 
+ static bool
+@@ -88,6 +90,18 @@ ubus_set_bridge_config(struct blob_attr *attr)
+ 		bc->set_bridge_max_age = true;
+ 	}
+ 
++	/* Same units as the kernel bridge priority; only the top four bits are
++	 * significant (802.1D-2004 9.2.5). Absent means the default, so removing
++	 * the option from a running bridge restores it. */
++	cfg->priority = 8;
++	if ((cur = tb[BRIDGE_CONFIG_PRIORITY]) != NULL) {
++		uint32_t prio = blobmsg_get_u32(cur);
++
++		if (prio > 0xffff)
++			return false;
++		cfg->priority = prio >> 12;
++	}
++
+ 	return true;
+ }
+ 
+@@ -141,6 +155,7 @@ ubus_bridge_state(struct ubus_context *ctx, struct ubus_object *obj,
+ 
+ 		ev.type = WORKER_EV_BRIDGE_ADD;
+ 		ev.bridge_config = cfg->config;
++		ev.bridge_priority = cfg->priority;
+ 	} else {
+ 		ev.type = WORKER_EV_BRIDGE_REMOVE;
+ 	}
+diff --git a/worker.c b/worker.c
+index 957767e..7065726 100644
+--- a/worker.c
++++ b/worker.c
+@@ -67,7 +67,7 @@ handle_worker_event(struct worker_event *ev)
+ 		packet_rcv();
+ 		break;
+ 	case WORKER_EV_BRIDGE_ADD:
+-		bridge_create(ev->bridge_idx, &ev->bridge_config);
++		bridge_create(ev->bridge_idx, &ev->bridge_config, ev->bridge_priority);
+ 		break;
+ 	case WORKER_EV_BRIDGE_REMOVE:
+ 		bridge_delete(ev->bridge_idx);
+diff --git a/worker.h b/worker.h
+index d308112..a71ac3e 100644
+--- a/worker.h
++++ b/worker.h
+@@ -30,6 +30,7 @@ struct worker_event {
+ 
+ 	int bridge_idx;
+ 	CIST_BridgeConfig bridge_config;
++	__u8 bridge_priority;
+ };
+ 
+ int worker_init(void);
+-- 
+2.55.0
+

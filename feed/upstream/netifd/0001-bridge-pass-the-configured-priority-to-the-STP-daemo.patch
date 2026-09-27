@@ -1,0 +1,56 @@
+From 7693c9580a419b326c0f52a8622c78cc34ae3c9a Mon Sep 17 00:00:00 2001
+From: Ananth Bhaskararaman <antsub@gmail.com>
+Date: Sun, 27 Sep 2026 16:03:55 +0000
+Subject: [PATCH] bridge: pass the configured priority to the STP daemon
+
+The bridge priority option only reached the kernel bridge, so a userspace
+STP daemon never saw it and every bridge ran at the protocol default. Pass
+it in stp_init, and only when it is configured, so the default on existing
+setups is unchanged.
+
+Signed-off-by: Ananth Bhaskararaman <antsub@gmail.com>
+---
+ bridge.c | 6 +++++-
+ system.h | 1 +
+ 2 files changed, 6 insertions(+), 1 deletion(-)
+
+diff --git a/bridge.c b/bridge.c
+index 0afac13..d91d2a5 100644
+--- a/bridge.c
++++ b/bridge.c
+@@ -356,6 +356,8 @@ static void bridge_stp_notify(struct bridge_state *bst)
+ 	blobmsg_add_u32(&b, "max_age", cfg->max_age);
+ 	if (cfg->flags & BRIDGE_OPT_AGEING_TIME)
+ 		blobmsg_add_u32(&b, "ageing_time", cfg->ageing_time);
++	if (cfg->flags & BRIDGE_OPT_PRIORITY)
++		blobmsg_add_u32(&b, "priority", cfg->priority);
+ 	netifd_ubus_device_notify("stp_init", b.head, 1000);
+ }
+ 
+@@ -1226,8 +1228,10 @@ bridge_apply_settings(struct bridge_state *bst, struct blob_attr **tb)
+ 	if ((cur = tb[BRIDGE_ATTR_FORWARD_DELAY]))
+ 		cfg->forward_delay = blobmsg_get_u32(cur);
+ 
+-	if ((cur = tb[BRIDGE_ATTR_PRIORITY]))
++	if ((cur = tb[BRIDGE_ATTR_PRIORITY])) {
+ 		cfg->priority = blobmsg_get_u32(cur);
++		cfg->flags |= BRIDGE_OPT_PRIORITY;
++	}
+ 
+ 	if ((cur = tb[BRIDGE_ATTR_IGMP_SNOOP]))
+ 		cfg->multicast_querier = cfg->igmp_snoop = blobmsg_get_bool(cur);
+diff --git a/system.h b/system.h
+index c221148..37ace76 100644
+--- a/system.h
++++ b/system.h
+@@ -114,6 +114,7 @@ enum bridge_opt {
+ 	BRIDGE_OPT_QUERY_INTERVAL	    = (1 << 2),
+ 	BRIDGE_OPT_QUERY_RESPONSE_INTERVAL  = (1 << 3),
+ 	BRIDGE_OPT_LAST_MEMBER_INTERVAL	    = (1 << 4),
++	BRIDGE_OPT_PRIORITY		    = (1 << 5),
+ };
+ 
+ struct bridge_config {
+-- 
+2.55.0
+

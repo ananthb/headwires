@@ -22,13 +22,13 @@ define Package/headwire-fabric
   CATEGORY:=Network
   TITLE:=Headwires fabric daemon
   #
-  # mstpd because the kernel bridge speaks 802.1D-1998, whose convergence
+  # ustp because the kernel bridge speaks 802.1D-1998, whose convergence
   # timers are far too slow (§5.1). Everything else this needs is local: port
   # roles, uplink election, parent selection and link authentication all run
   # with the HEAD unreachable, which is invariant 1 and the reason this package
   # depends on nothing HEAD-side.
   #
-  DEPENDS:=+libubox +libubus +libuci +mstpd
+  DEPENDS:=+libubox +libubus +libuci +ustp
 endef
 
 define Package/headwire-fabric/description

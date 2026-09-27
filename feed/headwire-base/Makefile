@@ -37,7 +37,7 @@ define Package/headwire-base
 	+headwire-fabric \
 	+headwire-wifi \
 	+wpad-openssl \
-	+mstpd \
+	+ustp \
 	+lldpd \
 	+usteer \
 	+dnsmasq \

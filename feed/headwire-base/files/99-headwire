@@ -6,7 +6,7 @@
 # it contains only what is invariant across all of them. Anything site-shaped
 # arrives from the HEAD as a rendered config (invariant 4). Nothing per-device is
 # in the image (§3): the seed arrives at adoption as bootstrap.json, and the
-# identity keys are generated here at first boot.
+# identity keys are generated on the device at first boot.
 
 set -e
 

@@ -75,7 +75,7 @@ Be clear-eyed about what that costs: the base install is **net heavier** than a
 stock OpenWrt AP, not lighter. Dropping luci and uhttpd saves a few MB of flash
 and very little RAM, since uhttpd only forks on request. Against that we add
 full `wpad` rather than `wpad-basic`, concurrent hostapd *and* wpa_supplicant
-on the backhaul radio, dnsmasq and odhcpd and fw4 on every WIRE, plus mstpd,
+on the backhaul radio, dnsmasq and odhcpd and fw4 on every WIRE, plus ustp,
 lldpd, usteer, and the agent. Removing the web UI does not buy headroom; it
 buys flash and a smaller attack surface.
 
@@ -215,7 +215,7 @@ rpcd HTTP transport. Add `wpad-openssl` (needed for 802.11r, SAE on client
 SSIDs, and DPP on the backhaul; the binding constraint is the `full` variant,
 since no `basic`/`mini`/`mesh` build has `CONFIG_DPP` — and `wpad-wolfssl` is
 disqualified outright while `wpad-mbedtls` is a viable size optimisation once
-its EC backend is checked at runtime, see §12), `mstpd`,
+its EC backend is checked at runtime, see §12), `ustp`,
 `lldpd`, `usteer`, `dnsmasq`, `odhcpd`, `firewall4`. No WireGuard, no OpenSSL
 for transport — the Noise implementation (§6.1) is the only crypto stack in the
 management and fabric paths.
@@ -381,10 +381,12 @@ One VLAN-filtering bridge, `br-fabric`, per WIRE.
   downstream WIRE gets its own 4-addr netdev, bridged individually once
   authorised (§5.10). `bh-ap` is deliberately not a bridge port.
 
-RSTP via `mstpd` — the kernel bridge implements 802.1D-1998 STP, whose
-convergence timers are far too slow. Bridge priorities are assigned by the
-HEAD (gateway lowest, leaves highest) so convergence is deterministic
-rather than dependent on MAC ordering.
+RSTP via `ustp`, OpenWrt's userspace STP daemon — the kernel bridge implements
+802.1D-1998 STP, whose convergence timers are far too slow. netifd hands a
+bridge with `option stp '1'` to ustpd rather than the kernel. Bridge priorities
+are assigned by the HEAD (gateway lowest, leaves highest) and rendered as the
+bridge device's `priority` option, so convergence is deterministic rather than
+dependent on MAC ordering.
 
 Unconditionally on the backhaul ports:
 
@@ -476,7 +478,7 @@ something worth handshaking may be present; the handshake proves possession of
 an enrolled private key, and only that promotes a port.
 
 Quarantine-first matters twice over: a default-trunk port leaks site VLANs into
-a customer switch, and a default-bridged port can form a loop before mstpd has
+a customer switch, and a default-bridged port can form a loop before ustp has
 said anything. Two seconds is invisible to someone plugging in a laptop.
 
 A 10 s hold-down applies before any role *change*, so a rebooting neighbour
@@ -599,7 +601,7 @@ standby chains don't all collapse onto one wired root.
 | Structural | Wireless topology | One uplink per WIRE; tree by construction |
 | Path vector | Wireless cycles | Reject parent whose `path[]` contains self |
 | Claim protocol | Wired segment + shared parent | Deterministic single claimer |
-| RSTP | Wired loops, and backstop | `mstpd`, HEAD-assigned priorities |
+| RSTP | Wired loops, and backstop | `ustp`, HEAD-assigned priorities |
 
 Unlike 802.11s, a 4-address backhaul is a normal bridged segment, so BPDUs
 traverse it correctly and the port-granularity problem that makes RSTP useless
@@ -1515,6 +1517,13 @@ a cluster that did not exist when its image was built.
 - **RSTP with DSA offload alongside a bridged 4-addr wireless port.** The
   offloaded and software paths coexisting in one bridge is the assumption under
   §5.1.
+- **ustp honours the bridge priority.** Stock ustp does not: netifd passes the
+  `priority` option only to the kernel bridge, and ustp has no way to take one,
+  so every bridge runs at 32768 and the root is the lowest MAC. §5.1's
+  HEAD-assigned priorities need two upstream patches — netifd passing
+  `priority` in `stp_init`, ustp applying it to the CIST bridge identifier —
+  kept in `feed/upstream/` until they merge. Confirm on hardware that the
+  gateway wins root election against a lower-MAC leaf.
 - **`multicast_to_unicast` on a 4-addr AP vif.** Well-established for normal AP
   vifs; confirm on 4-addr.
 - **Hot-standby association stability.** An STA associated but idle for days —
