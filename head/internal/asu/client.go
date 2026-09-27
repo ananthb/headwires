@@ -12,11 +12,14 @@ package asu
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
+	"strings"
 	"time"
 )
 
@@ -223,8 +226,17 @@ func (c *Client) Download(ctx context.Context, res *BuildResult, img Image, w io
 		return fmt.Errorf("download %s: status %d", img.Name, hres.StatusCode)
 	}
 
-	_, err = io.Copy(w, hres.Body)
-	return err
+	// The HEAD serves this file to WIREs as a sysupgrade, so bytes that do
+	// not match the build result are an error, not a warning. Returned
+	// before EOF reaches w, so a cache writer never commits them.
+	h := sha256.New()
+	if _, err := io.Copy(io.MultiWriter(w, h), hres.Body); err != nil {
+		return err
+	}
+	if got := hex.EncodeToString(h.Sum(nil)); !strings.EqualFold(got, img.SHA256) {
+		return fmt.Errorf("download %s: sha256 %s, build result says %q", img.Name, got, img.SHA256)
+	}
+	return nil
 }
 
 // BuildError is a build the server refused or failed, as opposed to a server
