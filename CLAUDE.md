@@ -182,7 +182,8 @@ The intent store and renderer are written and tested: `internal/intent`
 runtime state never rendered). `head render` exercises the path from a JSON
 intent file. Rendered output has never been applied to a real device.
 
-Not started: `deploy/`, the transport, and everything in §5.
+Not started: `deploy/`, `test/harness/`, and everything in §5
+(`headwire-fabric` and `headwire-wifi` are declared skeletons).
 
 Phase 1 before Phase 2 was deliberate and the reason still applies to whatever
 comes next: every later phase pushes configs that can sever access to a device,

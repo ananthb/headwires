@@ -30,6 +30,18 @@
               cp src/monocypher.h $out/include/
             '';
           };
+
+          # On a WIRE every ubus client that matters runs as root, and ubusd
+          # skips its ACL for uid 0. A host test runs as a user, so on Linux
+          # (SO_PEERCRED) ubusd would refuse its add_object and calls unless a
+          # root-owned ACL file names that user. macOS has no SO_PEERCRED and
+          # already sees uid 0. Make Linux match both: every client is root.
+          ubus-as-root = pkgs.ubus.overrideAttrs (old: {
+            postPatch = (old.postPatch or "") + ''
+              substituteInPlace ubusd_acl.c \
+                --replace-fail 'if (!cl || !cl->uid || !obj)' 'if (1)'
+            '';
+          });
         in
         rec {
 
@@ -65,7 +77,7 @@
             cmake
             pkg-config
             libubox
-            ubus
+            ubus-as-root
             monocypher-static
             shellcheck
           ];
