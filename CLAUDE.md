@@ -135,10 +135,13 @@ assumption and leave it unmarked.
 
 Phase 1 (`headwire-safety`) is written: config store with the atomic symlink
 swap, 90 s commit-confirm, persistent boot counter, one-way ubus confirm, and
-both failure-injection fixtures. The whole feed builds with the OpenWrt
-25.12.5 SDK for mediatek/filogic (`feed/sdk-build.sh`); **nothing has run on
-hardware yet**. The bench is three GL.iNet Beryl AX (GL-MT3000), driven by hand
-with `test/bench/hw-bench`.
+both failure-injection fixtures.
+`nix develop .#device --command sh test/safety/run.sh` runs the real daemon
+against a real ubusd under a scratch root, through first apply, confirm,
+prune, failed reload, the boot-6 path and a real 90 s expiry. The whole feed
+builds with the OpenWrt 25.12.5 SDK for mediatek/filogic (`feed/sdk-build.sh`);
+**nothing has run on hardware yet**. The bench is three GL.iNet Beryl AX
+(GL-MT3000), driven by hand with `test/bench/hw-bench`.
 
 Phase 0 is written: feed skeleton with `headwire-base` complete and the other
 packages as declared skeletons, plus `head/internal/asu` and the HCL generator.

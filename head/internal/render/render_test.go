@@ -261,3 +261,66 @@ func TestGatewayAddr(t *testing.T) {
 		t.Errorf("GatewayAddr = %q, %v", got, err)
 	}
 }
+
+// The bootstrap config is §6.4's last resort: fabric formation and the
+// tunnel, nothing else. Everything an operator declared is absent from it, so
+// no operator mistake can be what the fallback falls back into.
+func TestBootstrapConfig(t *testing.T) {
+	files := render(t)
+
+	for _, name := range []string{"system", "network", "wireless", "dhcp", "firewall", "headwire"} {
+		if _, ok := files["bootstrap/config/"+name]; !ok {
+			t.Errorf("missing bootstrap/config/%s", name)
+		}
+	}
+	for path := range files {
+		if strings.HasPrefix(path, "bootstrap/") && !strings.HasPrefix(path, "bootstrap/config/") {
+			t.Errorf("%s: bootstrap carries only config (no gateway rulesets)", path)
+		}
+	}
+
+	network := string(files["bootstrap/config/network"])
+	mgmt, err := MgmtAddr("example-site", 99, "a1b2c3d4e5f6")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(network, "option ip6addr '"+mgmt.String()+"/64'") {
+		t.Error("bootstrap loses the management address; the tunnel needs it")
+	}
+	if !strings.Contains(network, "option name 'br-fabric'") {
+		t.Error("bootstrap has no fabric bridge")
+	}
+	if strings.Count(network, "config bridge-vlan") != 1 {
+		t.Error("bootstrap bridge carries VLANs beyond mgmt")
+	}
+	if strings.Contains(network, "br-fabric.10") || strings.Contains(network, "'lan'") {
+		t.Error("bootstrap renders operator VLAN interfaces")
+	}
+
+	wireless := string(files["bootstrap/config/wireless"])
+	if !strings.Contains(wireless, "config wifi-device 'radio0'") {
+		t.Error("bootstrap drops the radios; the wireless backhaul forms on them")
+	}
+	if strings.Contains(wireless, "wifi-iface") {
+		t.Error("bootstrap carries client SSIDs")
+	}
+
+	if strings.Contains(string(files["bootstrap/config/dhcp"]), "config dhcp") {
+		t.Error("bootstrap carries address pools")
+	}
+	if strings.Count(string(files["bootstrap/config/firewall"]), "config zone") != 1 {
+		t.Error("bootstrap firewall has zones beyond mgmt")
+	}
+
+	hw := string(files["bootstrap/config/headwire"])
+	if !strings.Contains(hw, "option site_id 'example-site'") || !strings.Contains(hw, "option mgmt_vlan '99'") {
+		t.Error("bootstrap headwire config lacks what the fabric daemon needs")
+	}
+	if strings.Contains(hw, "config port") || strings.Contains(hw, "config profile") {
+		t.Error("bootstrap carries port profiles")
+	}
+
+	if !strings.Contains(string(files["manifest.json"]), `"bootstrap/config/network"`) {
+		t.Error("manifest does not hash the bootstrap files (§9 drift)")
+	}
+}

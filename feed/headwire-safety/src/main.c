@@ -1,9 +1,11 @@
 #define _GNU_SOURCE
 #include <fcntl.h>
 #include <stdio.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <syslog.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <libubox/uloop.h>
@@ -77,18 +79,35 @@ void safety_note_confirm(void)
 	if (pending) {
 		syslog(LOG_INFO, "confirmed, disarming");
 		safety_disarm_confirm();
+		store_promote_bootstrap();
 		store_prune();
 	}
+}
 
-	/*
-	 * §6.4 boot-loop recovery. The first confirm after boot starts the
-	 * five-minute clock; surviving it is what clears the counter. Further
-	 * confirms inside the window are not required and do not restart it —
-	 * what is being measured is that the device did not reboot, not that
-	 * the agent kept talking.
-	 */
-	if (bootcount_read() > 0 && !stable_timeout.pending)
-		uloop_timeout_set(&stable_timeout, HW_STABLE_TIMEOUT_MS);
+/*
+ * §6.4 boot-loop recovery: five minutes of uptime clears the counter. What is
+ * measured is that the device did not reboot, so it needs nothing from the
+ * HEAD — a counter that waited for a confirm would walk a site with its HEAD
+ * down to bootstrap-only config one power blip at a time (invariant 1).
+ * Uptime rather than a timer from our own start, so a respawn inside the
+ * window does not restart it.
+ */
+static void arm_stable(void)
+{
+	struct timespec ts;
+	int64_t up_ms, left_ms;
+
+	if (bootcount_read() == 0)
+		return;
+
+	clock_gettime(CLOCK_BOOTTIME, &ts);
+	up_ms = (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+	left_ms = HW_STABLE_TIMEOUT_MS - up_ms;
+
+	if (left_ms <= 0)
+		bootcount_clear();
+	else
+		uloop_timeout_set(&stable_timeout, (int)left_ms);
 }
 
 /*
@@ -158,6 +177,7 @@ int main(void)
 	stable_timeout.cb = stable_expired;
 
 	boot_sequence();
+	arm_stable();
 
 	/*
 	 * ubus_auto_connect retries on its own, so a ubusd that is slow or
@@ -166,6 +186,8 @@ int main(void)
 	 * rollback. A broken ubusd therefore looks exactly like a broken
 	 * config, which is the behaviour §6.4 asks for.
 	 */
+	if (HW_PREFIX[0])
+		conn.path = HW_PREFIX "/var/run/ubus/ubus.sock";
 	conn.cb = conn_established;
 	ubus_auto_connect(&conn);
 

@@ -21,7 +21,7 @@ static int mkdir_p(const char *path)
 
 static void rm_rf(const char *path)
 {
-	char *const argv[] = { (char *)"/bin/rm", (char *)"-rf", (char *)path, NULL };
+	char *const argv[] = { (char *)HW_RM, (char *)"-rf", (char *)path, NULL };
 
 	run(argv);
 }
@@ -37,6 +37,26 @@ static bool is_generation(const char *name)
 	}
 
 	return true;
+}
+
+/* rel is a link target under HW_CONFIG_DIR; true if it holds a config/ set. */
+static bool has_config(const char *rel)
+{
+	char path[512];
+	struct stat st;
+
+	if (snprintf(path, sizeof(path), "%s/%s/config", HW_CONFIG_DIR, rel) >= (int)sizeof(path))
+		return false;
+
+	return stat(path, &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+/* True if target is generation rel itself or something inside it. */
+static bool within(const char *target, const char *rel)
+{
+	size_t n = strlen(rel);
+
+	return !strncmp(target, rel, n) && (target[n] == '\0' || target[n] == '/');
 }
 
 static int next_generation(void)
@@ -94,7 +114,7 @@ int store_stage(const char *tarball)
 	 * that escapes into the generation directory therefore reaches nothing.
 	 */
 	char *const argv[] = {
-		(char *)"/bin/tar", (char *)"-xzf", (char *)tarball,
+		(char *)HW_TAR, (char *)"-xzf", (char *)tarball,
 		(char *)"-C", dir, NULL
 	};
 
@@ -124,12 +144,22 @@ int store_commit(void)
 
 	/*
 	 * §6.4 step 2. On the very first apply there is no running generation
-	 * to preserve, so lastgood points at the bootstrap config — which is
-	 * the correct thing to fall back to, and means the rollback path is
-	 * never the one discovering that lastgood is missing.
+	 * to preserve, so lastgood is the bootstrap config: the one held from
+	 * an earlier confirm, or else the candidate's own. The HEAD renders a
+	 * bootstrap subtree into every generation for exactly this apply. A
+	 * generation without one, with nothing held, is refused — applying it
+	 * would leave a rollback with nowhere to go.
 	 */
-	if (link_target(HW_RUNNING, running, sizeof(running)) < 0)
-		strcpy(running, HW_BOOTSTRAP);
+	if (link_target(HW_RUNNING, running, sizeof(running)) < 0 &&
+	    link_target(HW_BOOTSTRAP, running, sizeof(running)) < 0) {
+		if (snprintf(running, sizeof(running), "%s/bootstrap", candidate) >= (int)sizeof(running) ||
+		    !has_config(running)) {
+			syslog(LOG_CRIT, "refusing %s: no bootstrap config to roll back to", candidate);
+			return -1;
+		}
+		if (link_set(HW_BOOTSTRAP, running) < 0)
+			return -1;
+	}
 
 	if (link_set(HW_LASTGOOD, running) < 0)
 		return -1;
@@ -161,11 +191,38 @@ int store_revert_lastgood(void)
 
 int store_revert_bootstrap(void)
 {
-	if (link_set(HW_RUNNING, HW_BOOTSTRAP) < 0)
+	char bootstrap[256];
+
+	if (link_target(HW_BOOTSTRAP, bootstrap, sizeof(bootstrap)) < 0) {
+		syslog(LOG_CRIT, "no bootstrap config held, nothing to revert to");
+		return -1;
+	}
+
+	if (link_set(HW_RUNNING, bootstrap) < 0)
 		return -1;
 
-	syslog(LOG_WARNING, "reverted to bootstrap-only config");
+	syslog(LOG_WARNING, "reverted to bootstrap-only config %s", bootstrap);
 	return store_apply();
+}
+
+void store_promote_bootstrap(void)
+{
+	char running[256], bootstrap[256];
+
+	if (link_target(HW_RUNNING, running, sizeof(running)) < 0)
+		return;
+
+	/*
+	 * A confirmed generation's bootstrap subtree becomes the one held. A
+	 * running config that is itself a bootstrap subtree has none, and the
+	 * held one stays as it is.
+	 */
+	if (snprintf(bootstrap, sizeof(bootstrap), "%s/bootstrap", running) >= (int)sizeof(bootstrap) ||
+	    !has_config(bootstrap))
+		return;
+
+	if (link_set(HW_BOOTSTRAP, bootstrap) == 0)
+		syslog(LOG_INFO, "bootstrap config is now %s", bootstrap);
 }
 
 int store_apply(void)
@@ -181,16 +238,15 @@ int store_apply(void)
 
 void store_prune(void)
 {
-	char running[256], lastgood[256], candidate[256];
+	static const char *const links[] = { HW_RUNNING, HW_LASTGOOD, HW_CANDIDATE, HW_BOOTSTRAP };
+	char targets[4][256];
 	struct dirent *e;
 	DIR *d;
 
-	if (link_target(HW_RUNNING, running, sizeof(running)) < 0)
-		running[0] = '\0';
-	if (link_target(HW_LASTGOOD, lastgood, sizeof(lastgood)) < 0)
-		lastgood[0] = '\0';
-	if (link_target(HW_CANDIDATE, candidate, sizeof(candidate)) < 0)
-		candidate[0] = '\0';
+	for (size_t i = 0; i < 4; i++) {
+		if (link_target(links[i], targets[i], sizeof(targets[i])) < 0)
+			targets[i][0] = '\0';
+	}
 
 	d = opendir(HW_GEN_DIR);
 	if (!d)
@@ -211,8 +267,10 @@ void store_prune(void)
 		 * knob would be a tunable nobody can pick a defensible value for
 		 * (invariant 5), and reachability answers the question exactly.
 		 */
-		if (!strcmp(rel, running) || !strcmp(rel, lastgood) ||
-		    !strcmp(rel, candidate))
+		bool referenced = false;
+		for (size_t i = 0; i < 4; i++)
+			referenced |= targets[i][0] && within(targets[i], rel);
+		if (referenced)
 			continue;
 
 		if (snprintf(path, sizeof(path), "%s/%s", HW_GEN_DIR, e->d_name) >= (int)sizeof(path))

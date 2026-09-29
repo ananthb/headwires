@@ -8,16 +8,16 @@
 #   hw-bench confirm    confirm whatever is pending
 #   hw-bench status     safety status, store links, bootcount, recent log
 #
-# Run baseline first on a fresh device. Until something has been confirmed,
-# lastgood is /etc/headwire/bootstrap, which nothing creates yet — a fixture
-# applied first would have nothing to roll back to.
+# Run baseline first on a fresh device. A first apply needs a bootstrap subtree
+# to roll back to (§6.4), which fixtures do not carry; baseline supplies the
+# device's own config as both the generation and its bootstrap.
 set -eu
 
 store=/etc/headwire/config
 
 status() {
 	ubus call headwire.safety status || true
-	for l in running lastgood candidate; do
+	for l in running lastgood candidate bootstrap; do
 		printf '%-10s %s\n' "$l" "$(readlink "$store/$l" 2>/dev/null || echo -)"
 	done
 	printf '%-10s %s\n' bootcount "$(cat /etc/headwire/bootcount 2>/dev/null || echo -)"
@@ -26,7 +26,11 @@ status() {
 
 case "${1:-}" in
 baseline)
-	tar -czf /tmp/hw-baseline.tar.gz -C /etc config
+	rm -rf /tmp/hw-baseline
+	mkdir -p /tmp/hw-baseline/bootstrap
+	cp -a /etc/config /tmp/hw-baseline/config
+	cp -a /etc/config /tmp/hw-baseline/bootstrap/config
+	tar -czf /tmp/hw-baseline.tar.gz -C /tmp/hw-baseline .
 	ubus call headwire.safety apply '{"tarball":"/tmp/hw-baseline.tar.gz"}'
 	ubus call headwire.safety confirm
 	status

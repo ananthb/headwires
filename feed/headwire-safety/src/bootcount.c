@@ -48,6 +48,6 @@ int bootcount_clear(void)
 	if (write_int(HW_BOOTCOUNT, 0) < 0)
 		return -1;
 
-	syslog(LOG_INFO, "bootcount cleared after sustained confirm");
+	syslog(LOG_INFO, "bootcount cleared after five minutes up");
 	return 0;
 }

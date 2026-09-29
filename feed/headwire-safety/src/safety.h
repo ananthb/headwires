@@ -19,21 +19,33 @@
  * and that is a design question, not a coding one.
  */
 #define HW_CONFIRM_TIMEOUT_MS	(90 * 1000)	/* commit-confirm window */
-#define HW_STABLE_TIMEOUT_MS	(300 * 1000)	/* sustained confirm clears bootcount */
+#define HW_STABLE_TIMEOUT_MS	(300 * 1000)	/* this much uptime clears bootcount */
 #define HW_BOOTCOUNT_LASTGOOD	3		/* above this, revert to lastgood */
 #define HW_BOOTCOUNT_BOOTSTRAP	5		/* above this, bootstrap-only */
 
-#define HW_ROOT		"/etc/headwire"
+/*
+ * HW_PREFIX is empty on a WIRE. test/safety/run.sh builds with a scratch
+ * directory here, so the real binary runs on a dev host against a fake root;
+ * every path this daemon touches or executes is under it.
+ */
+#ifndef HW_PREFIX
+#define HW_PREFIX	""
+#endif
+
+#define HW_ROOT		HW_PREFIX "/etc/headwire"
 #define HW_CONFIG_DIR	HW_ROOT "/config"
 #define HW_GEN_DIR	HW_CONFIG_DIR "/gen"
 #define HW_RUNNING	HW_CONFIG_DIR "/running"
 #define HW_LASTGOOD	HW_CONFIG_DIR "/lastgood"
 #define HW_CANDIDATE	HW_CONFIG_DIR "/candidate"
-#define HW_BOOTSTRAP	HW_ROOT "/bootstrap"
+#define HW_BOOTSTRAP	HW_CONFIG_DIR "/bootstrap"
 #define HW_BOOTCOUNT	HW_ROOT "/bootcount"
-#define HW_PENDING	"/var/run/headwire.pending"
-#define HW_BOOTED	"/var/run/headwire.booted"
-#define HW_APPLY	"/sbin/headwire-apply"
+#define HW_PENDING	HW_PREFIX "/var/run/headwire.pending"
+#define HW_BOOTED	HW_PREFIX "/var/run/headwire.booted"
+#define HW_APPLY	HW_PREFIX "/sbin/headwire-apply"
+#define HW_REBOOT	HW_PREFIX "/sbin/reboot"
+#define HW_TAR		HW_PREFIX "/bin/tar"
+#define HW_RM		HW_PREFIX "/bin/rm"
 
 /* store.c — the generation store and the atomic pointer swap */
 
@@ -50,6 +62,9 @@ int store_revert_lastgood(void);
 
 /* The >5 boot path: fabric formation and tunnel, nothing else. */
 int store_revert_bootstrap(void);
+
+/* On confirm: hold the running generation's bootstrap subtree, if it has one. */
+void store_promote_bootstrap(void);
 
 /*
  * Copy the current running generation over /etc/config and reload services.

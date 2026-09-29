@@ -145,7 +145,7 @@ int link_target(const char *link, char *buf, size_t len)
 
 void hw_reboot(const char *why)
 {
-	char *const argv[] = { (char *)"/sbin/reboot", NULL };
+	char *const argv[] = { (char *)HW_REBOOT, NULL };
 
 	/*
 	 * Rollbacks are a hard error in §9's observability list, so this is

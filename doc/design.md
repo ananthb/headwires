@@ -1050,10 +1050,17 @@ watchdog below, and it is much simpler than incremental UCI transactions.
 Tarball layout:
 
 ```
-config/          → /etc/config, wholesale
-gateway/         → /etc/headwire/gateway, the pre-staged rulesets (§5.9)
-manifest.json    generation number, wire_id, per-file sha256
+config/            → /etc/config, wholesale
+gateway/           → /etc/headwire/gateway, the pre-staged rulesets (§5.9)
+bootstrap/config/  the bootstrap-only config, held for §6.4
+manifest.json      generation number, wire_id, per-file sha256
 ```
+
+The bootstrap-only config is the same render with every operator decision
+removed: the fabric bridge with the management VLAN alone, the management
+address, the radios with no SSIDs, the mgmt firewall zone, the fabric daemon's
+site settings and no port profiles. It rides in every generation so that the
+WIRE always holds a current one, including before anything was ever confirmed.
 
 The manifest is what §9's drift detection compares: rendering is
 deterministic — same intent, same WIRE, same hardware, same bytes — so config
@@ -1075,6 +1082,7 @@ the HEAD.
   running      -> gen/<n>, currently applied
   lastgood     -> gen/<m>, last confirmed-working
   candidate    -> gen/<k>, staged
+  bootstrap    -> gen/<b>/bootstrap, the bootstrap-only config held
 /etc/headwire/bootcount   persistent
 ```
 
@@ -1094,6 +1102,12 @@ Apply sequence:
 4. Arm a 90 s procd timer, touch `/var/run/headwire.pending`.
 5. Agent confirms (below) → clear pending, disarm.
 6. Timer expires → restore `lastgood/`, reload, reboot if reload fails.
+
+`bootstrap` moves on each confirm to that generation's own `bootstrap/`
+subtree. On the first apply a WIRE ever takes there is no running generation
+and nothing confirmed, so `lastgood` and `bootstrap` both point at the
+candidate's own subtree; a generation that arrives without one, with nothing
+held, is refused rather than applied with nowhere to roll back to.
 
 **The confirm is one-way, and absence is the trigger.** `headwire-safety`
 exposes a ubus object with a single `confirm` method and never calls out to
@@ -1121,11 +1135,15 @@ exists to catch.
 Boot-loop recovery, because a bad config can reboot rather than merely
 disconnect:
 
-- Increment `bootcount` at boot. The first confirm after boot starts a 5-minute
-  timer; surviving it clears the counter. Further confirms inside the window are
-  not required and do not restart it — what is being measured is that the device
-  did not reboot, not that the agent kept talking, and a counter that also
-  tracked agent health would be depending on agent state through the back door.
+- Increment `bootcount` at boot; five minutes of uptime clears it. What is
+  measured is that the device did not reboot, so the clear needs nothing from
+  the HEAD: a counter that waited for a confirm would walk a site whose HEAD is
+  down to bootstrap-only config one power cut at a time, and the site must run
+  with the HEAD unreachable (invariant 1). The clock is uptime, not time since
+  the watchdog started, so a respawn inside the five minutes does not restart
+  it. A config that reboots the device later than that is caught by neither
+  the counter nor the confirm window.
+
   The increment is per boot, not per daemon start, or a crash-looping watchdog
   would drive itself through both thresholds and revert a blameless config.
 - `bootcount > 3` → revert to `lastgood/`.

@@ -42,6 +42,16 @@ type Device struct {
 	Radios []Radio `json:"radios"`
 }
 
+// scope is how much of the intent a render carries. The full config carries
+// every operator decision; the bootstrap config carries none of them: no VLAN
+// but mgmt, no zones, no client SSIDs, no port profiles.
+type scope struct {
+	vlans []intent.VLAN
+	zones []intent.Zone
+	ssids []intent.SSID
+	ports bool
+}
+
 // Manifest identifies a rendered set: which intent generation, for which
 // WIRE, hashing which files. §9's drift detection compares these hashes.
 type Manifest struct {
@@ -51,7 +61,8 @@ type Manifest struct {
 }
 
 // Render produces the tarball contents for one WIRE: config/* applied
-// wholesale to /etc/config, gateway/* pre-staged for promotion (§5.9), and
+// wholesale to /etc/config, gateway/* pre-staged for promotion (§5.9),
+// bootstrap/config/* as the WIRE's last-resort fallback (§6.4), and
 // manifest.json. Deterministic byte-for-byte.
 func Render(it *intent.Intent, w *intent.Wire, dev *Device, gen int64) (map[string][]byte, error) {
 	if err := it.Validate(); err != nil {
@@ -62,15 +73,34 @@ func Render(it *intent.Intent, w *intent.Wire, dev *Device, gen int64) (map[stri
 		return nil, err
 	}
 
+	full := scope{
+		vlans: effectiveVLANs(it),
+		zones: effectiveZones(it),
+		ssids: it.SSIDs,
+		ports: true,
+	}
+
+	// The bootstrap config is the empty scope: fabric formation and the
+	// tunnel, nothing else (§6.4). Rendered into every generation so the
+	// WIRE always holds a current one, including before anything was ever
+	// confirmed.
+	var boot scope
+
 	files := map[string][]byte{
-		"config/system":    renderSystem(it, w),
-		"config/network":   renderNetwork(it, w, mgmtAddr),
-		"config/wireless":  renderWireless(it, dev),
-		"config/dhcp":      renderDHCP(it, false),
-		"config/firewall":  renderFirewall(it, false),
-		"config/headwire":  renderHeadwire(it, w, gen),
-		"gateway/dhcp":     renderDHCP(it, true),
-		"gateway/firewall": renderFirewall(it, true),
+		"config/system":             renderSystem(it, w),
+		"config/network":            renderNetwork(it, w, mgmtAddr, full),
+		"config/wireless":           renderWireless(it, dev, full),
+		"config/dhcp":               renderDHCP(it, full, false),
+		"config/firewall":           renderFirewall(it, full, false),
+		"config/headwire":           renderHeadwire(it, w, gen, full),
+		"gateway/dhcp":              renderDHCP(it, full, true),
+		"gateway/firewall":          renderFirewall(it, full, true),
+		"bootstrap/config/system":   renderSystem(it, w),
+		"bootstrap/config/network":  renderNetwork(it, w, mgmtAddr, boot),
+		"bootstrap/config/wireless": renderWireless(it, dev, boot),
+		"bootstrap/config/dhcp":     renderDHCP(it, boot, false),
+		"bootstrap/config/firewall": renderFirewall(it, boot, false),
+		"bootstrap/config/headwire": renderHeadwire(it, w, gen, boot),
 	}
 
 	m := Manifest{Generation: gen, WireID: w.WireID, Files: make(map[string]string, len(files))}
@@ -156,7 +186,7 @@ func renderSystem(it *intent.Intent, w *intent.Wire) []byte {
 	return f.bytes()
 }
 
-func renderNetwork(it *intent.Intent, w *intent.Wire, mgmtAddr netip.Addr) []byte {
+func renderNetwork(it *intent.Intent, w *intent.Wire, mgmtAddr netip.Addr, s scope) []byte {
 	var f uciFile
 
 	f.section("interface", "loopback")
@@ -183,7 +213,7 @@ func renderNetwork(it *intent.Intent, w *intent.Wire, mgmtAddr netip.Addr) []byt
 	// bridge-vlan sections declare the VLAN set so the fabric daemon knows
 	// what a trunk carries; port lists stay runtime.
 	vlanIDs := []int{it.Site.MgmtVLAN}
-	for _, v := range effectiveVLANs(it) {
+	for _, v := range s.vlans {
 		vlanIDs = append(vlanIDs, v.ID)
 	}
 	sort.Ints(vlanIDs)
@@ -205,7 +235,7 @@ func renderNetwork(it *intent.Intent, w *intent.Wire, mgmtAddr netip.Addr) []byt
 	// ifaces and firewall zones attach here; traffic switches, it does not
 	// route, except at the gateway — where promotion adds the addresses at
 	// runtime (§5.9).
-	for _, v := range effectiveVLANs(it) {
+	for _, v := range s.vlans {
 		f.section("interface", vlanIfname(v.ID))
 		f.option("device", fmt.Sprintf("br-fabric.%d", v.ID))
 		f.option("proto", "none")
@@ -231,7 +261,7 @@ func renderNetwork(it *intent.Intent, w *intent.Wire, mgmtAddr netip.Addr) []byt
 	return f.bytes()
 }
 
-func renderWireless(it *intent.Intent, dev *Device) []byte {
+func renderWireless(it *intent.Intent, dev *Device, s scope) []byte {
 	var f uciFile
 
 	f.comment("client SSIDs only; backhaul vifs are created by headwire-wifi with")
@@ -251,7 +281,7 @@ func renderWireless(it *intent.Intent, dev *Device) []byte {
 		f.optionBool("disabled", false)
 	}
 
-	ssids := append([]intent.SSID(nil), it.SSIDs...)
+	ssids := append([]intent.SSID(nil), s.ssids...)
 	sort.Slice(ssids, func(a, b int) bool { return ssids[a].Name < ssids[b].Name })
 
 	for i, s := range ssids {
@@ -285,7 +315,7 @@ func renderWireless(it *intent.Intent, dev *Device) []byte {
 // the gateway variant ignore=0, and promotion swaps which file is live
 // (§5.9). DNS-wise every WIRE is a caching forwarder; the servers file is
 // runtime state written by the fabric daemon as the root moves.
-func renderDHCP(it *intent.Intent, gateway bool) []byte {
+func renderDHCP(it *intent.Intent, s scope, gateway bool) []byte {
 	var f uciFile
 
 	f.section("dnsmasq", "")
@@ -306,7 +336,7 @@ func renderDHCP(it *intent.Intent, gateway bool) []byte {
 	// No pool for the management VLAN: management addresses are derived, not
 	// leased (§5.12).
 
-	for _, v := range effectiveVLANs(it) {
+	for _, v := range s.vlans {
 		if v.NoDHCP {
 			continue
 		}
@@ -332,7 +362,7 @@ func renderDHCP(it *intent.Intent, gateway bool) []byte {
 // forward only within themselves. The gateway variant adds the wan zone with
 // NAT and forwards internet-flagged zones out (§5.9). Both are in every
 // tarball so promotion needs no HEAD round-trip.
-func renderFirewall(it *intent.Intent, gateway bool) []byte {
+func renderFirewall(it *intent.Intent, s scope, gateway bool) []byte {
 	var f uciFile
 
 	f.section("defaults", "")
@@ -348,7 +378,7 @@ func renderFirewall(it *intent.Intent, gateway bool) []byte {
 	f.option("output", "ACCEPT")
 	f.option("forward", "REJECT")
 
-	zones := effectiveZones(it)
+	zones := s.zones
 
 	for _, z := range zones {
 		f.section("zone", "")
@@ -401,7 +431,7 @@ func renderFirewall(it *intent.Intent, gateway bool) []byte {
 // renderHeadwire is the fabric daemon's own config: the operator decisions it
 // enforces locally, and the generation number that §9's drift detection
 // reports back.
-func renderHeadwire(it *intent.Intent, w *intent.Wire, gen int64) []byte {
+func renderHeadwire(it *intent.Intent, w *intent.Wire, gen int64, s scope) []byte {
 	var f uciFile
 
 	f.section("headwire", "main")
@@ -416,6 +446,10 @@ func renderHeadwire(it *intent.Intent, w *intent.Wire, gen int64) []byte {
 	f.option("adoption", adoption)
 	if w.WANPort != "" {
 		f.option("wan_port", w.WANPort)
+	}
+
+	if !s.ports {
+		return f.bytes()
 	}
 
 	ports := make([]string, 0, len(w.Ports))
