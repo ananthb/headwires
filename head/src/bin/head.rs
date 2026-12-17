@@ -1,0 +1,538 @@
+//! Command `head` is the Headwires controller (design §7).
+
+use std::fs::{self, File};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+
+use anyhow::{bail, Context, Result};
+use clap::{Args, Parser, Subcommand};
+use serde::de::DeserializeOwned;
+use serde::Serialize;
+use tokio::sync::watch;
+use tracing_subscriber::EnvFilter;
+
+use head::{asu, controller, gateway, hcl, intent, registry, render};
+
+#[derive(Parser)]
+#[command(name = "head", about = "Headwires controller")]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Run the HEAD controller gateway and reconciliation loop (§6, §7)
+    Serve(ServeArgs),
+    /// Emit bootstrap.json seed for WIRE devices (§3)
+    Bootstrap(BootstrapArgs),
+    /// Manage WIRE device enrollment (list|pending|approve|revoke|add-pending)
+    Registry(RegistryArgs),
+    /// Manage site intent generations (propose|current|history|rollback)
+    Intent(IntentArgs),
+    /// Render one WIRE's config set from an intent file (§7)
+    Render(RenderArgs),
+    /// Build one image via ASU (§3)
+    Build(BuildArgs),
+    /// Generate the hardware compatibility list (§2.5)
+    Hcl(HclArgs),
+}
+
+#[derive(Args)]
+struct ServeArgs {
+    /// Controller state directory
+    #[arg(long)]
+    state: PathBuf,
+    /// Site ID
+    #[arg(long)]
+    site: String,
+    /// TCP listen address
+    #[arg(long, default_value_t = format!(":{}", gateway::MGMT_PORT))]
+    listen: String,
+    /// Optional fallback device JSON file (radios)
+    #[arg(long)]
+    device: Option<PathBuf>,
+    /// Disable mDNS service announcement
+    #[arg(long = "no-mdns")]
+    no_mdns: bool,
+}
+
+#[derive(Args)]
+struct BootstrapArgs {
+    /// Controller state directory
+    #[arg(long)]
+    state: PathBuf,
+    /// Site ID
+    #[arg(long)]
+    site: String,
+    /// HEAD endpoint host:port (repeatable or comma-separated)
+    #[arg(long = "endpoint", value_delimiter = ',')]
+    endpoints: Vec<String>,
+    /// Management VLAN ID
+    #[arg(long = "mgmt-vlan", default_value_t = 4094)]
+    mgmt_vlan: u16,
+}
+
+#[derive(Args)]
+struct RegistryArgs {
+    /// Controller state directory
+    #[arg(long, global = true)]
+    state: Option<PathBuf>,
+    /// Site ID
+    #[arg(long, global = true)]
+    site: Option<String>,
+    #[command(subcommand)]
+    action: RegistryAction,
+}
+
+#[derive(Subcommand)]
+enum RegistryAction {
+    /// List approved WIREs
+    List,
+    /// List pending WIREs
+    Pending,
+    /// Approve a pending WIRE
+    Approve {
+        /// wire_id (12 hex chars)
+        #[arg(long)]
+        wire: String,
+        /// Actor name for audit trail
+        #[arg(long, default_value = "operator")]
+        by: String,
+    },
+    /// Revoke an approved WIRE
+    Revoke {
+        /// wire_id (12 hex chars)
+        #[arg(long)]
+        wire: String,
+        /// Actor name for audit trail
+        #[arg(long, default_value = "operator")]
+        by: String,
+    },
+    /// Add a WIRE public key to the pending queue
+    AddPending {
+        /// WIRE X25519 public key (64 hex chars)
+        #[arg(long)]
+        pubkey: String,
+        /// Actor name for audit trail
+        #[arg(long, default_value = "operator")]
+        by: String,
+    },
+}
+
+#[derive(Args)]
+struct IntentArgs {
+    /// Controller state directory
+    #[arg(long, global = true)]
+    state: Option<PathBuf>,
+    #[command(subcommand)]
+    action: IntentAction,
+}
+
+#[derive(Subcommand)]
+enum IntentAction {
+    /// Propose a new intent generation from a JSON file
+    Propose {
+        /// Intent JSON file
+        #[arg(long)]
+        file: PathBuf,
+        /// Author for audit trail
+        #[arg(long, default_value = "operator")]
+        author: String,
+        /// Comment for audit trail
+        #[arg(long, default_value = "")]
+        comment: String,
+    },
+    /// Show the current intent generation
+    Current,
+    /// Show recent intent generations
+    History,
+    /// Roll back to a previous generation
+    Rollback {
+        /// Generation number
+        #[arg(long)]
+        gen: i64,
+        /// Author for audit trail
+        #[arg(long, default_value = "operator")]
+        author: String,
+    },
+}
+
+#[derive(Args)]
+struct RenderArgs {
+    /// Intent JSON file
+    #[arg(long)]
+    intent: PathBuf,
+    /// wire_id to render for
+    #[arg(long)]
+    wire: String,
+    /// Device JSON file (radios)
+    #[arg(long)]
+    device: PathBuf,
+    /// Generation number to stamp
+    #[arg(long = "gen", alias = "generation", default_value_t = 0)]
+    gen: i64,
+    /// Output directory
+    #[arg(long)]
+    out: PathBuf,
+}
+
+#[derive(Args)]
+struct BuildArgs {
+    /// OpenWrt release to build against
+    #[arg(long = "release", alias = "version")]
+    release: String,
+    /// Target, e.g. ath79/generic
+    #[arg(long)]
+    target: String,
+    /// Device profile
+    #[arg(long)]
+    profile: String,
+    /// Comma-separated package set
+    #[arg(long, default_value = "headwire-base")]
+    packages: String,
+    /// ASU base URL
+    #[arg(long)]
+    server: String,
+    /// Image cache directory
+    #[arg(long)]
+    cache: PathBuf,
+    /// Optional output path to copy the built image to
+    #[arg(long)]
+    out: Option<PathBuf>,
+}
+
+#[derive(Args)]
+struct HclArgs {
+    /// JSON file listing profiles to attempt
+    #[arg(long)]
+    profiles: PathBuf,
+    /// JSON file of free-RAM measurements (optional)
+    #[arg(long = "measurements", alias = "measured")]
+    measurements: Option<PathBuf>,
+    /// OpenWrt release to build against
+    #[arg(long = "release", alias = "version")]
+    release: String,
+    /// Comma-separated package set
+    #[arg(long, default_value = "headwire-base")]
+    packages: String,
+    /// ASU base URL
+    #[arg(long)]
+    server: String,
+    /// Concurrent build attempts
+    #[arg(long = "concurrency", alias = "parallel", default_value_t = 4)]
+    concurrency: usize,
+    /// Output format: markdown or json
+    #[arg(long, default_value = "markdown")]
+    format: String,
+    /// Optional output file (defaults to stdout)
+    #[arg(long)]
+    out: Option<PathBuf>,
+}
+
+#[tokio::main]
+async fn main() {
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(io::stderr)
+        .init();
+
+    let cli = Cli::parse();
+
+    let res = match cli.command {
+        Commands::Serve(args) => run_serve(args).await,
+        Commands::Bootstrap(args) => run_bootstrap(args),
+        Commands::Registry(args) => run_registry(args),
+        Commands::Intent(args) => run_intent(args),
+        Commands::Render(args) => run_render(args),
+        Commands::Build(args) => run_build(args).await,
+        Commands::Hcl(args) => run_hcl(args).await,
+    };
+
+    if let Err(err) = res {
+        eprintln!("head: {err:#}");
+        std::process::exit(1);
+    }
+}
+
+async fn run_serve(args: ServeArgs) -> Result<()> {
+    let device = match args.device {
+        Some(path) => Some(read_json::<render::Device>(&path)?),
+        None => None,
+    };
+
+    let ctrl = controller::Controller::open(controller::Config {
+        state_dir: args.state,
+        site_id: args.site,
+        device,
+        device_for: None,
+        disable_discovery: args.no_mdns,
+    })?;
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    tokio::spawn(async move {
+        wait_for_shutdown_signal().await;
+        let _ = shutdown_tx.send(true);
+    });
+
+    let res = ctrl.serve(&args.listen, shutdown_rx).await;
+    ctrl.close();
+    res
+}
+
+async fn wait_for_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut sigterm = signal(SignalKind::terminate()).expect("install SIGTERM handler");
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = sigterm.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+fn run_bootstrap(args: BootstrapArgs) -> Result<()> {
+    let ctrl = controller::Controller::open(controller::Config {
+        state_dir: args.state,
+        site_id: args.site.clone(),
+        device: None,
+        device_for: None,
+        disable_discovery: true,
+    })?;
+
+    let endpoints: Vec<String> = args
+        .endpoints
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    let raw = controller::bootstrap_json(
+        &args.site,
+        &ctrl.static_key.public,
+        &ctrl.registry.verify_key(),
+        &endpoints,
+        args.mgmt_vlan,
+    )?;
+
+    io::stdout().write_all(&raw)?;
+    Ok(())
+}
+
+fn run_registry(args: RegistryArgs) -> Result<()> {
+    let state = args
+        .state
+        .ok_or_else(|| anyhow::anyhow!("--state and --site are required"))?;
+    let site = args
+        .site
+        .ok_or_else(|| anyhow::anyhow!("--state and --site are required"))?;
+
+    let reg = registry::Registry::open(&state, &site)?;
+
+    match args.action {
+        RegistryAction::List => {
+            let approved = reg.approved_list()?;
+            write_json(&approved)
+        }
+        RegistryAction::Pending => {
+            let pending = reg.pending_list()?;
+            write_json(&pending)
+        }
+        RegistryAction::Approve { wire, by } => {
+            let (ver, _) = reg.approve(&wire, &by)?;
+            println!("approved {wire} (wires.signed v{ver})");
+            Ok(())
+        }
+        RegistryAction::Revoke { wire, by } => {
+            let (ver, _) = reg.revoke(&wire, &by)?;
+            println!("revoked {wire} (wires.signed v{ver})");
+            Ok(())
+        }
+        RegistryAction::AddPending { pubkey, by } => {
+            let pub_bytes = hex::decode(pubkey.trim())
+                .map_err(|_| anyhow::anyhow!("--pubkey must be 64 hex characters (32 bytes)"))?;
+            if pub_bytes.len() != 32 {
+                bail!("--pubkey must be 64 hex characters (32 bytes)");
+            }
+            match reg.report_pending(&pub_bytes, &by, "cli")? {
+                Some(p) => write_json(&p),
+                None => {
+                    let id = registry::wire_id(&pub_bytes);
+                    println!("wire {} is already approved", hex::encode(id));
+                    Ok(())
+                }
+            }
+        }
+    }
+}
+
+fn run_intent(args: IntentArgs) -> Result<()> {
+    let state = args
+        .state
+        .ok_or_else(|| anyhow::anyhow!("--state is required"))?;
+
+    create_dir_0700(&state)?;
+    let store = intent::Store::open(&state.join("intent.db"))?;
+
+    match args.action {
+        IntentAction::Propose {
+            file,
+            author,
+            comment,
+        } => {
+            let it: intent::Intent = read_json(&file)?;
+            let gen = store.propose(&it, &author, &comment)?;
+            println!("generation {gen}");
+            Ok(())
+        }
+        IntentAction::Current => {
+            let (it, gen) = store.current()?;
+            #[derive(Serialize)]
+            struct CurrentOut {
+                generation: i64,
+                intent: intent::Intent,
+            }
+            write_json(&CurrentOut {
+                generation: gen,
+                intent: it,
+            })
+        }
+        IntentAction::History => {
+            let hist = store.history(50)?;
+            write_json(&hist)
+        }
+        IntentAction::Rollback { gen, author } => {
+            if gen <= 0 {
+                bail!("--gen must be positive for rollback");
+            }
+            let new_gen = store.rollback(gen, &author)?;
+            println!("generation {new_gen} (rolled back to {gen})");
+            Ok(())
+        }
+    }
+}
+
+fn run_render(args: RenderArgs) -> Result<()> {
+    let it: intent::Intent = read_json(&args.intent)?;
+    let dev: render::Device = read_json(&args.device)?;
+
+    let Some(w) = it.wire_by_id(&args.wire) else {
+        bail!("wire {} is not in the intent", args.wire);
+    };
+
+    let files = render::render(&it, w, &dev, args.gen)?;
+
+    for (rel, content) in &files {
+        let dst = args.out.join(rel);
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(&dst, content)?;
+        println!("{}", dst.display());
+    }
+    Ok(())
+}
+
+async fn run_build(args: BuildArgs) -> Result<()> {
+    let req = asu::BuildRequest {
+        version: args.release,
+        target: args.target,
+        profile: args.profile,
+        packages: split_packages(&args.packages),
+    };
+
+    let client = asu::Client::new(args.server);
+    let cache = asu::Cache::new(args.cache);
+    let path = client.build_cached(&cache, &req).await?;
+
+    if let Some(out) = args.out {
+        if let Some(parent) = out.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        fs::copy(&path, &out)
+            .with_context(|| format!("copy {} to {}", path.display(), out.display()))?;
+        println!("{}", out.display());
+    } else {
+        println!("{}", path.display());
+    }
+    Ok(())
+}
+
+async fn run_hcl(args: HclArgs) -> Result<()> {
+    let list: Vec<hcl::Profile> = read_json(&args.profiles)?;
+    let measurements: Vec<hcl::Measurement> = match args.measurements {
+        Some(path) => read_json(&path)?,
+        None => Vec::new(),
+    };
+
+    let mut gen = hcl::Generator::new(
+        asu::Client::new(args.server),
+        args.release,
+        split_packages(&args.packages),
+    );
+    gen.concurrency = args.concurrency;
+
+    let entries = gen.generate(&list, &measurements).await?;
+
+    let mut out_writer: Box<dyn Write> = match args.out {
+        Some(path) => {
+            if let Some(parent) = path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    fs::create_dir_all(parent)?;
+                }
+            }
+            Box::new(File::create(&path)?)
+        }
+        None => Box::new(io::stdout().lock()),
+    };
+
+    if args.format == "json" {
+        hcl::write_json(&mut out_writer, &entries)
+    } else {
+        hcl::write_markdown(&mut out_writer, &entries)
+    }
+}
+
+fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T> {
+    let raw = fs::read(path).with_context(|| format!("read {}", path.display()))?;
+    serde_json::from_slice(&raw).with_context(|| format!("parse {}", path.display()))
+}
+
+fn write_json<T: Serialize>(v: &T) -> Result<()> {
+    let mut raw = serde_json::to_vec_pretty(v)?;
+    raw.push(b'\n');
+    io::stdout().write_all(&raw)?;
+    Ok(())
+}
+
+fn split_packages(s: &str) -> Vec<String> {
+    s.split(',')
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn create_dir_0700(dir: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)?;
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(dir)?;
+    }
+    Ok(())
+}

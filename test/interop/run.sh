@@ -1,6 +1,6 @@
 #!/bin/sh
 #
-# C↔Go transport interop (§6.1): build the C dialler, stand up the Go
+# C↔Rust transport interop (§6.1): build the C dialler, stand up the Rust
 # gateway, and prove the two Noise implementations agree byte for byte.
 #
 # Run from the repo root inside the dev shell:
@@ -28,8 +28,9 @@ echo "== building C dialler"
 cmake -S "$root/feed/headwire-agent/src" -B "$work/build" -Wno-dev >/dev/null
 cmake --build "$work/build" >/dev/null
 
-echo "== building Go gateway"
-(cd "$root/head" && go build -o "$work/interop" ./cmd/interop)
+echo "== building Rust gateway"
+cargo build --manifest-path "$root/head/Cargo.toml" --bin interop >/dev/null
+cp "${CARGO_TARGET_DIR:-$root/head/target}/debug/interop" "$work/interop"
 
 echo "== starting gateway"
 "$work/interop" -env-out "$work/env" &
@@ -103,7 +104,7 @@ grep -q RELAY_OK "$work/status"
 echo "== relay: $(cat "$work/status")"
 
 # Phase 3: the §6.2 proof in full. A real ubusd, a real C ubus object, and
-# the Go ubus client calling it through the Noise session and the agent's
+# the Rust ubus client calling it through the Noise session and the agent's
 # relay — the exact path a config apply and the §6.4 confirm take.
 echo "== ubus over the fabric"
 kill "$pid" 2>/dev/null || true

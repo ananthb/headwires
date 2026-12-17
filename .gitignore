@@ -8,3 +8,6 @@ result-*
 
 # OpenWrt SDKs unpacked by feed/sdk-build.sh
 /.sdk/
+
+# Rust build artifacts
+/head/target/

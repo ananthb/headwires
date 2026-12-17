@@ -1,0 +1,1152 @@
+//! Wires together the HEAD's gateway, registry, intent store, renderer,
+//! discovery announcer, and ubus reconciliation loop (design §6.2, §6.4, §7).
+
+pub mod bootstrap;
+pub mod key;
+pub mod tarball;
+
+pub use bootstrap::bootstrap_json;
+pub use key::load_or_create_key;
+pub use tarball::pack_tarball;
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex as StdMutex};
+
+use anyhow::{bail, Context, Result};
+use base64::Engine as _;
+use serde_json::{Map, Value};
+use tokio::net::TcpListener;
+use tokio::sync::{watch, Mutex as AsyncMutex};
+use tokio::task::JoinSet;
+use tracing::{info, warn};
+
+use crate::{discovery, gateway, intent, registry, render, ubus};
+
+/// Configures a [`Controller`].
+#[derive(Default)]
+pub struct Config {
+    pub state_dir: PathBuf,
+    pub site_id: String,
+    /// Optional fallback device if no per-wire device callback returns one.
+    pub device: Option<render::Device>,
+    /// Optional per-wire device lookup.
+    pub device_for: Option<Arc<dyn Fn(&str) -> Option<render::Device> + Send + Sync>>,
+    pub disable_discovery: bool,
+}
+
+#[derive(Clone)]
+enum SessionReady {
+    Pending,
+    Ready(Arc<ubus::Client>),
+    Failed,
+}
+
+struct WireSession {
+    wire_id: String,
+    session: Arc<gateway::Session>,
+    feeder: gateway::StreamFeeder,
+    ready_rx: watch::Receiver<SessionReady>,
+    reconcile_mu: AsyncMutex<()>,
+}
+
+struct ControllerInner {
+    intent: Arc<intent::Store>,
+    device: Option<render::Device>,
+    device_for: Option<Arc<dyn Fn(&str) -> Option<render::Device> + Send + Sync>>,
+    disable_discovery: bool,
+
+    sessions: StdMutex<SessionTables>,
+}
+
+#[derive(Default)]
+struct SessionTables {
+    /// Keyed by `Arc::as_ptr(&session) as usize`.
+    by_session: HashMap<usize, Arc<WireSession>>,
+    by_wire: HashMap<String, Arc<WireSession>>,
+}
+
+impl ControllerInner {
+    fn device_for_wire(&self, wire_id: &str) -> render::Device {
+        if let Some(ref f) = self.device_for {
+            if let Some(dev) = f(wire_id) {
+                return dev;
+            }
+        }
+        if let Some(ref dev) = self.device {
+            return dev.clone();
+        }
+        render::Device::default()
+    }
+}
+
+/// The running HEAD: terminates WIRE Noise sessions, speaks ubus over each
+/// session's data stream, and reconciles each WIRE to the current intent
+/// generation with the §6.4 apply/confirm safety flow.
+pub struct Controller {
+    pub site_id: String,
+    pub static_key: gateway::Keypair,
+    pub registry: Arc<registry::Registry>,
+    pub intent: Arc<intent::Store>,
+    pub gateway: Arc<gateway::Server>,
+
+    inner: Arc<ControllerInner>,
+}
+
+impl Controller {
+    /// Opens or initializes the controller's state directory (`head.key`,
+    /// `registry.db` + `signing.key`, `intent.db`) and returns a ready
+    /// [`Controller`].
+    pub fn open(cfg: Config) -> Result<Self> {
+        if cfg.state_dir.as_os_str().is_empty() {
+            bail!("state directory is required");
+        }
+        if cfg.site_id.is_empty() {
+            bail!("site_id is required");
+        }
+
+        create_dir_0700(&cfg.state_dir)?;
+
+        let static_key = load_or_create_key(&cfg.state_dir.join("head.key"))
+            .context("head static key")?;
+
+        let reg = Arc::new(
+            registry::Registry::open(&cfg.state_dir, &cfg.site_id).context("open registry")?,
+        );
+
+        let store = Arc::new(
+            intent::Store::open(&cfg.state_dir.join("intent.db")).context("open intent store")?,
+        );
+
+        let inner = Arc::new(ControllerInner {
+            intent: Arc::clone(&store),
+            device: cfg.device,
+            device_for: cfg.device_for,
+            disable_discovery: cfg.disable_discovery,
+            sessions: StdMutex::new(SessionTables::default()),
+        });
+
+        let inner_data = Arc::clone(&inner);
+        let on_data: gateway::OnDataFn = Arc::new(move |sess, data| {
+            let key = Arc::as_ptr(sess) as usize;
+            let feeder = {
+                let tables = inner_data.sessions.lock().unwrap();
+                tables.by_session.get(&key).map(|ws| ws.feeder.clone())
+            };
+            if let Some(feeder) = feeder {
+                feeder.feed(data);
+            }
+        });
+
+        let inner_up = Arc::clone(&inner);
+        let on_session_up: gateway::OnSessionUpFn = Arc::new(move |sess| {
+            on_session_up_impl(Arc::clone(&inner_up), sess);
+        });
+
+        let gw = Arc::new(
+            gateway::Server::new(Arc::clone(&reg), static_key.clone(), cfg.site_id.clone())
+                .with_on_data(on_data)
+                .with_on_session_up(on_session_up),
+        );
+
+        Ok(Self {
+            site_id: cfg.site_id,
+            static_key,
+            registry: reg,
+            intent: store,
+            gateway: gw,
+            inner,
+        })
+    }
+
+    /// Closes all active gateway sessions.
+    pub fn close(&self) {
+        self.gateway.close_all();
+    }
+
+    /// Listens on `listen_addr`, optionally announces via mDNS (§6.5), and
+    /// serves gateway sessions until `shutdown` signals `true` (or its sender
+    /// drops).
+    pub async fn serve(
+        &self,
+        listen_addr: &str,
+        shutdown: watch::Receiver<bool>,
+    ) -> Result<()> {
+        let bind_addr = if listen_addr.is_empty() {
+            format!("0.0.0.0:{}", gateway::MGMT_PORT)
+        } else if listen_addr.starts_with(':') {
+            format!("0.0.0.0{listen_addr}")
+        } else {
+            listen_addr.to_string()
+        };
+
+        let listener = TcpListener::bind(&bind_addr).await?;
+        let local_addr = listener.local_addr()?;
+
+        let mut _announcer = None;
+        if !self.inner.disable_discovery {
+            let head_id = registry::wire_id(&self.static_key.public);
+            match discovery::announce(local_addr.port(), &self.site_id, head_id) {
+                Ok(ann) => {
+                    info!(
+                        head_id = %hex::encode(head_id),
+                        port = local_addr.port(),
+                        "mDNS discovery active"
+                    );
+                    _announcer = Some(ann);
+                }
+                Err(err) => {
+                    warn!(%err, "mDNS discovery announce failed; continuing without mDNS");
+                }
+            }
+        }
+
+        info!(addr = %local_addr, site_id = %self.site_id, "controller listening");
+
+        self.gateway.serve(listener, shutdown).await
+    }
+
+    /// Reconciles all currently connected WIREs against the current intent
+    /// generation.
+    pub async fn reconcile_all(&self) {
+        let list: Vec<Arc<WireSession>> = {
+            let tables = self.inner.sessions.lock().unwrap();
+            tables.by_wire.values().cloned().collect()
+        };
+
+        let mut join_set = JoinSet::new();
+        for ws in list {
+            let inner = Arc::clone(&self.inner);
+            join_set.spawn(async move {
+                let mut rx = ws.ready_rx.clone();
+                let client = loop {
+                    let state = rx.borrow().clone();
+                    match state {
+                        SessionReady::Pending => {
+                            tokio::select! {
+                                biased;
+                                _ = ws.session.wait_closed() => return,
+                                res = rx.changed() => {
+                                    if res.is_err() {
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                        SessionReady::Ready(cl) => break cl,
+                        SessionReady::Failed => return,
+                    }
+                };
+
+                if let Err(err) = reconcile(&inner, &ws, &client).await {
+                    warn!(wire_id = %ws.wire_id, %err, "reconcile failed");
+                }
+            });
+        }
+
+        while join_set.join_next().await.is_some() {}
+    }
+}
+
+fn on_session_up_impl(inner: Arc<ControllerInner>, sess: Arc<gateway::Session>) {
+    let conn = gateway::StreamConn::new(Arc::clone(&sess));
+    let feeder = conn.feeder();
+    let (ready_tx, ready_rx) = watch::channel(SessionReady::Pending);
+
+    let ws = Arc::new(WireSession {
+        wire_id: sess.wire_id.clone(),
+        session: Arc::clone(&sess),
+        feeder,
+        ready_rx,
+        reconcile_mu: AsyncMutex::new(()),
+    });
+
+    {
+        let mut tables = inner.sessions.lock().unwrap();
+        let key = Arc::as_ptr(&sess) as usize;
+        tables.by_session.insert(key, Arc::clone(&ws));
+        tables.by_wire.insert(sess.wire_id.clone(), Arc::clone(&ws));
+    }
+
+    tokio::spawn(async move {
+        run_session(inner, ws, conn, ready_tx).await;
+    });
+}
+
+async fn run_session(
+    inner: Arc<ControllerInner>,
+    ws: Arc<WireSession>,
+    conn: gateway::StreamConn,
+    ready_tx: watch::Sender<SessionReady>,
+) {
+    let client = match ubus::Client::connect(conn).await {
+        Ok(cl) => Arc::new(cl),
+        Err(err) => {
+            let _ = ready_tx.send(SessionReady::Failed);
+            warn!(wire_id = %ws.wire_id, %err, "ubus handshake failed");
+            ws.session.wait_closed().await;
+            cleanup_session(&inner, &ws);
+            return;
+        }
+    };
+
+    let _ = ready_tx.send(SessionReady::Ready(Arc::clone(&client)));
+
+    if let Err(err) = reconcile(&inner, &ws, &client).await {
+        warn!(wire_id = %ws.wire_id, %err, "initial reconcile failed");
+    }
+
+    ws.session.wait_closed().await;
+    client.close();
+    cleanup_session(&inner, &ws);
+}
+
+fn cleanup_session(inner: &ControllerInner, ws: &Arc<WireSession>) {
+    let mut tables = inner.sessions.lock().unwrap();
+    let key = Arc::as_ptr(&ws.session) as usize;
+    tables.by_session.remove(&key);
+    if let Some(current) = tables.by_wire.get(&ws.wire_id) {
+        if Arc::ptr_eq(current, ws) {
+            tables.by_wire.remove(&ws.wire_id);
+        }
+    }
+}
+
+async fn reconcile(
+    inner: &ControllerInner,
+    ws: &WireSession,
+    client: &ubus::Client,
+) -> Result<()> {
+    let _guard = ws.reconcile_mu.lock().await;
+
+    // 1. Read current safety status over ubus.
+    let mut status = client
+        .call("headwire.safety", "status", Map::new())
+        .await
+        .context("safety status")?;
+
+    // 2. If a previous apply is awaiting confirmation (§6.4 step 5), confirm
+    // now that the WIRE is reachable again, then re-read status.
+    if as_bool(status.get("confirm_pending")) {
+        info!(wire_id = %ws.wire_id, "confirming pending generation");
+        client
+            .call("headwire.safety", "confirm", Map::new())
+            .await
+            .context("safety confirm")?;
+        status = client
+            .call("headwire.safety", "status", Map::new())
+            .await
+            .context("safety status after confirm")?;
+    }
+
+    // 3. Load current intent and locate this WIRE.
+    let (it, gen) = match inner.intent.current() {
+        Ok(pair) => pair,
+        Err(err) if err.downcast_ref::<intent::NoGenerationsError>().is_some() => return Ok(()),
+        Err(err) => return Err(err).context("intent current"),
+    };
+
+    let Some(w) = it.wire_by_id(&ws.wire_id) else {
+        info!(
+            wire_id = %ws.wire_id,
+            generation = gen,
+            "wire not in current intent; skipping push"
+        );
+        return Ok(());
+    };
+
+    // 4. Check running generation.
+    if as_i64(status.get("generation")) == Some(gen) {
+        info!(wire_id = %ws.wire_id, generation = gen, "wire converged");
+        return Ok(());
+    }
+
+    // 5. Render config set, pack tarball, and push via headwire.safety apply.
+    let dev = inner.device_for_wire(&ws.wire_id);
+    let files = render::render(&it, w, &dev, gen)
+        .with_context(|| format!("render wire {} gen {}", ws.wire_id, gen))?;
+    let tgz = pack_tarball(&files).context("pack tarball")?;
+
+    info!(
+        wire_id = %ws.wire_id,
+        generation = gen,
+        tarball_bytes = tgz.len(),
+        "applying generation"
+    );
+
+    let mut apply_args = Map::new();
+    apply_args.insert(
+        "tarball_b64".to_string(),
+        Value::String(base64::engine::general_purpose::STANDARD.encode(&tgz)),
+    );
+
+    if let Err(err) = client.call("headwire.safety", "apply", apply_args).await {
+        if is_session_drop(&ws.session, &err) {
+            info!(
+                wire_id = %ws.wire_id,
+                generation = gen,
+                %err,
+                "session dropped during apply; will confirm on reconnect"
+            );
+            return Ok(());
+        }
+        return Err(err).context("safety apply");
+    }
+
+    // 6. Apply succeeded without dropping the session: verify reachability via
+    // status, then confirm.
+    if let Err(err) = client.call("headwire.safety", "status", Map::new()).await {
+        if is_session_drop(&ws.session, &err) {
+            info!(
+                wire_id = %ws.wire_id,
+                generation = gen,
+                %err,
+                "session dropped after apply; will confirm on reconnect"
+            );
+            return Ok(());
+        }
+        return Err(err).context("safety status after apply");
+    }
+    if let Err(err) = client.call("headwire.safety", "confirm", Map::new()).await {
+        if is_session_drop(&ws.session, &err) {
+            info!(
+                wire_id = %ws.wire_id,
+                generation = gen,
+                %err,
+                "session dropped before confirm; will confirm on reconnect"
+            );
+            return Ok(());
+        }
+        return Err(err).context("safety confirm after apply");
+    }
+
+    info!(
+        wire_id = %ws.wire_id,
+        generation = gen,
+        "generation applied and confirmed"
+    );
+    Ok(())
+}
+
+fn is_session_drop(session: &gateway::Session, err: &anyhow::Error) -> bool {
+    if err.downcast_ref::<ubus::StatusError>().is_some() {
+        return false;
+    }
+    if session.is_closed() {
+        return true;
+    }
+    for cause in err.chain() {
+        if let Some(io_err) = cause.downcast_ref::<std::io::Error>() {
+            if matches!(
+                io_err.kind(),
+                std::io::ErrorKind::UnexpectedEof
+                    | std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionAborted
+            ) {
+                return true;
+            }
+        }
+    }
+    let msg = err.to_string().to_lowercase();
+    msg.contains("eof") || msg.contains("closed") || msg.contains("broken pipe")
+}
+
+fn as_bool(v: Option<&Value>) -> bool {
+    match v {
+        Some(Value::Bool(b)) => *b,
+        Some(Value::Number(n)) => n
+            .as_i64()
+            .map(|x| x != 0)
+            .or_else(|| n.as_u64().map(|x| x != 0))
+            .or_else(|| n.as_f64().map(|x| x != 0.0))
+            .unwrap_or(false),
+        _ => false,
+    }
+}
+
+fn as_i64(v: Option<&Value>) -> Option<i64> {
+    match v {
+        Some(Value::Number(n)) => n
+            .as_i64()
+            .or_else(|| n.as_u64().map(|x| x as i64))
+            .or_else(|| n.as_f64().map(|x| x as i64)),
+        _ => None,
+    }
+}
+
+fn create_dir_0700(dir: &std::path::Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(dir)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use std::collections::BTreeMap;
+    use std::io::Read;
+    use std::net::SocketAddr;
+    use std::time::Duration;
+
+    use flate2::read::GzDecoder;
+    use rand::RngCore;
+    use serde_json::json;
+    use tempfile::TempDir;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+    use tokio::sync::{mpsc, oneshot};
+
+    use crate::gateway::noise::{read_frame, write_frame, MAX_NOISE_MSG};
+    use crate::gateway::{FRAME_DATA, FRAME_PING, FRAME_PONG, FRAME_REKEY};
+
+    #[test]
+    fn test_load_or_create_key() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("sub").join("head.key");
+
+        let k1 = load_or_create_key(&path).expect("create key");
+        assert_eq!(k1.private.len(), 32);
+        assert_eq!(k1.public.len(), 32);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let perm = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(perm, 0o600, "key permissions = {perm:o}, want 0600");
+        }
+
+        let k2 = load_or_create_key(&path).expect("reload key");
+        assert_eq!(k1.private, k2.private);
+        assert_eq!(k1.public, k2.public);
+
+        let bad_path = dir.path().join("bad.key");
+        std::fs::write(&bad_path, b"short").unwrap();
+        assert!(
+            load_or_create_key(&bad_path).is_err(),
+            "expected error on truncated key file"
+        );
+    }
+
+    #[test]
+    fn test_pack_tarball() {
+        let mut files = BTreeMap::new();
+        files.insert("z/last".to_string(), b"last\n".to_vec());
+        files.insert("a/first".to_string(), b"first\n".to_vec());
+        files.insert(
+            "manifest.json".to_string(),
+            b"{\"generation\":1}\n".to_vec(),
+        );
+
+        let b1 = pack_tarball(&files).expect("pack_tarball 1");
+        let b2 = pack_tarball(&files).expect("pack_tarball 2");
+        assert_eq!(b1, b2, "pack_tarball is not deterministic");
+
+        let gz = GzDecoder::new(&b1[..]);
+        let mut ar = tar::Archive::new(gz);
+        let mut names = Vec::new();
+        let mut got = BTreeMap::new();
+
+        for entry in ar.entries().unwrap() {
+            let mut entry = entry.unwrap();
+            let hdr = entry.header();
+            assert_eq!(hdr.mode().unwrap(), 0o644);
+            assert_eq!(hdr.uid().unwrap(), 0);
+            assert_eq!(hdr.gid().unwrap(), 0);
+            assert_eq!(hdr.mtime().unwrap(), 0);
+            let name = entry.path().unwrap().to_string_lossy().into_owned();
+            let mut data = Vec::new();
+            entry.read_to_end(&mut data).unwrap();
+            names.push(name.clone());
+            got.insert(name, data);
+        }
+
+        assert_eq!(names, vec!["a/first", "manifest.json", "z/last"]);
+        assert_eq!(got, files);
+    }
+
+    #[test]
+    fn test_bootstrap_json() {
+        let head_key = gateway::generate_keypair();
+        let mut seed = [0u8; 32];
+        rand::rngs::OsRng.fill_bytes(&mut seed);
+        let signing = ed25519_dalek::SigningKey::from_bytes(&seed);
+        let verify = signing.verifying_key();
+
+        let eps = vec!["192.0.2.1:7788".to_string(), "[fd00::1]:7788".to_string()];
+        let raw = bootstrap_json("home-site", &head_key.public, &verify, &eps, 4094)
+            .expect("bootstrap_json");
+
+        let parsed: Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(parsed["site_id"], "home-site");
+        assert_eq!(parsed["head_verify"], hex::encode(verify.as_bytes()));
+        assert_eq!(parsed["mgmt_vlan"], 4094);
+        assert_eq!(parsed["head_statics"], json!([hex::encode(head_key.public)]));
+        assert_eq!(parsed["head_endpoints"], json!(eps));
+
+        // Optional fields omitted when empty / 0.
+        let raw_min = bootstrap_json("home-site", &head_key.public, &verify, &[], 0)
+            .expect("bootstrap_json minimal");
+        let parsed_min: Value = serde_json::from_slice(&raw_min).unwrap();
+        assert!(parsed_min.get("head_endpoints").is_none());
+        assert!(parsed_min.get("mgmt_vlan").is_none());
+    }
+
+    // --- In-process mock WIRE (Noise initiator + mock ubusd server) ---
+
+    struct MockWire {
+        in_rx: tokio::io::DuplexStream,
+        out_tx: mpsc::UnboundedSender<(u8, Vec<u8>)>,
+        close_tx: watch::Sender<bool>,
+    }
+
+    impl MockWire {
+        async fn dial(
+            addr: SocketAddr,
+            dev_key: &gateway::Keypair,
+            head_pub: &[u8; 32],
+            site_id: &str,
+        ) -> Self {
+            let mut stream = TcpStream::connect(addr).await.expect("dial");
+            let transport = gateway::dial(&mut stream, dev_key, head_pub, site_id)
+                .await
+                .expect("noise dial");
+
+            let (mut reader, mut writer) = stream.into_split();
+            let transport = Arc::new(StdMutex::new(transport));
+            let (in_rx, mut in_tx) = tokio::io::duplex(64 * 1024);
+            let (out_tx, mut out_rx) = mpsc::unbounded_channel::<(u8, Vec<u8>)>();
+            let (close_tx, mut close_rx_r) = watch::channel(false);
+            let mut close_rx_w = close_tx.subscribe();
+
+            // Writer task
+            let t_w = Arc::clone(&transport);
+            tokio::spawn(async move {
+                let mut ct_buf = vec![0u8; MAX_NOISE_MSG];
+                loop {
+                    let msg = tokio::select! {
+                        biased;
+                        _ = close_rx_w.changed() => break,
+                        m = out_rx.recv() => match m {
+                            Some(m) => m,
+                            None => break,
+                        }
+                    };
+                    let mut pt = Vec::with_capacity(1 + msg.1.len());
+                    pt.push(msg.0);
+                    pt.extend_from_slice(&msg.1);
+                    let n = {
+                        let mut t = t_w.lock().unwrap();
+                        match t.write_message(&pt, &mut ct_buf) {
+                            Ok(n) => n,
+                            Err(_) => break,
+                        }
+                    };
+                    if write_frame(&mut writer, &ct_buf[..n]).await.is_err() {
+                        break;
+                    }
+                }
+            });
+
+            // Reader task
+            let t_r = Arc::clone(&transport);
+            let pong_tx = out_tx.clone();
+            tokio::spawn(async move {
+                let mut pt_buf = vec![0u8; MAX_NOISE_MSG];
+                loop {
+                    let ct = tokio::select! {
+                        biased;
+                        _ = close_rx_r.changed() => break,
+                        res = read_frame(&mut reader) => match res {
+                            Ok(ct) => ct,
+                            Err(_) => break,
+                        }
+                    };
+                    let n = {
+                        let mut t = t_r.lock().unwrap();
+                        match t.read_message(&ct, &mut pt_buf) {
+                            Ok(n) => n,
+                            Err(_) => break,
+                        }
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    match pt_buf[0] {
+                        FRAME_DATA => {
+                            if in_tx.write_all(&pt_buf[1..n]).await.is_err() {
+                                break;
+                            }
+                        }
+                        FRAME_PING => {
+                            let _ = pong_tx.send((FRAME_PONG, Vec::new()));
+                        }
+                        FRAME_REKEY => {
+                            t_r.lock().unwrap().rekey_incoming();
+                        }
+                        _ => {}
+                    }
+                }
+            });
+
+            Self {
+                in_rx,
+                out_tx,
+                close_tx,
+            }
+        }
+
+        fn close(&self) {
+            let _ = self.close_tx.send(true);
+        }
+
+        fn write_ubus_msg(&self, typ: u8, seq: u16, peer: u32, attrs: &[u8]) {
+            let mut buf = Vec::with_capacity(12 + attrs.len());
+            buf.push(0);
+            buf.push(typ);
+            buf.extend_from_slice(&seq.to_be_bytes());
+            buf.extend_from_slice(&peer.to_be_bytes());
+            buf.extend_from_slice(&((4 + attrs.len()) as u32).to_be_bytes());
+            buf.extend_from_slice(attrs);
+            for chunk in buf.chunks(gateway::AGENT_CHUNK) {
+                let _ = self.out_tx.send((FRAME_DATA, chunk.to_vec()));
+            }
+        }
+
+        async fn read_ubus_msg(&mut self) -> Result<(u8, u16, u32, Vec<u8>)> {
+            let mut hdr = [0u8; 12];
+            self.in_rx.read_exact(&mut hdr).await?;
+            let cont_len =
+                (u32::from_be_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]) & 0x00ff_ffff) as usize;
+            let mut body = vec![0u8; cont_len - 4];
+            self.in_rx.read_exact(&mut body).await?;
+            Ok((
+                hdr[1],
+                u16::from_be_bytes([hdr[2], hdr[3]]),
+                u32::from_be_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]),
+                body,
+            ))
+        }
+
+        async fn serve_mock_ubus<F>(mut self, mut handler: F)
+        where
+            F: FnMut(&str, Option<&Map<String, Value>>) -> (Option<Map<String, Value>>, bool),
+        {
+            const UBUS_MSG_HELLO: u8 = 0;
+            const UBUS_MSG_STATUS: u8 = 1;
+            const UBUS_MSG_DATA: u8 = 2;
+            const UBUS_MSG_LOOKUP: u8 = 4;
+            const UBUS_MSG_INVOKE: u8 = 5;
+
+            const ATTR_STATUS: u8 = 1;
+            const ATTR_OBJ_PATH: u8 = 2;
+            const ATTR_OBJ_ID: u8 = 3;
+            const ATTR_METHOD: u8 = 4;
+            const ATTR_DATA: u8 = 7;
+
+            const SAFETY_OBJ_ID: u32 = 0x1234_5678;
+
+            // Send HELLO.
+            self.write_ubus_msg(UBUS_MSG_HELLO, 0, 1, &[]);
+
+            while let Ok((typ, seq, _peer, body)) = self.read_ubus_msg().await {
+                let attrs = parse_plain_attrs(&body);
+                match typ {
+                    UBUS_MSG_LOOKUP => {
+                        let path = attrs
+                            .get(&ATTR_OBJ_PATH)
+                            .and_then(|raw| raw.strip_suffix(&[0]))
+                            .map(|b| String::from_utf8_lossy(b).into_owned())
+                            .unwrap_or_default();
+                        if path.is_empty() || path == "headwire.safety" {
+                            let mut data = Vec::new();
+                            put_plain_attr_string(&mut data, ATTR_OBJ_PATH, "headwire.safety");
+                            put_plain_attr_u32(&mut data, ATTR_OBJ_ID, SAFETY_OBJ_ID);
+                            self.write_ubus_msg(UBUS_MSG_DATA, seq, 0, &data);
+                        }
+                        let mut st = Vec::new();
+                        put_plain_attr_u32(&mut st, ATTR_STATUS, 0);
+                        self.write_ubus_msg(UBUS_MSG_STATUS, seq, 0, &st);
+                    }
+                    UBUS_MSG_INVOKE => {
+                        let method = attrs
+                            .get(&ATTR_METHOD)
+                            .and_then(|raw| raw.strip_suffix(&[0]))
+                            .map(|b| String::from_utf8_lossy(b).into_owned())
+                            .unwrap_or_default();
+                        let args = attrs
+                            .get(&ATTR_DATA)
+                            .and_then(|raw| ubus::decode_msg(raw).ok());
+
+                        let (reply, drop_conn) = handler(&method, args.as_ref());
+                        if drop_conn {
+                            self.close();
+                            return;
+                        }
+                        if let Some(reply_map) = reply {
+                            if let Ok(enc) = ubus::encode_msg(&reply_map) {
+                                let mut resp = Vec::new();
+                                put_plain_attr(&mut resp, ATTR_DATA, &enc);
+                                self.write_ubus_msg(UBUS_MSG_DATA, seq, SAFETY_OBJ_ID, &resp);
+                            }
+                        }
+                        let mut st = Vec::new();
+                        put_plain_attr_u32(&mut st, ATTR_STATUS, 0);
+                        self.write_ubus_msg(UBUS_MSG_STATUS, seq, SAFETY_OBJ_ID, &st);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn put_plain_attr(buf: &mut Vec<u8>, id: u8, payload: &[u8]) {
+        let hdr = ((id as u32) << 24) | ((4 + payload.len()) as u32);
+        buf.extend_from_slice(&hdr.to_be_bytes());
+        buf.extend_from_slice(payload);
+        while buf.len() % 4 != 0 {
+            buf.push(0);
+        }
+    }
+
+    fn put_plain_attr_string(buf: &mut Vec<u8>, id: u8, s: &str) {
+        let mut p = s.as_bytes().to_vec();
+        p.push(0);
+        put_plain_attr(buf, id, &p);
+    }
+
+    fn put_plain_attr_u32(buf: &mut Vec<u8>, id: u8, v: u32) {
+        put_plain_attr(buf, id, &v.to_be_bytes());
+    }
+
+    fn parse_plain_attrs(mut b: &[u8]) -> HashMap<u8, Vec<u8>> {
+        let mut out = HashMap::new();
+        while b.len() >= 4 {
+            let hdr = u32::from_be_bytes([b[0], b[1], b[2], b[3]]);
+            let alen = (hdr & 0x00ff_ffff) as usize;
+            if alen < 4 || alen > b.len() {
+                break;
+            }
+            let id = ((hdr & 0x7f00_0000) >> 24) as u8;
+            out.insert(id, b[4..alen].to_vec());
+            let adv = ((alen + 3) & !3).min(b.len());
+            b = &b[adv..];
+        }
+        out
+    }
+
+    fn sample_intent(site_id: &str, wire_id: &str, pub_hex: &str) -> intent::Intent {
+        intent::Intent {
+            site: intent::Site {
+                site_id: site_id.to_string(),
+                name: "Test Site".to_string(),
+                domain: "test".to_string(),
+                country: "US".to_string(),
+                mgmt_vlan: 4094,
+                meshing: false,
+                adoption: String::new(),
+            },
+            wires: vec![intent::Wire {
+                wire_id: wire_id.to_string(),
+                pubkey: pub_hex.to_string(),
+                name: "ap-1".to_string(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
+
+    fn read_manifest_from_tarball(tgz: &[u8]) -> Result<render::Manifest> {
+        let gz = GzDecoder::new(tgz);
+        let mut ar = tar::Archive::new(gz);
+        for entry in ar.entries()? {
+            let mut entry = entry?;
+            if entry.path()?.to_string_lossy() == "manifest.json" {
+                let mut raw = Vec::new();
+                entry.read_to_end(&mut raw)?;
+                let m: render::Manifest = serde_json::from_slice(&raw)?;
+                return Ok(m);
+            }
+        }
+        bail!("manifest.json not found in tarball");
+    }
+
+    #[tokio::test]
+    async fn test_controller_initial_push_and_reconcile_all() {
+        const SITE_ID: &str = "test-site";
+        let state_dir = TempDir::new().unwrap();
+
+        let ctrl = Controller::open(Config {
+            state_dir: state_dir.path().to_path_buf(),
+            site_id: SITE_ID.to_string(),
+            device: Some(render::Device {
+                radios: vec![render::Radio {
+                    name: "radio0".to_string(),
+                    path: "platform/soc/wmac".to_string(),
+                    band: "2g".to_string(),
+                }],
+            }),
+            device_for: None,
+            disable_discovery: true,
+        })
+        .expect("Controller::open");
+
+        let dev_key = gateway::generate_keypair();
+        let p = ctrl
+            .registry
+            .report_pending(&dev_key.public, "aabbccddeeff", "lan1")
+            .unwrap()
+            .unwrap();
+        ctrl.registry.approve(&p.wire_id, "tester").unwrap();
+
+        let mut it = sample_intent(SITE_ID, &p.wire_id, &hex::encode(dev_key.public));
+        let gen1 = ctrl.intent.propose(&it, "tester", "initial").unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let gw = Arc::clone(&ctrl.gateway);
+        tokio::spawn(async move {
+            let _ = gw.serve(listener, shutdown_rx).await;
+        });
+
+        let calls = Arc::new(StdMutex::new(Vec::<String>::new()));
+        let applied_tarball = Arc::new(StdMutex::new(Vec::<u8>::new()));
+        let (confirmed_tx, mut confirmed_rx) = mpsc::channel::<i64>(4);
+
+        let mw = MockWire::dial(addr, &dev_key, &ctrl.static_key.public, SITE_ID).await;
+        let mw_close = mw.close_tx.clone();
+
+        let calls_cb = Arc::clone(&calls);
+        let tgz_cb = Arc::clone(&applied_tarball);
+        let mut running_gen = 0i64;
+        let mut confirm_pending = false;
+
+        tokio::spawn(async move {
+            mw.serve_mock_ubus(move |method, args| {
+                calls_cb.lock().unwrap().push(method.to_string());
+                match method {
+                    "status" => {
+                        let mut m = Map::new();
+                        m.insert("generation".to_string(), json!(running_gen));
+                        m.insert("confirm_pending".to_string(), json!(confirm_pending));
+                        (Some(m), false)
+                    }
+                    "apply" => {
+                        if let Some(b64) = args
+                            .and_then(|a| a.get("tarball_b64"))
+                            .and_then(|v| v.as_str())
+                        {
+                            if let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(b64) {
+                                if let Ok(m) = read_manifest_from_tarball(&raw) {
+                                    running_gen = m.generation;
+                                }
+                                *tgz_cb.lock().unwrap() = raw;
+                            }
+                        }
+                        confirm_pending = true;
+                        let mut m = Map::new();
+                        m.insert("ok".to_string(), json!(true));
+                        (Some(m), false)
+                    }
+                    "confirm" => {
+                        confirm_pending = false;
+                        let _ = confirmed_tx.try_send(running_gen);
+                        let mut m = Map::new();
+                        m.insert("ok".to_string(), json!(true));
+                        (Some(m), false)
+                    }
+                    _ => (None, false),
+                }
+            })
+            .await;
+        });
+
+        let g = tokio::time::timeout(Duration::from_secs(5), confirmed_rx.recv())
+            .await
+            .expect("timed out waiting for initial push confirm")
+            .expect("channel closed");
+        assert_eq!(g, gen1);
+
+        let got_calls = calls.lock().unwrap().clone();
+        assert_eq!(got_calls, vec!["status", "apply", "status", "confirm"]);
+
+        let tgz = applied_tarball.lock().unwrap().clone();
+        let m = read_manifest_from_tarball(&tgz).unwrap();
+        assert_eq!(m.generation, gen1);
+        assert_eq!(m.wire_id, p.wire_id);
+
+        // Propose generation 2 and push via reconcile_all.
+        it.wires[0].name = "ap-1-renamed".to_string();
+        let gen2 = ctrl.intent.propose(&it, "tester", "rename").unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), ctrl.reconcile_all())
+            .await
+            .expect("reconcile_all timed out");
+
+        let g2 = tokio::time::timeout(Duration::from_secs(5), confirmed_rx.recv())
+            .await
+            .expect("timed out waiting for gen2 confirm")
+            .expect("channel closed");
+        assert_eq!(g2, gen2);
+
+        let _ = mw_close.send(true);
+        let _ = shutdown_tx.send(true);
+        ctrl.close();
+    }
+
+    #[tokio::test]
+    async fn test_controller_reconnect_after_drop() {
+        const SITE_ID: &str = "test-site";
+        let state_dir = TempDir::new().unwrap();
+
+        let ctrl = Controller::open(Config {
+            state_dir: state_dir.path().to_path_buf(),
+            site_id: SITE_ID.to_string(),
+            device: None,
+            device_for: None,
+            disable_discovery: true,
+        })
+        .expect("Controller::open");
+
+        let dev_key = gateway::generate_keypair();
+        let p = ctrl
+            .registry
+            .report_pending(&dev_key.public, "aabbccddeeff", "lan1")
+            .unwrap()
+            .unwrap();
+        ctrl.registry.approve(&p.wire_id, "tester").unwrap();
+
+        let it = sample_intent(SITE_ID, &p.wire_id, &hex::encode(dev_key.public));
+        let gen1 = ctrl.intent.propose(&it, "tester", "initial").unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let gw = Arc::clone(&ctrl.gateway);
+        tokio::spawn(async move {
+            let _ = gw.serve(listener, shutdown_rx).await;
+        });
+
+        // Connection 1: WIRE drops session during apply (network reload).
+        let (apply_dropped_tx, apply_dropped_rx) = oneshot::channel::<()>();
+        let mut apply_dropped_tx = Some(apply_dropped_tx);
+
+        let mw1 = MockWire::dial(addr, &dev_key, &ctrl.static_key.public, SITE_ID).await;
+        tokio::spawn(async move {
+            mw1.serve_mock_ubus(move |method, _args| match method {
+                "status" => {
+                    let mut m = Map::new();
+                    m.insert("generation".to_string(), json!(0));
+                    m.insert("confirm_pending".to_string(), json!(false));
+                    (Some(m), false)
+                }
+                "apply" => {
+                    if let Some(tx) = apply_dropped_tx.take() {
+                        let _ = tx.send(());
+                    }
+                    (None, true) // drop connection during apply
+                }
+                _ => (None, false),
+            })
+            .await;
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), apply_dropped_rx)
+            .await
+            .expect("timed out waiting for apply drop")
+            .unwrap();
+
+        // Connection 2: WIRE reconnects with generation=gen1 and confirm_pending=true.
+        let calls2 = Arc::new(StdMutex::new(Vec::<String>::new()));
+        let calls2_cb = Arc::clone(&calls2);
+        let (reconciled_tx, reconciled_rx) = oneshot::channel::<()>();
+        let mut reconciled_tx = Some(reconciled_tx);
+        let mut confirm_pending = true;
+
+        let mw2 = MockWire::dial(addr, &dev_key, &ctrl.static_key.public, SITE_ID).await;
+        let mw2_close = mw2.close_tx.clone();
+        tokio::spawn(async move {
+            mw2.serve_mock_ubus(move |method, _args| {
+                calls2_cb.lock().unwrap().push(method.to_string());
+                match method {
+                    "status" => {
+                        let cp = confirm_pending;
+                        if !cp {
+                            if let Some(tx) = reconciled_tx.take() {
+                                let _ = tx.send(());
+                            }
+                        }
+                        let mut m = Map::new();
+                        m.insert("generation".to_string(), json!(gen1));
+                        m.insert("confirm_pending".to_string(), json!(cp));
+                        (Some(m), false)
+                    }
+                    "confirm" => {
+                        confirm_pending = false;
+                        let mut m = Map::new();
+                        m.insert("ok".to_string(), json!(true));
+                        (Some(m), false)
+                    }
+                    _ => (None, false),
+                }
+            })
+            .await;
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), reconciled_rx)
+            .await
+            .expect("timed out waiting for reconnect confirm")
+            .unwrap();
+
+        // Give the controller a brief moment to ensure it does not issue another apply.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let got_calls = calls2.lock().unwrap().clone();
+        assert_eq!(got_calls, vec!["status", "confirm", "status"]);
+
+        let _ = mw2_close.send(true);
+        let _ = shutdown_tx.send(true);
+        ctrl.close();
+    }
+
+    #[tokio::test]
+    async fn test_controller_serve_clean_shutdown() {
+        let state_dir = TempDir::new().unwrap();
+        let ctrl = Arc::new(
+            Controller::open(Config {
+                state_dir: state_dir.path().to_path_buf(),
+                site_id: "serve-test".to_string(),
+                device: None,
+                device_for: None,
+                disable_discovery: true,
+            })
+            .expect("Controller::open"),
+        );
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let ctrl_task = Arc::clone(&ctrl);
+        let handle = tokio::spawn(async move { ctrl_task.serve("127.0.0.1:0", shutdown_rx).await });
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let _ = shutdown_tx.send(true);
+
+        let res = tokio::time::timeout(Duration::from_secs(3), handle)
+            .await
+            .expect("serve did not exit after shutdown")
+            .expect("serve task panicked");
+        assert!(res.is_ok(), "serve returned error on clean shutdown: {res:?}");
+        ctrl.close();
+    }
+}

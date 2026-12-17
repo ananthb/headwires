@@ -181,7 +181,7 @@ independently of the others.
 headwires/
   doc/design.md   this document
   feed/           OpenWrt package feed — the on-device half
-  head/           Go — the controller
+  head/           Rust — the controller
   test/           harness and failure-injection scenarios
   deploy/         container images, service units, release automation
   flake.nix       every toolchain the above needs
@@ -189,8 +189,8 @@ headwires/
 
 The reasoning is the same one that makes the design coherent at all: a change
 that spans the WIRE and the HEAD is one change. §5.10's link authentication is
-a C daemon and a Go key registry agreeing on a wire format; §6.4's watchdog is a
-C daemon and a Go push path agreeing on when a config is confirmed. Splitting
+a C daemon and a Rust key registry agreeing on a wire format; §6.4's watchdog is a
+C daemon and a Rust push path agreeing on when a config is confirmed. Splitting
 those across repositories turns every such change into a version negotiation
 between two things that ship together anyway, and the compatibility matrix that
 follows is pure cost — nobody runs a mixed pair on purpose.
@@ -1015,7 +1015,7 @@ contribution. Both roles live in the same core: the agent initiates (§6.1),
 the fabric daemon responds (§5.10).
 
 The two implementations are interop-tested against each other on every
-`test/interop/run.sh` run — C dialler against the Go gateway, covering the
+`test/interop/run.sh` run — C dialler against the Rust gateway (`snow`), covering the
 handshake, the pin check, data frames, ping/pong and rekey. Byte agreement
 is a test result, not an aspiration.
 
@@ -1194,7 +1194,7 @@ settled with the UI itself (§7).
 
 ## 7. HEAD
 
-Single static Go binary, embedded UI, SQLite in WAL mode.
+Single static Rust binary, embedded UI, SQLite in WAL mode (via `rusqlite`).
 
 **Where it runs.** x86 box, Pi, NAS, container — or a router with resources to
 spare. A GL.iNet MT6000 or a Mikrotik with a container runtime is comfortably
@@ -1325,14 +1325,13 @@ leadership moves on failure without anyone being told.
 four nodes tolerate the same single failure three do, while adding a node that
 can fail. This is not a tunable — there is no defensible fourth value.
 
-**`hashicorp/raft`**, with `raft-boltdb` for the log and stable store. Consul
+**`openraft`**, with SQLite-backed log and state machine storage. Consul
 and etcd both came up; both are *services*, and bundling either would mean
 running a second daemon in-process with its own RPC stack and dependency tree,
 which is not a single static binary in any sense that matters. What is actually
-wanted from them is the consensus library underneath — Consul's, in this case.
-`etcd-io/raft` is an equally sound core but supplies only the protocol, leaving
-transport, snapshotting and membership to be written here. `hashicorp/raft`
-brings all three. The pattern of a SQLite state machine behind it is
+wanted from them is an embedded consensus library. `openraft` provides an async
+Rust Raft core with snapshotting, membership changes and pluggable network and
+storage traits. The pattern of a SQLite state machine behind Raft is
 well-travelled; rqlite is exactly this shape.
 
 This is the HEAD's first external dependency of any weight, which is worth
@@ -1629,9 +1628,9 @@ a cluster that did not exist when its image was built.
   only, but silent degradation is still degradation.
 - **ubus message size over the relay.** The relay chunks the ubusd stream
   into 4 KB data frames, which is fine for a stream — but confirm ubusd's
-  max message size and the HEAD-side client agree on limits once the Go ubus
-  client exists; a §6.3 config tarball rides inside a ubus call and is the
-  largest thing the channel carries.
+  max message size and the HEAD-side Rust ubus client agree on limits; a §6.3
+  config tarball rides inside a ubus call and is the largest thing the channel
+  carries.
 - **hwnoise footprint in the built image.** The implementation choice is
   made and interop-proven (§6.1); what remains is measuring the linked
   contribution — hwnoise plus the used subset of Monocypher under
@@ -1643,7 +1642,7 @@ a cluster that did not exist when its image was built.
   replicated, so the rate *should* be low — measure it over a week of normal
   operation on an MT6000 before trusting that. Flash wear is the failure that
   shows up in year three, not week one.
-- **`hashicorp/raft` in the HEAD binary.** Measure the size it adds. Not a
+- **`openraft` in the HEAD binary.** Measure the size it adds. Not a
   device constraint, but §7 claims a single static binary and it is worth
   knowing what consensus costs before that claim gets load-bearing.
 - **Three Noise sessions on the weakest WIRE.** §7.4 has every WIRE holding a

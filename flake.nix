@@ -45,18 +45,20 @@
         in
         rec {
 
-        # head/ — Go, single static binary, embedded UI (design §7).
+        # head/ — Rust, single static binary, embedded UI (design §7).
         head = pkgs.mkShell {
           name = "headwires-head";
           packages = with pkgs; [
-            go
-            gopls
-            gotools
-            go-tools # staticcheck
+            rustc
+            cargo
+            rustfmt
+            clippy
+            rust-analyzer
+            pkg-config
             jq
           ];
           shellHook = ''
-            echo "headwires/head — $(go version)"
+            echo "headwires/head — $(rustc --version)"
           '';
         };
 
@@ -92,7 +94,7 @@
           inputsFrom = [ head device ];
           shellHook = ''
             echo "headwires dev shell"
-            echo "  nix develop .#head    Go toolchain only"
+            echo "  nix develop .#head    Rust toolchain only"
             echo "  nix develop .#device  C toolchain, libubox/ubus, shellcheck"
             echo "  nix run .#sdk         OpenWrt SDK environment (x86_64 Linux)"
           '';
