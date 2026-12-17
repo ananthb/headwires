@@ -12,6 +12,8 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
+#include <sys/types.h>
 
 /*
  * Every threshold here is from design §6.4. None of them are tunable and none
@@ -22,6 +24,7 @@
 #define HW_STABLE_TIMEOUT_MS	(300 * 1000)	/* this much uptime clears bootcount */
 #define HW_BOOTCOUNT_LASTGOOD	3		/* above this, revert to lastgood */
 #define HW_BOOTCOUNT_BOOTSTRAP	5		/* above this, bootstrap-only */
+#define HW_TARBALL_MAX		(512 * 1024)	/* cap on decoded inline tarball */
 
 /*
  * HW_PREFIX is empty on a WIRE. test/safety/run.sh builds with a scratch
@@ -40,8 +43,10 @@
 #define HW_CANDIDATE	HW_CONFIG_DIR "/candidate"
 #define HW_BOOTSTRAP	HW_CONFIG_DIR "/bootstrap"
 #define HW_BOOTCOUNT	HW_ROOT "/bootcount"
-#define HW_PENDING	HW_PREFIX "/var/run/headwire.pending"
-#define HW_BOOTED	HW_PREFIX "/var/run/headwire.booted"
+#define HW_VAR_RUN	HW_PREFIX "/var/run"
+#define HW_PENDING	HW_VAR_RUN "/headwire.pending"
+#define HW_BOOTED	HW_VAR_RUN "/headwire.booted"
+#define HW_APPLY_TMP	HW_VAR_RUN "/headwire-apply.tar.gz"
 #define HW_APPLY	HW_PREFIX "/sbin/headwire-apply"
 #define HW_REBOOT	HW_PREFIX "/sbin/reboot"
 #define HW_TAR		HW_PREFIX "/bin/tar"
@@ -104,6 +109,9 @@ int write_int(const char *path, int v);
 int read_int(const char *path, int *out);
 int link_set(const char *link, const char *target);
 int link_target(const char *link, char *buf, size_t len);
+ssize_t hw_b64_decode(const char *src, unsigned char *dst, size_t dst_cap);
+int write_file(const char *path, const void *buf, size_t len);
+int manifest_read_generation(const char *path, uint64_t *out);
 void hw_reboot(const char *why);
 
 #endif /* HEADWIRE_SAFETY_H */

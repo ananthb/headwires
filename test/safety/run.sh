@@ -66,16 +66,22 @@ stop() {
 	daemon_pid=
 }
 
-# gen NAME [bootstrap] [fail] -> tarball path
+# gen NAME [bootstrap] [fail] [gen=N] -> tarball path
 gen() {
 	d=$P/src/$1
 	mkdir -p "$d/config"
 	echo "$1" > "$d/config/network"
-	case " $* " in *" bootstrap "*)
-		mkdir -p "$d/bootstrap/config"
-		echo "$1-bootstrap" > "$d/bootstrap/config/network" ;;
-	esac
-	case " $* " in *" fail "*) touch "$d/config/fail" ;; esac
+	for arg in "$@"; do
+		case "$arg" in
+		bootstrap)
+			mkdir -p "$d/bootstrap/config"
+			echo "$1-bootstrap" > "$d/bootstrap/config/network" ;;
+		fail)
+			touch "$d/config/fail" ;;
+		gen=*)
+			printf '{"generation": %s, "wire_id": "test", "files": {}}\n' "${arg#gen=}" > "$d/manifest.json" ;;
+		esac
+	done
 	tar -czf "$P/src/$1.tar.gz" -C "$d" .
 	echo "$P/src/$1.tar.gz"
 }
@@ -117,19 +123,43 @@ echo "== apply whose reload fails: immediate revert to lastgood"
 if apply "$(gen d bootstrap fail)"; then fail "failed reload reported success"; fi
 [ "$(link running)" = "$c" ] || fail "running $(link running), want $c"
 
+echo "== inline tarball_b64: rejects invalid args, applies manifest generation 42"
+tb_m=$(gen m bootstrap gen=42)
+b64_m=$(base64 < "$tb_m" | tr -d '\n')
+if call apply '{}' >/dev/null 2>&1; then fail "accepted apply with neither tarball nor tarball_b64"; fi
+if call apply "{\"tarball\":\"$tb_m\",\"tarball_b64\":\"$b64_m\"}" >/dev/null 2>&1; then
+	fail "accepted apply with both tarball and tarball_b64"
+fi
+if call apply '{"tarball_b64":"not!valid!b64!"}' >/dev/null 2>&1; then
+	fail "accepted invalid base64"
+fi
+[ "$(link running)" = "$c" ] || fail "rejected apply moved running to $(link running)"
+
+call apply "{\"tarball_b64\":\"$b64_m\"}" >/dev/null || fail "apply tarball_b64"
+[ ! -e "$P/var/run/headwire-apply.tar.gz" ] || fail "temp tarball left behind"
+m=$(link running)
+st=$(call status)
+printf '%s\n' "$st" | grep -q '"generation": 42' || fail "status missing generation 42: $st"
+printf '%s\n' "$st" | grep -q '"confirm_pending": true' || fail "status missing confirm_pending true: $st"
+
+call confirm >/dev/null
+st=$(call status)
+printf '%s\n' "$st" | grep -q '"confirm_pending": false' || fail "confirm did not clear confirm_pending: $st"
+printf '%s\n' "$st" | grep -q '"generation": 42' || fail "confirm lost generation 42: $st"
+
 echo "== boot 6: bootstrap-only, then five minutes of uptime clears the count"
 stop
 echo 5 > "$P/etc/headwire/bootcount"
 rm -f "$P/var/run/headwire.booted"
 start
-[ "$(link running)" = "$c/bootstrap" ] || fail "running $(link running), want $c/bootstrap"
+[ "$(link running)" = "$m/bootstrap" ] || fail "running $(link running), want $m/bootstrap"
 # The host has been up far longer than five minutes, so the clear is immediate.
 [ "$(cat "$P/etc/headwire/bootcount")" = 0 ] || fail "bootcount $(cat "$P/etc/headwire/bootcount")"
 
 echo "== no confirm: the 90 s window expires and lastgood is restored"
 apply "$(gen e bootstrap)" || fail "apply e"
 sleep 95
-[ "$(link running)" = "$c/bootstrap" ] || fail "running $(link running) after expiry"
+[ "$(link running)" = "$m/bootstrap" ] || fail "running $(link running) after expiry"
 [ -e "$P/rebooted" ] && fail "rebooted during a rollback that reloaded fine"
 
 echo "== SAFETY OK"
