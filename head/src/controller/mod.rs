@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 
 use anyhow::{bail, Context, Result};
 use base64::Engine as _;
+use serde::Serialize;
 use serde_json::{Map, Value};
 use tokio::net::TcpListener;
 use tokio::sync::{watch, Mutex as AsyncMutex};
@@ -22,6 +23,66 @@ use tokio::task::JoinSet;
 use tracing::{info, warn};
 
 use crate::{discovery, gateway, intent, registry, render, ubus};
+
+/// Returned when an operation requires a connected WIRE session that is absent.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct NoConnectedWireError(pub String);
+
+/// Parameters for joining or updating a `wifi_sta` uplink via [`Controller::update_wifi_sta`].
+#[derive(Debug, Clone)]
+pub struct WifiStaUpdate {
+    pub wire_id: Option<String>,
+    pub name: Option<String>,
+    pub device: String,
+    pub ssid: String,
+    pub bssid: Option<String>,
+    pub security: String,
+    pub passphrase: Option<String>,
+    pub untrusted: bool,
+    pub captive_portal: bool,
+}
+
+/// Redacted summary of a configured `wifi_sta` uplink (omits passphrase).
+#[derive(Debug, Clone, Serialize)]
+pub struct WifiStaStatus {
+    pub name: String,
+    pub device: String,
+    pub ssid: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bssid: Option<String>,
+    pub security: String,
+    pub untrusted: bool,
+    pub captive_portal: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub metric: Option<u32>,
+}
+
+/// Status of one adopted WIRE in the current intent.
+#[derive(Debug, Clone, Serialize)]
+pub struct WireStatus {
+    pub wire_id: String,
+    pub name: String,
+    pub connected: bool,
+    pub wifi_sta: Vec<WifiStaStatus>,
+}
+
+/// Status of the active site and its WIREs.
+#[derive(Debug, Clone, Serialize)]
+pub struct SiteStatus {
+    pub site_id: String,
+    pub name: String,
+    pub wires: Vec<WireStatus>,
+}
+
+/// Read-only status snapshot exposed by the local HTTP API.
+#[derive(Debug, Clone, Serialize)]
+pub struct StatusSnapshot {
+    pub site_id: String,
+    pub generation: Option<i64>,
+    pub connected_wires: Vec<String>,
+    pub sites: Vec<SiteStatus>,
+}
 
 /// Optional per-wire device lookup callback.
 pub type DeviceLookup = Arc<dyn Fn(&str) -> Option<render::Device> + Send + Sync>;
@@ -167,6 +228,250 @@ impl Controller {
         self.gateway.close_all();
     }
 
+    /// Returns the sorted list of currently connected `wire_id`s.
+    pub fn connected_wires(&self) -> Vec<String> {
+        let mut ids: Vec<String> = {
+            let tables = self.inner.sessions.lock().unwrap();
+            tables.by_wire.keys().cloned().collect()
+        };
+        ids.sort();
+        ids
+    }
+
+    /// Returns the current controller status snapshot for the local HTTP API.
+    pub fn status_snapshot(&self) -> Result<StatusSnapshot> {
+        let connected = self.connected_wires();
+        let (generation, sites) = match self.intent.current() {
+            Ok((it, gen)) => {
+                let wires = it
+                    .wires
+                    .iter()
+                    .map(|w| {
+                        let wifi_sta = w
+                            .uplinks
+                            .iter()
+                            .filter(|u| u.kind == intent::UplinkKind::WifiSta)
+                            .map(|u| WifiStaStatus {
+                                name: u.name.clone(),
+                                device: u.device.clone(),
+                                ssid: u.ssid.clone(),
+                                bssid: u.bssid.clone(),
+                                security: u.security.clone(),
+                                untrusted: u.untrusted,
+                                captive_portal: u.captive_portal,
+                                metric: u.metric,
+                            })
+                            .collect();
+                        WireStatus {
+                            wire_id: w.wire_id.clone(),
+                            name: w.name.clone(),
+                            connected: connected.iter().any(|id| id == &w.wire_id),
+                            wifi_sta,
+                        }
+                    })
+                    .collect();
+                (
+                    Some(gen),
+                    vec![SiteStatus {
+                        site_id: it.site.site_id,
+                        name: it.site.name,
+                        wires,
+                    }],
+                )
+            }
+            Err(err) if err.downcast_ref::<intent::NoGenerationsError>().is_some() => {
+                (None, Vec::new())
+            }
+            Err(err) => return Err(err).context("intent current"),
+        };
+
+        Ok(StatusSnapshot {
+            site_id: self.site_id.clone(),
+            generation,
+            connected_wires: connected,
+            sites,
+        })
+    }
+
+    /// Invokes `headwire.wifi.scan` over the active ubus session of the
+    /// specified (or first connected) WIRE.
+    pub async fn scan_wifi(&self, wire_id: Option<&str>, device: Option<&str>) -> Result<Value> {
+        let ws = {
+            let tables = self.inner.sessions.lock().unwrap();
+            match wire_id.filter(|s| !s.is_empty()) {
+                Some(id) => {
+                    tables.by_wire.get(id).cloned().ok_or_else(|| {
+                        NoConnectedWireError(format!("wire {id} is not connected"))
+                    })?
+                }
+                None => {
+                    let mut ids: Vec<&String> = tables.by_wire.keys().collect();
+                    ids.sort();
+                    ids.first()
+                        .and_then(|id| tables.by_wire.get(*id).cloned())
+                        .ok_or_else(|| NoConnectedWireError("no wire is connected".to_string()))?
+                }
+            }
+        };
+
+        let mut rx = ws.ready_rx.clone();
+        let client = loop {
+            let state = rx.borrow().clone();
+            match state {
+                SessionReady::Pending => {
+                    tokio::select! {
+                        biased;
+                        _ = ws.session.wait_closed() => {
+                            return Err(NoConnectedWireError(format!("wire {} disconnected", ws.wire_id)).into());
+                        }
+                        res = rx.changed() => {
+                            if res.is_err() {
+                                return Err(NoConnectedWireError(format!("wire {} disconnected", ws.wire_id)).into());
+                            }
+                        }
+                    }
+                }
+                SessionReady::Ready(cl) => break cl,
+                SessionReady::Failed => {
+                    bail!("ubus session for wire {} is not ready", ws.wire_id);
+                }
+            }
+        };
+
+        let mut args = Map::new();
+        if let Some(dev) = device.filter(|s| !s.is_empty()) {
+            args.insert("device".to_string(), Value::String(dev.to_string()));
+        }
+
+        let reply = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            client.call("headwire.wifi", "scan", args),
+        )
+        .await
+        .context("wifi scan timed out")?
+        .context("headwire.wifi scan")?;
+        Ok(Value::Object(reply))
+    }
+
+    /// Updates or adds a `wifi_sta` uplink in the current intent, proposes a
+    /// new generation, and reconciles all connected WIREs.
+    pub async fn update_wifi_sta(&self, req: WifiStaUpdate) -> Result<i64> {
+        let (mut it, _) = self
+            .intent
+            .current()
+            .context("no intent generation exists")?;
+        let connected = self.connected_wires();
+        let w = find_target_wire_mut(&mut it, req.wire_id.as_deref(), &connected)?;
+        ensure_uplinks(w);
+
+        let uplink_name = req
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("wwan")
+            .to_string();
+        let bssid = req
+            .bssid
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let passphrase = req.passphrase.unwrap_or_default();
+
+        if let Some(existing) = w.uplinks.iter_mut().find(|u| u.name == uplink_name) {
+            if existing.kind != intent::UplinkKind::WifiSta {
+                bail!(
+                    "wire {}: uplink {:?} already exists and is not wifi_sta",
+                    w.wire_id,
+                    uplink_name
+                );
+            }
+            existing.device = req.device;
+            existing.ssid = req.ssid.clone();
+            existing.bssid = bssid;
+            existing.security = req.security;
+            existing.passphrase = passphrase;
+            existing.untrusted = req.untrusted;
+            existing.captive_portal = req.captive_portal;
+        } else {
+            w.uplinks.push(intent::Uplink {
+                name: uplink_name.clone(),
+                kind: intent::UplinkKind::WifiSta,
+                device: req.device,
+                ssid: req.ssid.clone(),
+                bssid,
+                security: req.security,
+                passphrase,
+                untrusted: req.untrusted,
+                captive_portal: req.captive_portal,
+                ..Default::default()
+            });
+        }
+
+        let gen = self
+            .intent
+            .propose(
+                &it,
+                "local-ui",
+                &format!("wifi_sta {} -> {}", uplink_name, req.ssid),
+            )
+            .context("propose wifi_sta intent")?;
+        self.reconcile_all().await;
+        Ok(gen)
+    }
+
+    /// Toggles `captive_portal` on a `wifi_sta` uplink in the current intent,
+    /// proposes a new generation, and reconciles all connected WIREs.
+    pub async fn set_captive_portal(
+        &self,
+        wire_id: Option<&str>,
+        uplink_name: Option<&str>,
+        enabled: bool,
+    ) -> Result<i64> {
+        let (mut it, _) = self
+            .intent
+            .current()
+            .context("no intent generation exists")?;
+        let connected = self.connected_wires();
+        let w = find_target_wire_mut(&mut it, wire_id, &connected)?;
+
+        let target = match uplink_name.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(name) => w
+                .uplinks
+                .iter_mut()
+                .find(|u| u.name == name)
+                .ok_or_else(|| {
+                    anyhow::anyhow!("wire {}: uplink {:?} not found", w.wire_id, name)
+                })?,
+            None => w
+                .uplinks
+                .iter_mut()
+                .find(|u| u.kind == intent::UplinkKind::WifiSta)
+                .ok_or_else(|| anyhow::anyhow!("wire {} has no wifi_sta uplink", w.wire_id))?,
+        };
+        if target.kind != intent::UplinkKind::WifiSta {
+            bail!(
+                "wire {}: uplink {:?} is not wifi_sta",
+                w.wire_id,
+                target.name
+            );
+        }
+        target.captive_portal = enabled;
+        let name = target.name.clone();
+
+        let gen = self
+            .intent
+            .propose(
+                &it,
+                "local-ui",
+                &format!("captive_portal {} = {}", name, enabled),
+            )
+            .context("propose captive_portal intent")?;
+        self.reconcile_all().await;
+        Ok(gen)
+    }
+
     /// Listens on `listen_addr`, optionally announces via mDNS (§6.5), and
     /// serves gateway sessions until `shutdown` signals `true` (or its sender
     /// drops).
@@ -245,6 +550,46 @@ impl Controller {
 
         while join_set.join_next().await.is_some() {}
     }
+}
+
+fn ensure_uplinks(w: &mut intent::Wire) {
+    if !w.wan_port.is_empty() && w.uplinks.is_empty() {
+        let wan_port = std::mem::take(&mut w.wan_port);
+        w.uplinks.push(intent::Uplink {
+            name: "wan".to_string(),
+            kind: intent::UplinkKind::Ethernet,
+            device: wan_port,
+            ..Default::default()
+        });
+    }
+}
+
+fn find_target_wire_mut<'a>(
+    it: &'a mut intent::Intent,
+    wire_id: Option<&str>,
+    connected: &[String],
+) -> Result<&'a mut intent::Wire> {
+    if let Some(id) = wire_id.filter(|s| !s.is_empty()) {
+        return it
+            .wires
+            .iter_mut()
+            .find(|w| w.wire_id == id)
+            .ok_or_else(|| anyhow::anyhow!("wire {id} is not in current intent"));
+    }
+    if let Some(id) = connected
+        .iter()
+        .find(|cid| it.wires.iter().any(|w| &w.wire_id == *cid))
+    {
+        return Ok(it
+            .wires
+            .iter_mut()
+            .find(|w| w.wire_id == *id)
+            .expect("matched wire exists"));
+    }
+    if it.wires.is_empty() {
+        bail!("current intent has no wires");
+    }
+    Ok(&mut it.wires[0])
 }
 
 fn on_session_up_impl(inner: Arc<ControllerInner>, sess: Arc<gateway::Session>) {

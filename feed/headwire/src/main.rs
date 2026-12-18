@@ -13,6 +13,7 @@ mod agent;
 mod safety;
 mod tailscale;
 mod upgrade;
+mod wifi;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -27,6 +28,7 @@ use crate::safety::{
     arm_stable, boot_sequence, bootcount_clear, store_init, Paths, SafetyState, SAFETY_METHODS,
 };
 use crate::upgrade::UPGRADE_METHODS;
+use crate::wifi::WIFI_METHODS;
 
 /// Retry interval when `ubusd` is temporarily unavailable.
 const UBUS_RECONNECT_INTERVAL: Duration = Duration::from_millis(500);
@@ -133,16 +135,19 @@ struct RegisteredConn {
     conn: UbusConn,
     safety_id: u32,
     upgrade_id: u32,
+    wifi_id: u32,
 }
 
 fn connect_and_register(sock_path: &std::path::Path) -> anyhow::Result<RegisteredConn> {
     let mut conn = UbusConn::connect(sock_path)?;
     let safety_id = conn.add_object("headwire.safety", SAFETY_METHODS)?;
     let upgrade_id = conn.add_object("headwire.upgrade", UPGRADE_METHODS)?;
+    let wifi_id = conn.add_object("headwire.wifi", WIFI_METHODS)?;
     Ok(RegisteredConn {
         conn,
         safety_id,
         upgrade_id,
+        wifi_id,
     })
 }
 
@@ -300,6 +305,8 @@ fn main() -> ExitCode {
                                 &mut r.conn,
                                 &req,
                             )
+                        } else if req.obj_id == r.wifi_id {
+                            wifi::handle_invoke(&mut r.conn, &req)
                         } else {
                             Ok(())
                         };
@@ -329,6 +336,7 @@ fn main() -> ExitCode {
     }
 
     if let Some(mut r) = reg {
+        let _ = r.conn.remove_object(r.wifi_id);
         let _ = r.conn.remove_object(r.upgrade_id);
         let _ = r.conn.remove_object(r.safety_id);
     }

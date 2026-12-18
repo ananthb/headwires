@@ -49,6 +49,9 @@ struct ServeArgs {
     /// TCP listen address
     #[arg(long, default_value_t = format!(":{}", gateway::MGMT_PORT))]
     listen: String,
+    /// Optional local HTTP UI/API listen address (e.g. 127.0.0.1:8080 or :8080)
+    #[arg(long)]
+    http: Option<String>,
     /// Optional fallback device JSON file (radios)
     #[arg(long)]
     device: Option<PathBuf>,
@@ -262,21 +265,49 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
         None => None,
     };
 
-    let ctrl = controller::Controller::open(controller::Config {
+    let ctrl = std::sync::Arc::new(controller::Controller::open(controller::Config {
         state_dir: args.state,
         site_id: args.site,
         device,
         device_for: None,
         disable_discovery: args.no_mdns,
-    })?;
+    })?);
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let signal_tx = shutdown_tx.clone();
     tokio::spawn(async move {
         wait_for_shutdown_signal().await;
-        let _ = shutdown_tx.send(true);
+        let _ = signal_tx.send(true);
     });
 
-    let res = ctrl.serve(&args.listen, shutdown_rx).await;
+    let http_task = args.http.map(|http_addr| {
+        let http_ctrl = std::sync::Arc::clone(&ctrl);
+        let http_rx = shutdown_rx.clone();
+        tokio::spawn(async move { head::http::serve(http_ctrl, &http_addr, http_rx).await })
+    });
+
+    let res = if let Some(mut http_handle) = http_task {
+        let ctrl_serve = std::sync::Arc::clone(&ctrl);
+        let listen = args.listen.clone();
+        let ctrl_rx = shutdown_rx.clone();
+        let mut ctrl_handle = tokio::spawn(async move { ctrl_serve.serve(&listen, ctrl_rx).await });
+
+        tokio::select! {
+            ctrl_res = &mut ctrl_handle => {
+                let _ = shutdown_tx.send(true);
+                let http_res = http_handle.await.unwrap_or_else(|e| Err(anyhow::anyhow!(e)));
+                ctrl_res.unwrap_or_else(|e| Err(anyhow::anyhow!(e))).and(http_res)
+            }
+            http_res = &mut http_handle => {
+                let _ = shutdown_tx.send(true);
+                let ctrl_res = ctrl_handle.await.unwrap_or_else(|e| Err(anyhow::anyhow!(e)));
+                http_res.unwrap_or_else(|e| Err(anyhow::anyhow!(e))).and(ctrl_res)
+            }
+        }
+    } else {
+        ctrl.serve(&args.listen, shutdown_rx).await
+    };
+
     ctrl.close();
     res
 }

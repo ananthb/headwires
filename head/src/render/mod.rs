@@ -123,7 +123,7 @@ pub fn render(it: &Intent, w: &Wire, dev: &Device, gen: i64) -> Result<BTreeMap<
         "config/wireless".to_string(),
         render_wireless(it, w, dev, &full),
     );
-    files.insert("config/dhcp".to_string(), render_dhcp(it, &full, false));
+    files.insert("config/dhcp".to_string(), render_dhcp(it, w, &full, false));
     files.insert(
         "config/firewall".to_string(),
         render_firewall(it, w, &full, false),
@@ -132,7 +132,7 @@ pub fn render(it: &Intent, w: &Wire, dev: &Device, gen: i64) -> Result<BTreeMap<
         "config/headwire".to_string(),
         render_headwire(it, w, gen, &full),
     );
-    files.insert("gateway/dhcp".to_string(), render_dhcp(it, &full, true));
+    files.insert("gateway/dhcp".to_string(), render_dhcp(it, w, &full, true));
     files.insert(
         "gateway/firewall".to_string(),
         render_firewall(it, w, &full, true),
@@ -168,7 +168,7 @@ pub fn render(it: &Intent, w: &Wire, dev: &Device, gen: i64) -> Result<BTreeMap<
     );
     files.insert(
         "bootstrap/config/dhcp".to_string(),
-        render_dhcp(it, &boot, false),
+        render_dhcp(it, w, &boot, false),
     );
     files.insert(
         "bootstrap/config/firewall".to_string(),
@@ -511,7 +511,12 @@ fn render_wireless(it: &Intent, w: &Wire, dev: &Device, s: &Scope) -> Vec<u8> {
                 f.option("network", &u.name);
                 f.option("ssid", &u.ssid);
                 f.option("encryption", &u.security);
-                f.option("key", &u.passphrase);
+                if u.security != "none" {
+                    f.option("key", &u.passphrase);
+                }
+                if let Some(bssid) = &u.bssid {
+                    f.option("bssid", bssid);
+                }
             }
         }
     }
@@ -519,7 +524,13 @@ fn render_wireless(it: &Intent, w: &Wire, dev: &Device, s: &Scope) -> Vec<u8> {
     f.into_bytes()
 }
 
-fn render_dhcp(it: &Intent, s: &Scope, gateway: bool) -> Vec<u8> {
+fn has_captive_portal(w: &Wire) -> bool {
+    w.uplinks
+        .iter()
+        .any(|u| u.kind == UplinkKind::WifiSta && u.captive_portal)
+}
+
+fn render_dhcp(it: &Intent, w: &Wire, s: &Scope, gateway: bool) -> Vec<u8> {
     let mut f = UciFile::new();
 
     f.section("dnsmasq", "");
@@ -554,7 +565,9 @@ fn render_dhcp(it: &Intent, s: &Scope, gateway: bool) -> Vec<u8> {
 
         if let Some(dns) = &it.site.dns {
             if !dns.doh_upstreams.is_empty() {
-                f.option_bool("noresolv", true);
+                if !has_captive_portal(w) {
+                    f.option_bool("noresolv", true);
+                }
                 for (i, _) in dns.doh_upstreams.iter().enumerate() {
                     f.list("server", &format!("127.0.0.1#{}", 5053 + i));
                 }
@@ -724,7 +737,9 @@ fn render_firewall(it: &Intent, w: &Wire, s: &Scope, gateway: bool) -> Vec<u8> {
             }
         }
 
-        if w.uplinks.iter().any(|u| u.untrusted) {
+        let untrusted = w.uplinks.iter().any(|u| u.untrusted);
+        let captive_portal = has_captive_portal(w);
+        if untrusted || captive_portal {
             const V4_PRIVATE: &[&str] = &[
                 "10.0.0.0/8",
                 "172.16.0.0/12",
@@ -738,63 +753,81 @@ fn render_firewall(it: &Intent, w: &Wire, s: &Scope, gateway: bool) -> Vec<u8> {
                 if !z.internet {
                     continue;
                 }
-                f.section("rule", "");
-                f.option(
-                    "name",
-                    &format!("Allow-LAN-to-upstream-portal-{}-v4", z.name),
-                );
-                f.option("family", "ipv4");
-                f.option("src", &z.name);
-                f.option("dest", "wan");
-                f.option("proto", "tcp");
-                f.option("dest_port", "80 443");
-                for cidr in V4_PRIVATE {
-                    f.list("dest_ip", cidr);
+                if captive_portal {
+                    f.section("rule", "");
+                    f.option(
+                        "name",
+                        &format!("Allow-LAN-to-captive-portal-{}-v4", z.name),
+                    );
+                    f.option("family", "ipv4");
+                    f.option("src", &z.name);
+                    f.option("dest", "wan");
+                    f.option("proto", "tcp udp");
+                    f.option("dest_port", "53 80 443");
+                    for cidr in V4_PRIVATE {
+                        f.list("dest_ip", cidr);
+                    }
+                    f.option("target", "ACCEPT");
                 }
-                f.option("target", "ACCEPT");
+                if untrusted {
+                    f.section("rule", "");
+                    f.option(
+                        "name",
+                        &format!("Allow-LAN-to-upstream-portal-{}-v4", z.name),
+                    );
+                    f.option("family", "ipv4");
+                    f.option("src", &z.name);
+                    f.option("dest", "wan");
+                    f.option("proto", "tcp");
+                    f.option("dest_port", "80 443");
+                    for cidr in V4_PRIVATE {
+                        f.list("dest_ip", cidr);
+                    }
+                    f.option("target", "ACCEPT");
 
-                f.section("rule", "");
-                f.option(
-                    "name",
-                    &format!("Allow-LAN-to-upstream-portal-{}-v6", z.name),
-                );
-                f.option("family", "ipv6");
-                f.option("src", &z.name);
-                f.option("dest", "wan");
-                f.option("proto", "tcp");
-                f.option("dest_port", "80 443");
-                for cidr in V6_PRIVATE {
-                    f.list("dest_ip", cidr);
-                }
-                f.option("target", "ACCEPT");
+                    f.section("rule", "");
+                    f.option(
+                        "name",
+                        &format!("Allow-LAN-to-upstream-portal-{}-v6", z.name),
+                    );
+                    f.option("family", "ipv6");
+                    f.option("src", &z.name);
+                    f.option("dest", "wan");
+                    f.option("proto", "tcp");
+                    f.option("dest_port", "80 443");
+                    for cidr in V6_PRIVATE {
+                        f.list("dest_ip", cidr);
+                    }
+                    f.option("target", "ACCEPT");
 
-                f.section("rule", "");
-                f.option(
-                    "name",
-                    &format!("Reject-LAN-to-upstream-private-{}-v4", z.name),
-                );
-                f.option("family", "ipv4");
-                f.option("src", &z.name);
-                f.option("dest", "wan");
-                f.option("proto", "all");
-                for cidr in V4_PRIVATE {
-                    f.list("dest_ip", cidr);
-                }
-                f.option("target", "REJECT");
+                    f.section("rule", "");
+                    f.option(
+                        "name",
+                        &format!("Reject-LAN-to-upstream-private-{}-v4", z.name),
+                    );
+                    f.option("family", "ipv4");
+                    f.option("src", &z.name);
+                    f.option("dest", "wan");
+                    f.option("proto", "all");
+                    for cidr in V4_PRIVATE {
+                        f.list("dest_ip", cidr);
+                    }
+                    f.option("target", "REJECT");
 
-                f.section("rule", "");
-                f.option(
-                    "name",
-                    &format!("Reject-LAN-to-upstream-private-{}-v6", z.name),
-                );
-                f.option("family", "ipv6");
-                f.option("src", &z.name);
-                f.option("dest", "wan");
-                f.option("proto", "all");
-                for cidr in V6_PRIVATE {
-                    f.list("dest_ip", cidr);
+                    f.section("rule", "");
+                    f.option(
+                        "name",
+                        &format!("Reject-LAN-to-upstream-private-{}-v6", z.name),
+                    );
+                    f.option("family", "ipv6");
+                    f.option("src", &z.name);
+                    f.option("dest", "wan");
+                    f.option("proto", "all");
+                    for cidr in V6_PRIVATE {
+                        f.list("dest_ip", cidr);
+                    }
+                    f.option("target", "REJECT");
                 }
-                f.option("target", "REJECT");
             }
         }
     }
@@ -1760,5 +1793,73 @@ mod tests {
         assert!(net.contains("option password 'isp-password'"));
         assert!(net.contains("option mtu '1492'"));
         assert!(net.contains("option reqprefix '56'"));
+    }
+
+    #[test]
+    fn test_wifi_sta_open_bssid_and_captive_portal_render() {
+        let mut it = test_intent();
+        it.site.dns = Some(DnsConfig {
+            doh_upstreams: vec!["https://dns.quad9.net/dns-query".to_string()],
+            force_intercept: false,
+        });
+        it.wires[0].wan_port.clear();
+        it.wires[0].uplinks = vec![Uplink {
+            name: "wwan".to_string(),
+            kind: UplinkKind::WifiSta,
+            device: "5g".to_string(),
+            untrusted: true,
+            ssid: "Hotel Guest".to_string(),
+            bssid: Some("AA:BB:CC:DD:EE:FF".to_string()),
+            security: "none".to_string(),
+            captive_portal: false,
+            ..Default::default()
+        }];
+
+        // captive_portal = false: open STA without key, BSSID present, strict firewall, noresolv kept.
+        let files_off = render(&it, &it.wires[0], &test_device(), 1).unwrap();
+        let wifi = as_str(&files_off, "config/wireless");
+        let sta_block = wifi.split("config wifi-iface 'sta_wwan'").nth(1).unwrap();
+        assert!(sta_block.contains("option encryption 'none'"));
+        assert!(!sta_block.contains("option key"));
+        assert!(sta_block.contains("option bssid 'AA:BB:CC:DD:EE:FF'"));
+
+        let fw_off = as_str(&files_off, "gateway/firewall");
+        assert!(!fw_off.contains("Allow-LAN-to-captive-portal-"));
+        assert!(fw_off.contains("Allow-LAN-to-upstream-portal-office-v4"));
+        assert!(fw_off.contains("Reject-LAN-to-upstream-private-office-v4"));
+
+        let dhcp_off = as_str(&files_off, "gateway/dhcp");
+        assert!(dhcp_off.contains("option noresolv '1'"));
+
+        // captive_portal = true: allow rule emitted before reject rules, noresolv omitted.
+        it.wires[0].uplinks[0].captive_portal = true;
+        let files_on = render(&it, &it.wires[0], &test_device(), 2).unwrap();
+
+        let fw_on = as_str(&files_on, "gateway/firewall");
+        for zone in ["guest", "office"] {
+            let allow_name = format!("Allow-LAN-to-captive-portal-{zone}-v4");
+            let reject_name = format!("Reject-LAN-to-upstream-private-{zone}-v4");
+            let pos_allow = fw_on.find(&allow_name).unwrap();
+            let pos_reject = fw_on.find(&reject_name).unwrap();
+            assert!(
+                pos_allow < pos_reject,
+                "{allow_name} must precede {reject_name}"
+            );
+            let rule_slice = &fw_on[pos_allow..pos_reject];
+            assert!(rule_slice.contains("option proto 'tcp udp'"));
+            assert!(rule_slice.contains("option dest_port '53 80 443'"));
+            assert!(rule_slice.contains("list dest_ip '10.0.0.0/8'"));
+            assert!(rule_slice.contains("list dest_ip '172.16.0.0/12'"));
+            assert!(rule_slice.contains("list dest_ip '192.168.0.0/16'"));
+            assert!(rule_slice.contains("list dest_ip '100.64.0.0/10'"));
+            assert!(rule_slice.contains("list dest_ip '169.254.0.0/16'"));
+        }
+
+        let dhcp_on = as_str(&files_on, "gateway/dhcp");
+        assert!(
+            !dhcp_on.contains("option noresolv '1'"),
+            "captive_portal must omit noresolv '1'"
+        );
+        assert!(dhcp_on.contains("list server '127.0.0.1#5053'"));
     }
 }

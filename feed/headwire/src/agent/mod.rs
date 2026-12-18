@@ -22,6 +22,7 @@ use seed::EndpointAddr;
 use session::{SessionConfig, MAX_HEADS};
 
 const BROWSE_INTERVAL: Duration = Duration::from_secs(60);
+const SEED_WAIT_INTERVAL: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone)]
 pub struct AgentOpts {
@@ -54,8 +55,9 @@ fn add_endpoint(
 /// Run the agent supervisor loop.
 ///
 /// When `allow_missing_seed` is true (unified mode on a fresh unseeded device),
-/// an absent `bootstrap.json` is not an error: identity is still generated and
-/// the agent returns cleanly while safety + upgrade continue serving ubus.
+/// an absent `bootstrap.json` is not an error: identity is generated and the
+/// agent waits until `bootstrap.json` appears (for example, written by a
+/// co-hosted HEAD on first boot) so it connects without requiring a restart.
 pub fn run(opts: AgentOpts, allow_missing_seed: bool) -> Result<()> {
     let seed_path = opts
         .seed_path
@@ -65,10 +67,13 @@ pub fn run(opts: AgentOpts, allow_missing_seed: bool) -> Result<()> {
 
     if allow_missing_seed && !seed_path.exists() {
         eprintln!(
-            "headwire: no seed at {}; identity generated, agent idle until seeded",
+            "headwire: no seed at {}; identity generated, waiting for bootstrap.json",
             seed_path.display()
         );
-        return Ok(());
+        while !seed_path.exists() {
+            thread::sleep(SEED_WAIT_INTERVAL);
+        }
+        eprintln!("headwire: detected seed at {}", seed_path.display());
     }
 
     let seed = seed::load(&seed_path)?;

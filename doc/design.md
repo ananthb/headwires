@@ -980,7 +980,9 @@ and device:
 - **`ethernet`** — DHCPv4 plus DHCPv6-PD (`<name>6`) on a wired port.
 - **`pppoe`** — PPPoE with operator credentials plus DHCPv6-PD (`reqprefix '56'`).
 - **`wifi_sta`** — a client STA vif (`mode 'sta'`) on the matching radio band
-  (`2g`, `5g`, or `6g`), bound to `<name>` for DHCPv4/DHCPv6.
+  (`2g`, `5g`, or `6g`), bound to `<name>` for DHCPv4/DHCPv6. Supports
+  `psk2`, `sae`, `sae-mixed`, or open `none` (passphrase omitted/empty), plus
+  an optional `bssid` MAC pin (`XX:XX:XX:XX:XX:XX`).
 - **`cellular`** — a ModemManager dual-stack interface (`iptype 'ipv4v6'`) on a
   sysfs USB path (`/sys/devices/...`), defaulting to MTU `1280`.
 
@@ -990,12 +992,17 @@ deterministic `failover_v4` and `failover_v6` policies ordered by metric. Any
 uplink may attach CAKE SQM (`layer_cake.qos`, default overhead `40`), rendered
 into `gateway/sqm`.
 
-**Untrusted upstreams.** Marking an uplink `untrusted` isolates client zones
-from the upstream's private address space (hotel, café, or venue networks). On
-`gateway/firewall`, after any site-peering leak-prevention rules (§5.14), the
-gateway allows TCP `80` and `443` to RFC 1918, CGNAT (`100.64.0.0/10`),
-link-local, and ULA (`fc00::/7`, `fe80::/10`) destinations for captive-portal
-login, and rejects all other traffic to those ranges on `wan`.
+**Untrusted upstreams and captive-portal mode.** Marking an uplink `untrusted`
+isolates client zones from the upstream's private address space (hotel, café,
+or venue networks). On `gateway/firewall`, after any site-peering
+leak-prevention rules (§5.14), the gateway allows TCP `80` and `443` to
+RFC 1918, CGNAT (`100.64.0.0/10`), link-local, and ULA (`fc00::/7`,
+`fe80::/10`) destinations for captive-portal login, and rejects all other
+traffic to those ranges on `wan`. Toggling `captive_portal: true` on a
+`wifi_sta` uplink emits `Allow-LAN-to-captive-portal-<zone>-v4` (TCP/UDP `53`,
+`80`, `443` to RFC 1918, CGNAT, and `169.254.0.0/16`) before those reject
+rules and omits `option noresolv '1'` on `gateway/dhcp` so upstream DHCP DNS
+resolves captive-portal domains while signing in.
 
 **Encrypted upstream DNS.** A site may declare `site.dns` with one or more
 DNS-over-HTTPS (`https://...`) upstreams and an optional `force_intercept` flag.
@@ -1391,6 +1398,14 @@ Two consequences worth stating rather than discovering:
   order, below `headwire` and below the fabric daemon. A device that
   OOM-kills its own fabric to keep a management UI alive has the priorities
   exactly backwards.
+- **First-boot and offline Wi-Fi join.** In unified mode without an explicit
+  seed path, `headwire` waits for `bootstrap.json` (checking every 5 s) so a
+  co-hosted HEAD can bootstrap the local agent without a restart. The daemon
+  also exposes `headwire.wifi.scan` over ubus (wrapping `iwinfo` with
+  `(ssid, band)` deduplication). Running `head serve --http <addr>` serves an
+  embedded local UI and JSON API (`/`, `/api/status`, `/api/wifi/scan`,
+  `/api/wifi/join`, `/api/wifi/captive-portal`) for joining upstream Wi-Fi STA
+  networks and toggling captive-portal mode while offline.
 
 ### 7.4 More than one HEAD
 

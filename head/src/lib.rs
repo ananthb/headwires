@@ -3,6 +3,7 @@ pub mod controller;
 pub mod discovery;
 pub mod gateway;
 pub mod hcl;
+pub mod http;
 pub mod intent;
 pub mod registry;
 pub mod render;

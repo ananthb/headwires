@@ -191,10 +191,14 @@ pub struct Uplink {
     pub mtu: Option<u16>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub ssid: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bssid: Option<String>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub passphrase: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub security: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub captive_portal: bool,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub username: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -446,6 +450,18 @@ fn is_valid_sysfs_device(s: &str) -> bool {
             .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
 }
 
+fn is_valid_mac(s: &str) -> bool {
+    let mut parts = s.split(':');
+    let mut count = 0;
+    for part in &mut parts {
+        if part.len() != 2 || !part.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return false;
+        }
+        count += 1;
+    }
+    count == 6
+}
+
 impl Intent {
     /// Checks internal consistency. Runs before a generation is written, so
     /// the store never holds an intent the renderer cannot consume.
@@ -638,6 +654,30 @@ impl Intent {
                         );
                     }
                 }
+                if u.captive_portal && u.kind != UplinkKind::WifiSta {
+                    bail!(
+                        "wire {}: uplink {:?}: captive_portal is only valid on wifi_sta uplinks",
+                        w.wire_id,
+                        u.name
+                    );
+                }
+                if let Some(bssid) = &u.bssid {
+                    if u.kind != UplinkKind::WifiSta {
+                        bail!(
+                            "wire {}: uplink {:?}: bssid is only valid on wifi_sta uplinks",
+                            w.wire_id,
+                            u.name
+                        );
+                    }
+                    if !is_valid_mac(bssid) {
+                        bail!(
+                            "wire {}: uplink {:?}: bssid {:?} is not a valid MAC address (XX:XX:XX:XX:XX:XX)",
+                            w.wire_id,
+                            u.name,
+                            bssid
+                        );
+                    }
+                }
                 match u.kind {
                     UplinkKind::Ethernet => {
                         if !is_valid_port(&u.device) {
@@ -705,17 +745,27 @@ impl Intent {
                                 u.name
                             );
                         }
-                        if u.passphrase.len() < 8 || u.passphrase.len() > 63 {
-                            bail!(
-                                "wire {}: uplink {:?}: wifi_sta passphrase must be 8-63 characters",
-                                w.wire_id,
-                                u.name
-                            );
-                        }
                         match u.security.as_str() {
-                            "psk2" | "sae" | "sae-mixed" => {}
+                            "none" => {
+                                if !u.passphrase.is_empty() {
+                                    bail!(
+                                        "wire {}: uplink {:?}: wifi_sta security \"none\" must not set passphrase",
+                                        w.wire_id,
+                                        u.name
+                                    );
+                                }
+                            }
+                            "psk2" | "sae" | "sae-mixed" => {
+                                if u.passphrase.len() < 8 || u.passphrase.len() > 63 {
+                                    bail!(
+                                        "wire {}: uplink {:?}: wifi_sta passphrase must be 8-63 characters",
+                                        w.wire_id,
+                                        u.name
+                                    );
+                                }
+                            }
                             other => bail!(
-                                "wire {}: uplink {:?}: wifi_sta security {:?} is not psk2, sae or sae-mixed",
+                                "wire {}: uplink {:?}: wifi_sta security {:?} is not none, psk2, sae or sae-mixed",
                                 w.wire_id,
                                 u.name,
                                 other
@@ -865,5 +915,110 @@ impl Intent {
     /// Finds an adopted WIRE by its `wire_id`.
     pub fn wire_by_id(&self, id: &str) -> Option<&Wire> {
         self.wires.iter().find(|w| w.wire_id == id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn base_wifi_intent() -> Intent {
+        Intent {
+            site: Site {
+                site_id: "travel-site".to_string(),
+                name: "travel".to_string(),
+                domain: "lan".to_string(),
+                country: "US".to_string(),
+                mgmt_vlan: 99,
+                ..Default::default()
+            },
+            wires: vec![Wire {
+                wire_id: "a1b2c3d4e5f6".to_string(),
+                pubkey: "k1".to_string(),
+                uplinks: vec![Uplink {
+                    name: "wwan".to_string(),
+                    kind: UplinkKind::WifiSta,
+                    device: "5g".to_string(),
+                    ssid: "Hotel Guest".to_string(),
+                    security: "none".to_string(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn test_wifi_sta_open_bssid_and_captive_portal_valid() {
+        let mut it = base_wifi_intent();
+        it.validate().unwrap();
+
+        it.wires[0].uplinks[0].bssid = Some("AA:bb:CC:11:22:33".to_string());
+        it.wires[0].uplinks[0].captive_portal = true;
+        it.validate().unwrap();
+
+        let json = serde_json::to_string(&it).unwrap();
+        let back: Intent = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, it);
+        assert_eq!(
+            back.wires[0].uplinks[0].bssid.as_deref(),
+            Some("AA:bb:CC:11:22:33")
+        );
+        assert!(back.wires[0].uplinks[0].captive_portal);
+
+        // Omitted optional fields deserialize cleanly and serialize compactly.
+        let minimal = base_wifi_intent();
+        let min_json = serde_json::to_string(&minimal).unwrap();
+        assert!(!min_json.contains("bssid"));
+        assert!(!min_json.contains("captive_portal"));
+        assert!(!min_json.contains("passphrase"));
+    }
+
+    #[test]
+    fn test_wifi_sta_open_bssid_and_captive_portal_rejects_invalid() {
+        let mut with_pass = base_wifi_intent();
+        with_pass.wires[0].uplinks[0].passphrase = "unexpected".to_string();
+        assert!(with_pass.validate().is_err());
+
+        for sec in ["psk2", "sae", "sae-mixed"] {
+            let mut it = base_wifi_intent();
+            it.wires[0].uplinks[0].security = sec.to_string();
+            assert!(it.validate().is_err(), "{sec} must require passphrase");
+
+            it.wires[0].uplinks[0].passphrase = "validpass".to_string();
+            it.validate().unwrap();
+        }
+
+        for bad_mac in [
+            "AA:BB:CC:DD:EE",
+            "AA-BB-CC-DD-EE-FF",
+            "GG:BB:CC:DD:EE:FF",
+            "",
+        ] {
+            let mut it = base_wifi_intent();
+            it.wires[0].uplinks[0].bssid = Some(bad_mac.to_string());
+            assert!(it.validate().is_err(), "accepted bad MAC {bad_mac:?}");
+        }
+
+        let mut eth_portal = base_wifi_intent();
+        eth_portal.wires[0].uplinks = vec![Uplink {
+            name: "wan".to_string(),
+            kind: UplinkKind::Ethernet,
+            device: "eth0".to_string(),
+            captive_portal: true,
+            ..Default::default()
+        }];
+        assert!(eth_portal.validate().is_err());
+
+        let mut eth_bssid = base_wifi_intent();
+        eth_bssid.wires[0].uplinks = vec![Uplink {
+            name: "wan".to_string(),
+            kind: UplinkKind::Ethernet,
+            device: "eth0".to_string(),
+            bssid: Some("AA:BB:CC:DD:EE:FF".to_string()),
+            ..Default::default()
+        }];
+        assert!(eth_bssid.validate().is_err());
     }
 }

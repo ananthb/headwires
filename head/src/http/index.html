@@ -1,0 +1,834 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>headwires — upstream wi-fi</title>
+<style>
+:root {
+  --bg: #0b0b0a;
+  --fg: #f3f3ef;
+  --muted: #8a8a84;
+  --line: #262623;
+  --line-2: #3a3a35;
+  --accent: #f0975a;
+  --danger: #e86b58;
+  --sans: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --mono: ui-monospace, "SF Mono", Menlo, Monaco, Consolas, monospace;
+}
+
+*, *::before, *::after {
+  box-sizing: border-box;
+}
+
+html {
+  background: var(--bg);
+  color: var(--fg);
+  font-family: var(--sans);
+  font-size: 15px;
+  line-height: 1.55;
+  -webkit-font-smoothing: antialiased;
+  color-scheme: dark;
+}
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--fg);
+}
+
+button, input, select {
+  font: inherit;
+  color: inherit;
+}
+
+.mono {
+  font-family: var(--mono);
+}
+
+.page {
+  max-width: 720px;
+  margin: 0 auto;
+  padding: 1.5rem 1.5rem 3rem;
+}
+
+.header {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 1rem;
+  padding-bottom: 0.85rem;
+  border-bottom: 1px solid var(--line);
+}
+
+.wordmark {
+  margin: 0;
+  font-size: 1.25rem;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+}
+
+.header-meta {
+  font-size: 0.8125rem;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.section {
+  margin-top: 1.75rem;
+}
+
+.section-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 1rem;
+  padding-bottom: 0.5rem;
+  border-bottom: 1px solid var(--line-2);
+}
+
+.section-title {
+  margin: 0;
+  font-size: 0.75rem;
+  font-weight: 500;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+}
+
+.feedback {
+  min-height: 1.4rem;
+  margin-top: 0.75rem;
+  font-size: 0.8125rem;
+  color: var(--muted);
+}
+
+.feedback.ok {
+  color: var(--accent);
+}
+
+.feedback.err {
+  color: var(--danger);
+}
+
+.loading-line {
+  position: relative;
+  width: 100%;
+  height: 1px;
+  background: var(--line);
+  overflow: hidden;
+  margin-top: 0.5rem;
+}
+
+.loading-line[hidden] {
+  display: none;
+}
+
+.loading-line::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 32%;
+  height: 100%;
+  background: linear-gradient(90deg, transparent, var(--accent), transparent);
+  animation: slide 1.2s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+@keyframes slide {
+  0% { transform: translateX(-100%); }
+  100% { transform: translateX(412%); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .loading-line::after {
+    animation: none;
+    width: 100%;
+    opacity: 0.45;
+  }
+}
+
+.text-link {
+  padding: 0;
+  background: transparent;
+  border: 0;
+  border-bottom: 1px solid var(--line-2);
+  border-radius: 0;
+  font-size: 0.8125rem;
+  color: var(--fg);
+  cursor: pointer;
+  transition: border-color 120ms ease, color 120ms ease;
+}
+
+.text-link:hover {
+  border-bottom-color: var(--fg);
+}
+
+.text-link:disabled {
+  color: var(--muted);
+  border-bottom-color: var(--line);
+  cursor: default;
+}
+
+.action-btn {
+  display: inline-block;
+  padding: 0.45rem 1rem;
+  background: var(--fg);
+  color: var(--bg);
+  border: 0;
+  border-radius: 0;
+  font-size: 0.875rem;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 120ms ease;
+}
+
+.action-btn:hover {
+  background: var(--accent);
+}
+
+.action-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 1rem;
+  width: 100%;
+  padding: 0.65rem 0;
+  background: transparent;
+  border: 0;
+  border-bottom: 1px solid var(--line);
+  border-radius: 0;
+  text-align: left;
+}
+
+.net-row {
+  cursor: pointer;
+  transition: border-color 120ms ease, color 120ms ease;
+}
+
+.net-row:hover {
+  border-bottom-color: var(--line-2);
+}
+
+.net-row.selected {
+  border-bottom-color: var(--accent);
+}
+
+.row-main {
+  min-width: 0;
+  flex: 1;
+}
+
+.row-title {
+  font-size: 0.9375rem;
+  color: var(--fg);
+  word-break: break-word;
+}
+
+.net-row.selected .row-title {
+  color: var(--accent);
+}
+
+.row-sub {
+  margin-top: 0.15rem;
+  font-size: 0.75rem;
+  color: var(--muted);
+}
+
+.row-meta {
+  display: flex;
+  align-items: baseline;
+  gap: 1rem;
+  flex-shrink: 0;
+  font-size: 0.75rem;
+  color: var(--muted);
+}
+
+.row-meta strong {
+  color: var(--fg);
+  font-weight: 500;
+}
+
+.empty-line {
+  padding: 0.75rem 0;
+  font-size: 0.8125rem;
+  color: var(--muted);
+  border-bottom: 1px solid var(--line);
+}
+
+.toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  padding: 0;
+  background: transparent;
+  border: 0;
+  border-radius: 0;
+  font-size: 0.8125rem;
+  color: var(--muted);
+  cursor: pointer;
+  transition: color 120ms ease;
+}
+
+.toggle:hover, .toggle.active {
+  color: var(--fg);
+}
+
+.toggle-mark {
+  font-family: var(--mono);
+  font-size: 0.75rem;
+  color: var(--muted);
+}
+
+.toggle.active .toggle-mark {
+  color: var(--accent);
+}
+
+.form-grid {
+  display: block;
+}
+
+.detail-row {
+  display: grid;
+  grid-template-columns: 6.5rem minmax(0, 1fr);
+  gap: 0.4rem 1.25rem;
+  align-items: baseline;
+  padding: 0.65rem 0;
+  border-bottom: 1px solid var(--line);
+}
+
+.detail-row[hidden] {
+  display: none;
+}
+
+.detail-key {
+  font-size: 0.75rem;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.line-input, .line-select {
+  width: 100%;
+  padding: 0.15rem 0;
+  background: transparent;
+  border: 0;
+  border-bottom: 1px solid transparent;
+  border-radius: 0;
+  font-size: 0.9375rem;
+  color: var(--fg);
+  outline: none;
+}
+
+.line-select {
+  background: var(--bg);
+}
+
+.line-input::placeholder {
+  color: var(--muted);
+}
+
+.line-input:focus, .line-select:focus {
+  border-bottom-color: var(--accent);
+}
+
+.option-group {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.65rem 1.5rem;
+}
+
+.form-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  padding-top: 1rem;
+}
+
+.wire-select-wrap {
+  display: flex;
+  align-items: baseline;
+  gap: 0.75rem;
+}
+
+.wire-select-wrap[hidden] {
+  display: none;
+}
+
+.wire-select {
+  padding: 0.1rem 0;
+  background: var(--bg);
+  border: 0;
+  border-bottom: 1px solid var(--line-2);
+  border-radius: 0;
+  font-size: 0.8125rem;
+  color: var(--fg);
+  outline: none;
+}
+
+@media (max-width: 560px) {
+  .page {
+    padding: 1rem 1rem 2.5rem;
+  }
+  .header {
+    flex-direction: column;
+    gap: 0.2rem;
+  }
+  .detail-row {
+    grid-template-columns: 1fr;
+    gap: 0.25rem;
+  }
+  .row {
+    flex-direction: column;
+    gap: 0.25rem;
+  }
+}
+</style>
+</head>
+<body>
+<div class="page">
+  <header class="header">
+    <h1 class="wordmark">headwires</h1>
+    <div id="header-meta" class="header-meta mono">connecting…</div>
+  </header>
+
+  <div id="loading-line" class="loading-line" hidden></div>
+  <div id="feedback" class="feedback" role="status" aria-live="polite"></div>
+
+  <section class="section" aria-label="Active uplinks">
+    <div class="section-head">
+      <h2 class="section-title">Active Wi-Fi Uplinks</h2>
+      <div id="wire-select-wrap" class="wire-select-wrap" hidden>
+        <label for="wire-select" class="detail-key">Router</label>
+        <select id="wire-select" class="wire-select mono"></select>
+      </div>
+    </div>
+    <div id="active-list"></div>
+  </section>
+
+  <section class="section" aria-label="Nearby networks">
+    <div class="section-head">
+      <h2 class="section-title">Nearby Networks</h2>
+      <button id="scan-btn" class="text-link" type="button">Scan Wi-Fi</button>
+    </div>
+    <div id="network-list">
+      <div class="empty-line">Click Scan Wi-Fi to search nearby networks.</div>
+    </div>
+  </section>
+
+  <section class="section" aria-label="Join network">
+    <div class="section-head">
+      <h2 class="section-title">Join Wi-Fi Network</h2>
+      <button id="clear-btn" class="text-link" type="button">Clear</button>
+    </div>
+    <form id="join-form" class="form-grid" autocomplete="off">
+      <div class="detail-row">
+        <label class="detail-key" for="ssid">SSID</label>
+        <input id="ssid" class="line-input" type="text" maxlength="32" placeholder="Network name" required>
+      </div>
+      <div class="detail-row">
+        <label class="detail-key" for="band">Band</label>
+        <select id="band" class="line-select mono">
+          <option value="5g">5g</option>
+          <option value="2g">2g</option>
+          <option value="6g">6g</option>
+        </select>
+      </div>
+      <div class="detail-row">
+        <label class="detail-key" for="security">Security</label>
+        <select id="security" class="line-select mono">
+          <option value="sae-mixed">sae-mixed</option>
+          <option value="psk2">psk2</option>
+          <option value="sae">sae</option>
+          <option value="none">none (open)</option>
+        </select>
+      </div>
+      <div id="passphrase-row" class="detail-row">
+        <label class="detail-key" for="passphrase">Passphrase</label>
+        <input id="passphrase" class="line-input mono" type="password" minlength="8" maxlength="63" placeholder="8–63 characters">
+      </div>
+      <div class="detail-row">
+        <label class="detail-key" for="bssid">BSSID</label>
+        <input id="bssid" class="line-input mono" type="text" placeholder="Optional (AA:BB:CC:DD:EE:FF)">
+      </div>
+      <div class="detail-row">
+        <span class="detail-key">Options</span>
+        <div class="option-group">
+          <button id="untrusted-toggle" class="toggle active" type="button" aria-pressed="true">
+            <span class="toggle-mark">[x]</span><span>Untrusted upstream</span>
+          </button>
+          <button id="portal-toggle" class="toggle" type="button" aria-pressed="false">
+            <span class="toggle-mark">[ ]</span><span>Captive portal mode</span>
+          </button>
+        </div>
+      </div>
+      <div class="form-actions">
+        <span id="join-hint" class="row-sub"></span>
+        <button id="join-btn" class="action-btn" type="submit">Join &amp; apply</button>
+      </div>
+    </form>
+  </section>
+</div>
+
+<script>
+(() => {
+  const state = {
+    status: null,
+    selectedWire: "",
+    selectedKey: "",
+    networks: [],
+    untrusted: true,
+    captivePortal: false,
+    busy: false,
+  };
+
+  const el = {
+    headerMeta: document.getElementById("header-meta"),
+    loading: document.getElementById("loading-line"),
+    feedback: document.getElementById("feedback"),
+    wireSelectWrap: document.getElementById("wire-select-wrap"),
+    wireSelect: document.getElementById("wire-select"),
+    activeList: document.getElementById("active-list"),
+    networkList: document.getElementById("network-list"),
+    scanBtn: document.getElementById("scan-btn"),
+    clearBtn: document.getElementById("clear-btn"),
+    form: document.getElementById("join-form"),
+    ssid: document.getElementById("ssid"),
+    band: document.getElementById("band"),
+    security: document.getElementById("security"),
+    passphraseRow: document.getElementById("passphrase-row"),
+    passphrase: document.getElementById("passphrase"),
+    bssid: document.getElementById("bssid"),
+    untrustedToggle: document.getElementById("untrusted-toggle"),
+    portalToggle: document.getElementById("portal-toggle"),
+    joinBtn: document.getElementById("join-btn"),
+    joinHint: document.getElementById("join-hint"),
+  };
+
+  function setFeedback(text, kind) {
+    el.feedback.textContent = text || "";
+    el.feedback.className = kind ? "feedback " + kind : "feedback";
+  }
+
+  function setBusy(busy) {
+    state.busy = busy;
+    el.loading.hidden = !busy;
+    el.scanBtn.disabled = busy;
+    el.joinBtn.disabled = busy;
+  }
+
+  function setToggle(btn, active) {
+    btn.classList.toggle("active", active);
+    btn.setAttribute("aria-pressed", active ? "true" : "false");
+    const mark = btn.querySelector(".toggle-mark");
+    if (mark) mark.textContent = active ? "[x]" : "[ ]";
+  }
+
+  function syncSecurityUI() {
+    const open = el.security.value === "none";
+    el.passphraseRow.hidden = open;
+    el.passphrase.required = !open;
+    if (open) el.passphrase.value = "";
+    el.joinHint.textContent = open
+      ? "Open network — enable captive portal mode if a sign-in page is needed."
+      : "";
+  }
+
+  function allWires() {
+    if (!state.status || !state.status.sites) return [];
+    const list = [];
+    for (const s of state.status.sites) {
+      for (const w of s.wires || []) list.push(w);
+    }
+    return list;
+  }
+
+  function renderStatus() {
+    const st = state.status;
+    if (!st) {
+      el.headerMeta.textContent = "unreachable";
+      return;
+    }
+
+    const conn = st.connected_wires || [];
+    const genText = st.generation != null ? "gen " + st.generation : "no intent";
+    if (conn.length === 0) {
+      el.headerMeta.textContent = "no router connected · " + genText;
+    } else if (conn.length === 1) {
+      el.headerMeta.textContent = conn[0] + " · " + genText;
+    } else {
+      el.headerMeta.textContent = conn.length + " routers · " + genText;
+    }
+
+    const wires = allWires();
+    if (conn.length > 1 || wires.length > 1) {
+      el.wireSelectWrap.hidden = false;
+      el.wireSelect.textContent = "";
+      for (const w of wires) {
+        const opt = document.createElement("option");
+        opt.value = w.wire_id;
+        opt.textContent = (w.name ? w.name + " (" + w.wire_id + ")" : w.wire_id) + (w.connected ? "" : " [offline]");
+        el.wireSelect.appendChild(opt);
+      }
+      if (!state.selectedWire || !wires.some((w) => w.wire_id === state.selectedWire)) {
+        state.selectedWire = conn[0] || (wires[0] ? wires[0].wire_id : "");
+      }
+      el.wireSelect.value = state.selectedWire;
+    } else {
+      el.wireSelectWrap.hidden = true;
+      state.selectedWire = conn[0] || (wires[0] ? wires[0].wire_id : "");
+    }
+
+    el.activeList.textContent = "";
+    const targetWire = wires.find((w) => w.wire_id === state.selectedWire) || wires[0];
+    const uplinks = targetWire ? targetWire.wifi_sta || [] : [];
+    if (uplinks.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "empty-line";
+      empty.textContent = "No Wi-Fi STA uplink configured.";
+      el.activeList.appendChild(empty);
+      return;
+    }
+
+    for (const u of uplinks) {
+      const row = document.createElement("div");
+      row.className = "row";
+
+      const main = document.createElement("div");
+      main.className = "row-main";
+
+      const title = document.createElement("div");
+      title.className = "row-title";
+      title.textContent = u.ssid;
+
+      const sub = document.createElement("div");
+      sub.className = "row-sub mono";
+      const parts = [u.name, u.device, u.security];
+      if (u.bssid) parts.push(u.bssid);
+      if (u.untrusted) parts.push("untrusted");
+      sub.textContent = parts.join(" · ");
+
+      main.appendChild(title);
+      main.appendChild(sub);
+
+      const meta = document.createElement("div");
+      meta.className = "row-meta";
+
+      const toggle = document.createElement("button");
+      toggle.type = "button";
+      toggle.className = "toggle" + (u.captive_portal ? " active" : "");
+      toggle.setAttribute("aria-pressed", u.captive_portal ? "true" : "false");
+      const mark = document.createElement("span");
+      mark.className = "toggle-mark";
+      mark.textContent = u.captive_portal ? "[x]" : "[ ]";
+      const label = document.createElement("span");
+      label.textContent = "Captive portal mode";
+      toggle.appendChild(mark);
+      toggle.appendChild(label);
+      toggle.addEventListener("click", () => toggleCaptivePortal(targetWire.wire_id, u.name, !u.captive_portal));
+
+      meta.appendChild(toggle);
+      row.appendChild(main);
+      row.appendChild(meta);
+      el.activeList.appendChild(row);
+    }
+  }
+
+  function renderNetworks() {
+    el.networkList.textContent = "";
+    if (state.networks.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "empty-line";
+      empty.textContent = "No networks found.";
+      el.networkList.appendChild(empty);
+      return;
+    }
+
+    for (const net of state.networks) {
+      const key = net.ssid + "\0" + net.band;
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "row net-row" + (state.selectedKey === key ? " selected" : "");
+
+      const main = document.createElement("div");
+      main.className = "row-main";
+
+      const title = document.createElement("div");
+      title.className = "row-title";
+      title.textContent = net.ssid;
+
+      const sub = document.createElement("div");
+      sub.className = "row-sub mono";
+      sub.textContent = (net.bssid || "unknown") + " · ch " + net.channel;
+
+      main.appendChild(title);
+      main.appendChild(sub);
+
+      const meta = document.createElement("div");
+      meta.className = "row-meta mono";
+
+      const band = document.createElement("span");
+      band.textContent = net.band;
+      const sec = document.createElement("span");
+      sec.textContent = net.security;
+      const sig = document.createElement("strong");
+      sig.textContent = net.signal_dbm + " dBm";
+
+      meta.appendChild(band);
+      meta.appendChild(sec);
+      meta.appendChild(sig);
+
+      btn.appendChild(main);
+      btn.appendChild(meta);
+      btn.addEventListener("click", () => {
+        state.selectedKey = key;
+        el.ssid.value = net.ssid;
+        el.band.value = net.band;
+        el.security.value = net.security;
+        el.bssid.value = net.bssid || "";
+        el.passphrase.value = "";
+        syncSecurityUI();
+        renderNetworks();
+        if (net.security !== "none") {
+          el.passphrase.focus();
+        } else {
+          el.joinBtn.focus();
+        }
+      });
+
+      el.networkList.appendChild(btn);
+    }
+  }
+
+  async function loadStatus() {
+    try {
+      const res = await fetch("/api/status");
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "status failed");
+      state.status = data;
+      renderStatus();
+    } catch (err) {
+      setFeedback(err.message, "err");
+    }
+  }
+
+  async function scanWifi() {
+    setBusy(true);
+    setFeedback("Scanning nearby networks…");
+    try {
+      const qs = state.selectedWire ? "?wire=" + encodeURIComponent(state.selectedWire) : "";
+      const res = await fetch("/api/wifi/scan" + qs);
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "scan failed");
+      state.networks = Array.isArray(data.networks) ? data.networks : [];
+      renderNetworks();
+      setFeedback("Found " + state.networks.length + " network" + (state.networks.length === 1 ? "" : "s") + ".", "ok");
+    } catch (err) {
+      setFeedback(err.message, "err");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function toggleCaptivePortal(wireId, name, enabled) {
+    setBusy(true);
+    setFeedback((enabled ? "Enabling" : "Disabling") + " captive portal mode…");
+    try {
+      const res = await fetch("/api/wifi/captive-portal", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ wire_id: wireId || null, name, enabled }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "toggle failed");
+      setFeedback(
+        "Captive portal mode " + (enabled ? "enabled" : "disabled") + " (gen " + data.generation + ").",
+        "ok"
+      );
+      await loadStatus();
+    } catch (err) {
+      setFeedback(err.message, "err");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function joinNetwork(ev) {
+    ev.preventDefault();
+    const security = el.security.value;
+    const payload = {
+      wire_id: state.selectedWire || null,
+      device: el.band.value,
+      ssid: el.ssid.value,
+      bssid: el.bssid.value.trim() || null,
+      security,
+      passphrase: security === "none" ? null : el.passphrase.value,
+      untrusted: state.untrusted,
+      captive_portal: state.captivePortal,
+    };
+
+    setBusy(true);
+    setFeedback("Joining " + payload.ssid + "…");
+    try {
+      const res = await fetch("/api/wifi/join", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "join failed");
+      el.passphrase.value = "";
+      setFeedback("Applied " + payload.ssid + " (gen " + data.generation + ").", "ok");
+      await loadStatus();
+    } catch (err) {
+      setFeedback(err.message, "err");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  el.wireSelect.addEventListener("change", () => {
+    state.selectedWire = el.wireSelect.value;
+    renderStatus();
+  });
+
+  el.scanBtn.addEventListener("click", scanWifi);
+  el.security.addEventListener("change", syncSecurityUI);
+
+  el.untrustedToggle.addEventListener("click", () => {
+    state.untrusted = !state.untrusted;
+    setToggle(el.untrustedToggle, state.untrusted);
+  });
+
+  el.portalToggle.addEventListener("click", () => {
+    state.captivePortal = !state.captivePortal;
+    setToggle(el.portalToggle, state.captivePortal);
+  });
+
+  el.clearBtn.addEventListener("click", () => {
+    state.selectedKey = "";
+    el.ssid.value = "";
+    el.bssid.value = "";
+    el.passphrase.value = "";
+    state.untrusted = true;
+    state.captivePortal = false;
+    setToggle(el.untrustedToggle, true);
+    setToggle(el.portalToggle, false);
+    syncSecurityUI();
+    renderNetworks();
+  });
+
+  el.form.addEventListener("submit", joinNetwork);
+
+  syncSecurityUI();
+  loadStatus();
+})();
+</script>
+</body>
+</html>
