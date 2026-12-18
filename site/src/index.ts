@@ -1,6 +1,7 @@
 export interface Env {
   IMAGES: R2Bucket;
   ASSETS: Fetcher;
+  FEED_UPLOAD_TOKEN?: { get(): Promise<string> };
 }
 
 const OPENWRT_RELEASE = "25.12.6";
@@ -99,6 +100,7 @@ interface CachedBuildMeta {
 }
 
 const FEED_PATH_RE = /^\/feed\/(aarch64|armv7|x86_64)\/([A-Za-z0-9._-]+)$/;
+const MAX_FEED_UPLOAD_BYTES = 20 * 1024 * 1024;
 const BUILD_POLL_RE = /^\/api\/build\/([0-9a-f]{16,64})$/;
 const DOWNLOAD_PATH_RE =
   /^\/downloads\/([A-Za-z0-9._-]{1,32})\/([A-Za-z0-9_-]{1,64})\/([A-Za-z0-9_-]{1,64})\/([A-Za-z0-9._-]{1,128})\/([A-Za-z0-9._-]{1,200})$/;
@@ -121,6 +123,18 @@ function jsonResponse(
     ...extraHeaders,
   });
   return new Response(JSON.stringify(data), { status, headers });
+}
+
+function timingSafeEqual(a: string, b: string): boolean {
+  const enc = new TextEncoder();
+  const aBytes = enc.encode(a);
+  const bBytes = enc.encode(b);
+  const maxLen = Math.max(aBytes.length, bBytes.length);
+  let diff = aBytes.length ^ bBytes.length;
+  for (let i = 0; i < maxLen; i++) {
+    diff |= (aBytes[i] ?? 0) ^ (bBytes[i] ?? 0);
+  }
+  return diff === 0;
 }
 
 function normalizeTitle(profile: OverviewProfile): {
@@ -283,36 +297,114 @@ async function handleDevices(request: Request, env: Env): Promise<Response> {
   }
 }
 
+async function handleFeedPut(
+  request: Request,
+  env: Env,
+  key: string,
+  contentType: string,
+): Promise<Response> {
+  if (!env.FEED_UPLOAD_TOKEN) {
+    return jsonResponse(
+      { error: "Feed upload token binding is not configured" },
+      503,
+    );
+  }
+
+  let expectedToken: string;
+  try {
+    expectedToken = (await env.FEED_UPLOAD_TOKEN.get()).trim();
+  } catch {
+    return jsonResponse(
+      { error: "Failed to read feed upload token from Secrets Store" },
+      503,
+    );
+  }
+  if (!expectedToken) {
+    return jsonResponse({ error: "Feed upload token is empty" }, 503);
+  }
+
+  const authHeader = request.headers.get("Authorization") ?? "";
+  const bearerMatch = /^Bearer\s+(.+)$/i.exec(authHeader.trim());
+  if (!bearerMatch || !timingSafeEqual(bearerMatch[1].trim(), expectedToken)) {
+    return jsonResponse({ error: "Unauthorized" }, 401, {
+      "WWW-Authenticate": "Bearer",
+    });
+  }
+
+  if (!request.body) {
+    return jsonResponse({ error: "Empty request body" }, 400);
+  }
+
+  const contentLengthHeader = request.headers.get("Content-Length");
+  if (contentLengthHeader !== null) {
+    const parsedLength = Number(contentLengthHeader);
+    if (!Number.isFinite(parsedLength) || parsedLength < 0) {
+      return jsonResponse({ error: "Invalid Content-Length header" }, 400);
+    }
+    if (parsedLength === 0) {
+      return jsonResponse({ error: "Empty request body" }, 400);
+    }
+    if (parsedLength > MAX_FEED_UPLOAD_BYTES) {
+      return jsonResponse({ error: "Payload exceeds 20 MiB limit" }, 413);
+    }
+  }
+
+  const body = await request.arrayBuffer();
+  if (body.byteLength === 0) {
+    return jsonResponse({ error: "Empty request body" }, 400);
+  }
+  if (body.byteLength > MAX_FEED_UPLOAD_BYTES) {
+    return jsonResponse({ error: "Payload exceeds 20 MiB limit" }, 413);
+  }
+
+  const object = await env.IMAGES.put(key, body, {
+    httpMetadata: { contentType },
+  });
+  const size = object ? object.size : body.byteLength;
+
+  return jsonResponse({ ok: true, key, size }, 200);
+}
+
 async function handleFeed(
   request: Request,
   env: Env,
   pathname: string,
 ): Promise<Response> {
-  if (request.method !== "GET" && request.method !== "HEAD") {
+  if (request.method !== "GET" && request.method !== "HEAD" && request.method !== "PUT") {
     return new Response("Method Not Allowed", {
       status: 405,
-      headers: { Allow: "GET, HEAD" },
+      headers: { Allow: "GET, HEAD, PUT" },
     });
   }
 
   if (pathname.includes("..") || pathname.includes("\\")) {
-    return new Response("Bad Request", { status: 400 });
+    return request.method === "PUT"
+      ? jsonResponse({ error: "Invalid feed path" }, 400)
+      : new Response("Bad Request", { status: 400 });
   }
 
   const match = FEED_PATH_RE.exec(pathname);
   if (!match) {
-    return new Response("Not Found", { status: 404 });
+    return request.method === "PUT"
+      ? jsonResponse({ error: "Invalid feed arch or filename" }, 400)
+      : new Response("Not Found", { status: 404 });
   }
 
   const [, arch, file] = match;
   if (file.includes("..")) {
-    return new Response("Bad Request", { status: 400 });
+    return request.method === "PUT"
+      ? jsonResponse({ error: "Invalid feed filename" }, 400)
+      : new Response("Bad Request", { status: 400 });
   }
 
   const key = `feed/${arch}/${file}`;
   const contentType = file.endsWith(".pub")
     ? "text/plain; charset=utf-8"
     : "application/octet-stream";
+
+  if (request.method === "PUT") {
+    return handleFeedPut(request, env, key, contentType);
+  }
 
   if (request.method === "HEAD") {
     const head = await env.IMAGES.head(key);

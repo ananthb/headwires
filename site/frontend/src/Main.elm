@@ -1,13 +1,22 @@
 port module Main exposing (main)
 
 import Browser
+import Browser.Dom as Dom
+import Browser.Navigation as Nav
+import Dict exposing (Dict)
 import Html exposing (Html, a, button, code, div, h1, h2, h3, header, input, li, main_, nav, ol, p, section, span, strong, text)
 import Html.Attributes exposing (attribute, class, classList, download, href, placeholder, rel, target, type_, value)
 import Html.Events exposing (onClick, onInput)
 import Http
 import Json.Decode as Decode exposing (Decoder)
 import Json.Encode as Encode
+import Process
+import Task
 import Time
+import Url
+import Url.Builder as Builder
+import Url.Parser as Parser
+import Url.Parser.Query as Query
 
 
 port copyText : String -> Cmd msg
@@ -15,11 +24,13 @@ port copyText : String -> Cmd msg
 
 main : Program () Model Msg
 main =
-    Browser.element
+    Browser.application
         { init = init
         , update = update
         , subscriptions = subscriptions
         , view = view
+        , onUrlRequest = OnUrlRequest
+        , onUrlChange = OnUrlChange
         }
 
 
@@ -29,7 +40,7 @@ main =
 
 pageSize : Int
 pageSize =
-    60
+    15
 
 
 pollIntervalMs : Float
@@ -105,23 +116,40 @@ type alias DeviceKey =
 
 
 type alias Model =
-    { catalog : CatalogState
+    { key : Nav.Key
+    , basePath : String
+    , catalog : CatalogState
     , query : String
     , archFilter : Maybe String
     , visibleCount : Int
     , selected : Maybe Device
+    , pendingDevice : Maybe DeviceKey
     , buildState : BuildState
     , copied : Bool
     }
 
 
-init : () -> ( Model, Cmd Msg )
-init _ =
-    ( { catalog = LoadingCatalog
-      , query = ""
-      , archFilter = Nothing
+init : () -> Url.Url -> Nav.Key -> ( Model, Cmd Msg )
+init _ url key =
+    let
+        parsed =
+            parseUrl url
+
+        basePath =
+            if String.isEmpty url.path then
+                "/"
+
+            else
+                url.path
+    in
+    ( { key = key
+      , basePath = basePath
+      , catalog = LoadingCatalog
+      , query = parsed.query
+      , archFilter = parsed.archFilter
       , visibleCount = pageSize
       , selected = Nothing
+      , pendingDevice = parsed.deviceKey
       , buildState = Idle
       , copied = False
       }
@@ -145,6 +173,105 @@ type Msg
     | PollBuild Time.Posix
     | CopySha256 String
     | ResetCopied Time.Posix
+    | OnUrlRequest Browser.UrlRequest
+    | OnUrlChange Url.Url
+    | ScrolledToSelected Int (Result Dom.Error ())
+
+
+
+-- URL CODEC
+
+
+type alias UrlParams =
+    { query : String
+    , archFilter : Maybe String
+    , deviceKey : Maybe DeviceKey
+    }
+
+
+archDict : Dict String String
+archDict =
+    arches
+        |> List.map (\a -> ( a, a ))
+        |> Dict.fromList
+
+
+parseDeviceKey : String -> Maybe DeviceKey
+parseDeviceKey raw =
+    case String.split ":" raw of
+        [ targetPath, deviceId ] ->
+            if not (String.isEmpty targetPath) && not (String.isEmpty deviceId) then
+                Just ( targetPath, deviceId )
+
+            else
+                Nothing
+
+        _ ->
+            Nothing
+
+
+urlParamsParser : Query.Parser UrlParams
+urlParamsParser =
+    Query.map3
+        (\maybeQ maybeArch maybeDevice ->
+            { query = Maybe.withDefault "" maybeQ
+            , archFilter = maybeArch
+            , deviceKey = Maybe.andThen parseDeviceKey maybeDevice
+            }
+        )
+        (Query.string "q")
+        (Query.enum "arch" archDict)
+        (Query.string "device")
+
+
+parseUrl : Url.Url -> UrlParams
+parseUrl url =
+    Parser.parse (Parser.query urlParamsParser) { url | path = "/" }
+        |> Maybe.withDefault
+            { query = ""
+            , archFilter = Nothing
+            , deviceKey = Nothing
+            }
+
+
+selectedDeviceKey : Model -> Maybe DeviceKey
+selectedDeviceKey model =
+    case model.selected of
+        Just dev ->
+            Just (deviceKey dev)
+
+        Nothing ->
+            model.pendingDevice
+
+
+toUrl : Model -> String
+toUrl model =
+    let
+        params =
+            List.filterMap identity
+                [ if String.isEmpty model.query then
+                    Nothing
+
+                  else
+                    Just (Builder.string "q" model.query)
+                , Maybe.map (Builder.string "arch") model.archFilter
+                , Maybe.map
+                    (\( targetPath, deviceId ) ->
+                        Builder.string "device" (targetPath ++ ":" ++ deviceId)
+                    )
+                    (selectedDeviceKey model)
+                ]
+    in
+    if List.isEmpty params then
+        model.basePath
+
+    else
+        Builder.relative [] params
+
+
+isExternalPath : String -> Bool
+isExternalPath path =
+    String.startsWith "/downloads/" path || String.startsWith "/api/" path
 
 
 
@@ -154,6 +281,11 @@ type Msg
 deviceKey : Device -> DeviceKey
 deviceKey d =
     ( d.target, d.id )
+
+
+deviceRowId : Device -> String
+deviceRowId d =
+    "device-" ++ String.replace "/" "-" d.target ++ "-" ++ d.id
 
 
 isSelectedKey : DeviceKey -> Maybe Device -> Bool
@@ -166,43 +298,173 @@ isSelectedKey key maybeDevice =
             False
 
 
+findDeviceByKey : DeviceKey -> List Device -> Maybe Device
+findDeviceByKey key devices =
+    case devices of
+        [] ->
+            Nothing
+
+        d :: rest ->
+            if deviceKey d == key then
+                Just d
+
+            else
+                findDeviceByKey key rest
+
+
+findIndex : (a -> Bool) -> List a -> Maybe Int
+findIndex pred list =
+    findIndexHelper pred 0 list
+
+
+findIndexHelper : (a -> Bool) -> Int -> List a -> Maybe Int
+findIndexHelper pred idx list =
+    case list of
+        [] ->
+            Nothing
+
+        x :: rest ->
+            if pred x then
+                Just idx
+
+            else
+                findIndexHelper pred (idx + 1) rest
+
+
+visibleCountCovering : Device -> List Device -> String -> Maybe String -> Int -> Int
+visibleCountCovering targetDev allDevices query archFilter currentVisible =
+    let
+        filtered =
+            filterDevices query archFilter allDevices
+
+        targetKey =
+            deviceKey targetDev
+    in
+    case findIndex (\d -> deviceKey d == targetKey) filtered of
+        Just idx ->
+            let
+                needed =
+                    ((idx // pageSize) + 1) * pageSize
+            in
+            max currentVisible needed
+
+        Nothing ->
+            currentVisible
+
+
+scrollToSelectedTask : Task.Task Dom.Error ()
+scrollToSelectedTask =
+    Dom.getElement "selected-device"
+        |> Task.andThen (\el -> Dom.setViewport 0 (max 0 (el.element.y - 24)))
+
+
+scrollToSelectedCmd : Int -> Cmd Msg
+scrollToSelectedCmd retriesLeft =
+    scrollToSelectedTask
+        |> Task.attempt (ScrolledToSelected retriesLeft)
+
+
+clearSelectionState : Model -> Model
+clearSelectionState model =
+    { model
+        | selected = Nothing
+        , pendingDevice = Nothing
+        , buildState = Idle
+        , copied = False
+    }
+
+
+selectDeviceState : Device -> Model -> Model
+selectDeviceState device model =
+    { model
+        | selected = Just device
+        , pendingDevice = Nothing
+        , buildState = Idle
+        , copied = False
+    }
+
+
 update : Msg -> Model -> ( Model, Cmd Msg )
 update msg model =
     case msg of
         GotCatalog (Ok catalog) ->
-            ( { model | catalog = CatalogLoaded catalog }, Cmd.none )
+            case model.pendingDevice of
+                Nothing ->
+                    ( { model | catalog = CatalogLoaded catalog }, Cmd.none )
+
+                Just key ->
+                    case findDeviceByKey key catalog.devices of
+                        Nothing ->
+                            ( { model
+                                | catalog = CatalogLoaded catalog
+                                , pendingDevice = Nothing
+                              }
+                            , Cmd.none
+                            )
+
+                        Just dev ->
+                            let
+                                nextVisible =
+                                    visibleCountCovering dev catalog.devices model.query model.archFilter model.visibleCount
+                            in
+                            ( { model
+                                | catalog = CatalogLoaded catalog
+                                , selected = Just dev
+                                , pendingDevice = Nothing
+                                , visibleCount = nextVisible
+                              }
+                            , scrollToSelectedCmd 3
+                            )
 
         GotCatalog (Err err) ->
             ( { model | catalog = CatalogFailed err }, Cmd.none )
 
         QueryChanged q ->
-            ( { model | query = q, visibleCount = pageSize }, Cmd.none )
+            let
+                nextModel =
+                    { model | query = q, visibleCount = pageSize }
+            in
+            ( nextModel
+            , Nav.replaceUrl model.key (toUrl nextModel)
+            )
 
         ArchSelected maybeArch ->
-            ( { model | archFilter = maybeArch, visibleCount = pageSize }, Cmd.none )
+            if maybeArch == model.archFilter then
+                ( model, Cmd.none )
+
+            else
+                let
+                    nextModel =
+                        { model | archFilter = maybeArch, visibleCount = pageSize }
+                in
+                ( nextModel
+                , Nav.pushUrl model.key (toUrl nextModel)
+                )
 
         ShowMore ->
             ( { model | visibleCount = model.visibleCount + pageSize }, Cmd.none )
 
         DeviceSelected device ->
             let
-                sameDevice =
-                    isSelectedKey (deviceKey device) model.selected
-            in
-            if sameDevice then
-                ( model, Cmd.none )
+                nextModel =
+                    if isSelectedKey (deviceKey device) model.selected then
+                        clearSelectionState model
 
-            else
-                ( { model
-                    | selected = Just device
-                    , buildState = Idle
-                    , copied = False
-                  }
-                , Cmd.none
-                )
+                    else
+                        selectDeviceState device model
+            in
+            ( nextModel
+            , Nav.pushUrl model.key (toUrl nextModel)
+            )
 
         ClearSelection ->
-            ( { model | selected = Nothing, buildState = Idle, copied = False }, Cmd.none )
+            let
+                nextModel =
+                    clearSelectionState model
+            in
+            ( nextModel
+            , Nav.pushUrl model.key (toUrl nextModel)
+            )
 
         StartBuild ->
             case model.selected of
@@ -246,6 +508,126 @@ update msg model =
 
         ResetCopied _ ->
             ( { model | copied = False }, Cmd.none )
+
+        OnUrlRequest urlRequest ->
+            case urlRequest of
+                Browser.Internal url ->
+                    if isExternalPath url.path then
+                        ( model, Nav.load (Url.toString url) )
+
+                    else
+                        ( model, Nav.pushUrl model.key (Url.toString url) )
+
+                Browser.External href ->
+                    ( model, Nav.load href )
+
+        OnUrlChange url ->
+            let
+                parsed =
+                    parseUrl url
+
+                filterChanged =
+                    parsed.query /= model.query || parsed.archFilter /= model.archFilter
+
+                deviceChanged =
+                    parsed.deviceKey /= selectedDeviceKey model
+            in
+            if not filterChanged && not deviceChanged then
+                ( model, Cmd.none )
+
+            else
+                let
+                    baseVisible =
+                        if filterChanged then
+                            pageSize
+
+                        else
+                            model.visibleCount
+                in
+                if not deviceChanged then
+                    let
+                        nextVisible =
+                            case ( model.catalog, model.selected ) of
+                                ( CatalogLoaded catalog, Just dev ) ->
+                                    visibleCountCovering dev catalog.devices parsed.query parsed.archFilter baseVisible
+
+                                _ ->
+                                    baseVisible
+                    in
+                    ( { model
+                        | query = parsed.query
+                        , archFilter = parsed.archFilter
+                        , visibleCount = nextVisible
+                      }
+                    , Cmd.none
+                    )
+
+                else
+                    case parsed.deviceKey of
+                        Nothing ->
+                            ( { model
+                                | query = parsed.query
+                                , archFilter = parsed.archFilter
+                                , visibleCount = baseVisible
+                              }
+                                |> clearSelectionState
+                            , Cmd.none
+                            )
+
+                        Just newKey ->
+                            case model.catalog of
+                                CatalogLoaded catalog ->
+                                    case findDeviceByKey newKey catalog.devices of
+                                        Just dev ->
+                                            let
+                                                nextVisible =
+                                                    visibleCountCovering dev catalog.devices parsed.query parsed.archFilter baseVisible
+                                            in
+                                            ( { model
+                                                | query = parsed.query
+                                                , archFilter = parsed.archFilter
+                                                , visibleCount = nextVisible
+                                              }
+                                                |> selectDeviceState dev
+                                            , scrollToSelectedCmd 3
+                                            )
+
+                                        Nothing ->
+                                            ( { model
+                                                | query = parsed.query
+                                                , archFilter = parsed.archFilter
+                                                , visibleCount = baseVisible
+                                              }
+                                                |> clearSelectionState
+                                            , Cmd.none
+                                            )
+
+                                _ ->
+                                    ( { model
+                                        | query = parsed.query
+                                        , archFilter = parsed.archFilter
+                                        , visibleCount = baseVisible
+                                      }
+                                        |> clearSelectionState
+                                        |> (\m -> { m | pendingDevice = Just newKey })
+                                    , Cmd.none
+                                    )
+
+        ScrolledToSelected retriesLeft result ->
+            case result of
+                Ok () ->
+                    ( model, Cmd.none )
+
+                Err _ ->
+                    if retriesLeft > 0 && model.selected /= Nothing then
+                        ( model
+                        , Process.sleep 20
+                            |> Task.andThen (\_ -> scrollToSelectedTask)
+                            |> Task.attempt (ScrolledToSelected (retriesLeft - 1))
+                        )
+
+                    else
+                        ( model, Cmd.none )
 
 
 
@@ -513,17 +895,21 @@ formatOneDecimal n =
 -- VIEW
 
 
-view : Model -> Html Msg
+view : Model -> Browser.Document Msg
 view model =
-    div [ class "page" ]
-        [ viewHeader model.catalog
-        , main_ [ class "main" ]
-            [ viewControls model
-            , viewSelectedBar model
-            , viewCatalog model
-            , viewInstructions model
+    { title = "Headwires"
+    , body =
+        [ div [ class "page" ]
+            [ viewHeader model.catalog
+            , main_ [ class "main" ]
+                [ viewControls model
+                , viewSelectedBar model
+                , viewCatalog model
+                , viewInstructions model
+                ]
             ]
         ]
+    }
 
 
 viewHeader : CatalogState -> Html Msg
@@ -604,7 +990,7 @@ viewSelectedBar model =
                         _ ->
                             stockUrlFor release device
             in
-            section [ class "selected-bar", attribute "aria-live" "polite" ]
+            section [ class "selected-bar", Html.Attributes.id "selected-device", attribute "aria-live" "polite" ]
                 [ div [ class "selected-top" ]
                     [ div [ class "selected-identity" ]
                         [ h2 [ class "selected-title" ] [ text device.title ]
@@ -768,6 +1154,7 @@ viewDeviceRow selected device =
     in
     button
         [ type_ "button"
+        , Html.Attributes.id (deviceRowId device)
         , classList
             [ ( "device-row", True )
             , ( "active", isActive )

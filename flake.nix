@@ -25,71 +25,32 @@
           });
         in
         rec {
+          default = pkgs.mkShell {
+            name = "headwires";
+            packages = with pkgs; [
+              rustc
+              cargo
+              rustfmt
+              clippy
+              rust-analyzer
+              pkg-config
+              ubus-as-root
+              shellcheck
+              jq
+              elmPackages.elm
+              elmPackages.elm-format
+              nodejs
+            ];
+            shellHook = ''
+              echo "headwires — $(rustc --version), elm $(elm --version)"
+              echo "  nix run .#sdk         OpenWrt SDK environment (x86_64 Linux)"
+            '';
+          };
 
-        # head/ — Rust, single static binary, embedded UI (design §7).
-        head = pkgs.mkShell {
-          name = "headwires-head";
-          packages = with pkgs; [
-            rustc
-            cargo
-            rustfmt
-            clippy
-            rust-analyzer
-            pkg-config
-            jq
-          ];
-          shellHook = ''
-            echo "headwires/head — $(rustc --version)"
-          '';
-        };
-
-        # feed/ — pure-Rust device daemons sharing headwire-proto (design §3, §4).
-        #
-        # Carries the Rust toolchain plus a host ubusd (ubus-as-root) and
-        # shellcheck for the host integration suites (test/safety, test/interop,
-        # test/serve). Release device binaries are cross-compiled as static musl
-        # binaries (`--profile release-device`) and packaged by the OpenWrt SDK.
-        device = pkgs.mkShell {
-          name = "headwires-device";
-          packages = with pkgs; [
-            rustc
-            cargo
-            rustfmt
-            clippy
-            ubus-as-root
-            shellcheck
-            jq
-          ];
-          shellHook = ''
-            echo "headwires/feed — $(rustc --version)"
-            echo "  pure-Rust device daemons + host ubusd for integration tests"
-          '';
-        };
-
-        site = pkgs.mkShell {
-          name = "headwires-site";
-          packages = with pkgs; [
-            elmPackages.elm
-            elmPackages.elm-format
-            nodejs
-          ];
-          shellHook = ''
-            echo "headwires/site — elm $(elm --version)"
-          '';
-        };
-
-        default = pkgs.mkShell {
-          name = "headwires";
-          inputsFrom = [ head device site ];
-          shellHook = ''
-            echo "headwires dev shell"
-            echo "  nix develop .#head    Rust toolchain only"
-            echo "  nix develop .#device  Rust toolchain, host ubusd, shellcheck"
-            echo "  nix develop .#site    Elm + Node toolchain for site/"
-            echo "  nix run .#sdk         OpenWrt SDK environment (x86_64 Linux)"
-          '';
-        };
-      });
+          head = default;
+          device = default;
+          site = default;
+        });
 
       # The SDK's toolchain is prebuilt for a conventional Linux filesystem, so
       # it runs inside an FHS environment: `nix run .#sdk -- feed/sdk-build.sh`,

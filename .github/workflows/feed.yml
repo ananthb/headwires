@@ -68,21 +68,29 @@ jobs:
           path: dist/feed/${{ matrix.arch }}
           if-no-files-found: error
 
-      - name: Sync feed to Cloudflare R2 (${{ matrix.arch }})
-        if: ${{ vars.R2_BUCKET != '' && secrets.R2_ACCESS_KEY_ID != '' }}
+      - name: Upload feed to headwires.net (${{ matrix.arch }})
+        if: ${{ secrets.FEED_UPLOAD_TOKEN != '' }}
         env:
-          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
-          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
-          AWS_DEFAULT_REGION: auto
-          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
-          R2_BUCKET: ${{ vars.R2_BUCKET }}
+          ARCH: ${{ matrix.arch }}
+          FEED_UPLOAD_TOKEN: ${{ secrets.FEED_UPLOAD_TOKEN }}
         run: |
           set -euo pipefail
-          endpoint="https://${CF_ACCOUNT_ID}.r2.cloudflarestorage.com"
+          shopt -s nullglob
+          feed_dir="dist/feed/${ARCH}"
 
-          aws s3 sync \
-            "dist/feed/${{ matrix.arch }}/" \
-            "s3://${R2_BUCKET}/feed/${{ matrix.arch }}/" \
-            --endpoint-url "${endpoint}" \
-            --delete \
-            --cache-control "public, max-age=300"
+          for f in "${feed_dir}"/*.apk "${feed_dir}/key.pub"; do
+            [ -f "$f" ] || continue
+            echo "Uploading $(basename "$f")..."
+            curl -fsSL -X PUT \
+              -H "Authorization: Bearer ${FEED_UPLOAD_TOKEN}" \
+              --data-binary "@$f" \
+              "https://headwires.net/feed/${ARCH}/$(basename "$f")"
+          done
+
+          # Upload packages.adb last for an atomic index flip.
+          f="${feed_dir}/packages.adb"
+          echo "Uploading $(basename "$f")..."
+          curl -fsSL -X PUT \
+            -H "Authorization: Bearer ${FEED_UPLOAD_TOKEN}" \
+            --data-binary "@$f" \
+            "https://headwires.net/feed/${ARCH}/$(basename "$f")"
