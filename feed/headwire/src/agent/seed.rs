@@ -67,14 +67,13 @@ pub fn parse_endpoint(s: &str) -> Option<EndpointAddr> {
         let after = &rest[end + 1..];
         let port = if after.is_empty() {
             MGMT_PORT
-        } else if let Some(pstr) = after.strip_prefix(':') {
+        } else {
+            let pstr = after.strip_prefix(':')?;
             let p: u16 = pstr.parse().ok()?;
             if p == 0 {
                 return None;
             }
             p
-        } else {
-            return None;
         };
         return Some(EndpointAddr {
             host: host.to_string(),

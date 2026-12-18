@@ -93,7 +93,9 @@ pub fn boottime_ms() -> i64 {
     unsafe {
         libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut ts);
     }
-    (ts.tv_sec as i64) * 1000 + (ts.tv_nsec as i64) / 1_000_000
+    #[allow(clippy::unnecessary_cast)]
+    let ms = (ts.tv_sec as i64) * 1000 + (ts.tv_nsec as i64) / 1_000_000;
+    ms
 }
 
 fn resolve_stable_timeout_ms(paths: &Paths, override_ms: Option<&str>) -> i64 {

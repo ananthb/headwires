@@ -134,7 +134,7 @@ struct RegisteredConn {
     upgrade_id: u32,
 }
 
-fn connect_and_register(sock_path: &PathBuf) -> anyhow::Result<RegisteredConn> {
+fn connect_and_register(sock_path: &std::path::Path) -> anyhow::Result<RegisteredConn> {
     let mut conn = UbusConn::connect(sock_path)?;
     let safety_id = conn.add_object("headwire.safety", SAFETY_METHODS)?;
     let upgrade_id = conn.add_object("headwire.upgrade", UPGRADE_METHODS)?;
