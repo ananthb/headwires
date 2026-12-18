@@ -27,7 +27,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: shellcheck test/safety/run.sh test/interop/run.sh test/serve/run.sh feed/sdk-build.sh deploy/feed/build-feed.sh
+      - run: shellcheck test/safety/run.sh test/interop/run.sh test/serve/run.sh feed/sdk-build.sh deploy/feed/build-feed.sh site/scripts/build-frontend.sh
 
   cross-device:
     name: Cross-compile headwire (aarch64 musl)

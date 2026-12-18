@@ -66,13 +66,26 @@
           '';
         };
 
+        site = pkgs.mkShell {
+          name = "headwires-site";
+          packages = with pkgs; [
+            elmPackages.elm
+            elmPackages.elm-format
+            nodejs
+          ];
+          shellHook = ''
+            echo "headwires/site — elm $(elm --version)"
+          '';
+        };
+
         default = pkgs.mkShell {
           name = "headwires";
-          inputsFrom = [ head device ];
+          inputsFrom = [ head device site ];
           shellHook = ''
             echo "headwires dev shell"
             echo "  nix develop .#head    Rust toolchain only"
             echo "  nix develop .#device  Rust toolchain, host ubusd, shellcheck"
+            echo "  nix develop .#site    Elm + Node toolchain for site/"
             echo "  nix run .#sdk         OpenWrt SDK environment (x86_64 Linux)"
           '';
         };
