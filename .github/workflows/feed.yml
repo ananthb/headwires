@@ -1,0 +1,88 @@
+name: Build Package Feed
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-feed:
+    name: Build .apk feed (${{ matrix.arch }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: aarch64
+            rust_target: aarch64-unknown-linux-musl
+          - arch: armv7
+            rust_target: armv7-unknown-linux-musleabihf
+          - arch: x86_64
+            rust_target: x86_64-unknown-linux-musl
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install OpenWrt SDK host dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            curl \
+            file \
+            gawk \
+            gettext \
+            libncurses-dev \
+            libssl-dev \
+            python3 \
+            rsync \
+            swig \
+            unzip \
+            wget \
+            xsltproc \
+            zlib1g-dev \
+            zstd
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build multi-arch Headwires .apk feed (${{ matrix.arch }})
+        env:
+          OUT_DIR: ${{ github.workspace }}/dist/feed
+        run: |
+          bash deploy/feed/build-feed.sh "${{ matrix.arch }}"
+
+      - name: Upload feed artifact (${{ matrix.arch }})
+        uses: actions/upload-artifact@v4
+        with:
+          name: headwires-feed-${{ matrix.arch }}
+          path: dist/feed/${{ matrix.arch }}
+          if-no-files-found: error
+
+      - name: Sync feed to Cloudflare R2 (${{ matrix.arch }})
+        if: ${{ vars.R2_BUCKET != '' && secrets.R2_ACCESS_KEY_ID != '' }}
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          R2_BUCKET: ${{ vars.R2_BUCKET }}
+        run: |
+          set -euo pipefail
+          endpoint="https://${CF_ACCOUNT_ID}.r2.cloudflarestorage.com"
+
+          aws s3 sync \
+            "dist/feed/${{ matrix.arch }}/" \
+            "s3://${R2_BUCKET}/feed/${{ matrix.arch }}/" \
+            --endpoint-url "${endpoint}" \
+            --delete \
+            --cache-control "public, max-age=300"

@@ -6,7 +6,7 @@
     <title>Headwires — Firmware Downloads</title>
     <meta
       name="description"
-      content="Download ready-to-flash, no-SSH OpenWrt sysupgrade images for Headwires-supported routers."
+      content="Build and download ready-to-flash, no-SSH OpenWrt 25.12.6 sysupgrade images for hundreds of Headwires-supported routers."
     />
     <link rel="stylesheet" href="/style.css" />
   </head>
@@ -17,21 +17,23 @@
           <span class="brand-mark" aria-hidden="true">HW</span>
           <div>
             <h1>Headwires Firmware</h1>
-            <p class="subtitle">Ready-to-flash OpenWrt sysupgrade images</p>
+            <p class="subtitle" id="header-subtitle">
+              On-demand OpenWrt 25.12.6 sysupgrade images, cached at the edge
+            </p>
           </div>
         </div>
-        <dl class="release-meta" id="release-meta" aria-label="Release information">
-          <div class="meta-pill">
-            <dt>Release</dt>
-            <dd id="meta-release">Loading…</dd>
-          </div>
+        <dl class="release-meta" id="release-meta" aria-label="Catalog information">
           <div class="meta-pill">
             <dt>OpenWrt</dt>
-            <dd id="meta-openwrt">—</dd>
+            <dd id="meta-openwrt">25.12.6</dd>
           </div>
           <div class="meta-pill">
-            <dt>Built</dt>
-            <dd id="meta-built">—</dd>
+            <dt>Devices</dt>
+            <dd id="meta-count">Loading…</dd>
+          </div>
+          <div class="meta-pill">
+            <dt>Feeds</dt>
+            <dd id="meta-feeds">—</dd>
           </div>
         </dl>
       </div>
@@ -48,10 +50,7 @@
         </p>
       </section>
 
-      <section class="placeholder-banner hidden" id="placeholder-banner" role="status">
-        <strong>Preview catalog:</strong> No published images were found in the R2 bucket
-        yet. Run the image build workflow and upload to R2 to enable direct downloads.
-      </section>
+      <section class="feed-banner hidden" id="feed-banner" role="status"></section>
 
       <section class="controls" aria-label="Filter supported routers">
         <div class="search-wrap">
@@ -59,27 +58,134 @@
           <input
             id="device-search"
             type="search"
-            placeholder="Filter routers by model, vendor, or target (e.g. MT3000, Flint 2, GL.iNet)…"
+            placeholder="Search routers by vendor, model, target, or profile (e.g. GL-MT3000, Flint 2, mediatek/filogic)…"
             autocomplete="off"
           />
         </div>
-        <div class="vendor-filters" id="vendor-filters" role="group" aria-label="Filter by vendor"></div>
+        <div class="arch-filters" id="arch-filters" role="group" aria-label="Filter by architecture"></div>
       </section>
 
-      <section aria-label="Supported routers">
-        <div id="status-message" class="status-message" role="status">
-          Loading supported devices…
+      <section class="catalog-layout" aria-label="Supported routers and builder">
+        <div class="catalog-list-col">
+          <div class="list-header">
+            <span id="results-summary" class="results-summary">Loading OpenWrt 25.12.6 catalog…</span>
+          </div>
+          <div id="status-message" class="status-message" role="status">
+            Loading supported devices…
+          </div>
+          <div id="device-list" class="device-list" role="listbox" aria-label="Supported routers"></div>
+          <div class="load-more-wrap hidden" id="load-more-wrap">
+            <button type="button" id="load-more-btn" class="btn-secondary">Show more devices</button>
+          </div>
         </div>
-        <div id="device-grid" class="device-grid" aria-live="polite"></div>
+
+        <aside class="detail-panel" id="detail-panel" aria-live="polite">
+          <div id="detail-empty" class="detail-empty">
+            <h2>Select a router</h2>
+            <p>
+              Choose any supported <strong>aarch64</strong>, <strong>armv7</strong>, or
+              <strong>x86_64</strong> OpenWrt 25.12.6 device from the list to build and
+              download a ready-to-flash Headwires sysupgrade image.
+            </p>
+            <p class="detail-hint">
+              First build for a device takes ~30–60s via OpenWrt Attended Sysupgrade; every
+              subsequent download is served instantly from Cloudflare R2.
+            </p>
+          </div>
+
+          <div id="detail-content" class="detail-content hidden">
+            <div class="detail-head">
+              <div>
+                <span class="vendor-tag" id="detail-vendor"></span>
+                <h2 class="detail-title" id="detail-title"></h2>
+              </div>
+              <span class="arch-badge" id="detail-arch"></span>
+            </div>
+
+            <dl class="device-specs">
+              <div>
+                <dt>Target</dt>
+                <dd id="detail-target"></dd>
+              </div>
+              <div>
+                <dt>Profile</dt>
+                <dd id="detail-profile"></dd>
+              </div>
+              <div>
+                <dt>OpenWrt Arch</dt>
+                <dd id="detail-openwrt-arch"></dd>
+              </div>
+              <div>
+                <dt>OpenWrt Release</dt>
+                <dd id="detail-release"></dd>
+              </div>
+            </dl>
+
+            <div class="detail-actions">
+              <button type="button" id="build-btn" class="btn-primary">
+                Build &amp; Download Sysupgrade Image
+              </button>
+              <a
+                id="detail-stock-link"
+                class="btn-secondary"
+                href="#"
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                Stock OpenWrt
+              </a>
+            </div>
+
+            <div id="build-status" class="build-status hidden" role="status">
+              <span class="spinner" id="build-spinner" aria-hidden="true"></span>
+              <div class="build-status-text">
+                <strong id="build-status-title">Building image…</strong>
+                <span id="build-status-detail"></span>
+              </div>
+            </div>
+
+            <div id="build-error" class="build-error hidden" role="alert"></div>
+
+            <div id="build-result" class="build-result hidden">
+              <div class="result-header">
+                <span class="result-badge" id="result-badge">Ready</span>
+                <span class="result-size" id="result-size"></span>
+              </div>
+
+              <a id="result-download" class="btn-primary btn-download" href="#" download>
+                Download sysupgrade.bin
+              </a>
+
+              <p class="result-filename" id="result-filename"></p>
+
+              <div class="checksum-box">
+                <div class="checksum-header">
+                  <span class="checksum-label">SHA-256</span>
+                  <button type="button" id="copy-sha-btn" class="copy-btn">Copy</button>
+                </div>
+                <p class="checksum-value" id="result-sha256"></p>
+              </div>
+
+              <div class="quick-flash">
+                <h3>Quick Flash</h3>
+                <p>
+                  <strong>LuCI:</strong> System &rarr; Backup / Flash Firmware &rarr; uncheck
+                  <em>Keep settings</em> &rarr; flash image.
+                </p>
+                <p><strong>CLI:</strong></p>
+                <pre><code id="result-cli-cmd"></code></pre>
+              </div>
+            </div>
+          </div>
+        </aside>
       </section>
 
       <section class="instructions" aria-labelledby="flashing-heading">
         <h2 id="flashing-heading">Flashing Instructions</h2>
         <p class="instructions-intro">
-          Flash a Headwires <code>*-sysupgrade.bin</code> image onto a router already running
-          OpenWrt. Always verify the SHA-256 checksum before flashing, and do
-          <strong>not</strong> keep existing settings when moving from stock OpenWrt to
-          Headwires.
+          Flash a Headwires sysupgrade image onto a router already running OpenWrt. Always
+          verify the SHA-256 checksum before flashing, and do <strong>not</strong> keep
+          existing settings when moving from stock OpenWrt to Headwires.
         </p>
 
         <div class="steps-grid">
@@ -92,8 +198,7 @@
               </li>
               <li>
                 Under <strong>Flash new firmware image</strong>, click
-                <strong>Flash image…</strong> and select the downloaded
-                <code>headwires-*-sysupgrade.bin</code> file.
+                <strong>Flash image…</strong> and select the downloaded sysupgrade image.
               </li>
               <li>
                 <strong>Uncheck</strong> <em>Keep settings and retain the current configuration</em>.
@@ -110,15 +215,15 @@
             <ol>
               <li>
                 Verify the downloaded image locally:
-                <pre><code>sha256sum headwires-&lt;release&gt;-&lt;device&gt;-sysupgrade.bin</code></pre>
+                <pre><code>sha256sum &lt;image-filename&gt;</code></pre>
               </li>
               <li>
                 Copy the image to <code>/tmp</code> on the router (while still on stock OpenWrt):
-                <pre><code>scp headwires-*-sysupgrade.bin root@192.168.1.1:/tmp/</code></pre>
+                <pre><code>scp &lt;image-filename&gt; root@192.168.1.1:/tmp/</code></pre>
               </li>
               <li>
                 Flash without preserving old configuration:
-                <pre><code>ssh root@192.168.1.1 "sysupgrade -n /tmp/headwires-*-sysupgrade.bin"</code></pre>
+                <pre><code>ssh root@192.168.1.1 "sysupgrade -n /tmp/&lt;image-filename&gt;"</code></pre>
               </li>
             </ol>
           </article>
@@ -126,16 +231,16 @@
 
         <div class="revert-note">
           <strong>Reverting to stock OpenWrt:</strong> You can return to upstream OpenWrt at
-          any time using each device's <em>Stock OpenWrt</em> link above (via your router's
-          bootloader recovery / U-Boot web UI or HEAD-initiated sysupgrade).
+          any time using each device's <em>Stock OpenWrt</em> link in the detail panel (via
+          your router's bootloader recovery / U-Boot web UI or HEAD-initiated sysupgrade).
         </div>
       </section>
     </main>
 
     <footer class="site-footer">
       <div class="container footer-inner">
-        <span>Headwires &mdash; OpenWrt appliance firmware</span>
-        <a href="/api/manifest.json">manifest.json</a>
+        <span>Headwires &mdash; OpenWrt 25.12.6 appliance firmware</span>
+        <a href="/api/devices">/api/devices</a>
       </div>
     </footer>
 

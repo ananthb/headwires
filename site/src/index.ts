@@ -3,71 +3,246 @@ export interface Env {
   ASSETS: Fetcher;
 }
 
-interface DeviceManifestEntry {
+const OPENWRT_RELEASE = "25.12.6";
+const OPENWRT_BRANCH = "25.12";
+const ASU_BASE = "https://sysupgrade.openwrt.org";
+const DOWNLOADS_BASE = `https://downloads.openwrt.org/releases/${OPENWRT_RELEASE}`;
+const CATALOG_CACHE_KEY = `cache/devices-${OPENWRT_RELEASE}.json`;
+const CATALOG_TTL_MS = 6 * 60 * 60 * 1000;
+
+const FEED_ARCHES = ["aarch64", "armv7", "x86_64"] as const;
+type FeedArch = (typeof FEED_ARCHES)[number];
+
+const HEADWIRES_PACKAGES = [
+  "-dropbear",
+  "-luci",
+  "-uhttpd",
+  "-rpcd",
+  "-wpad-basic-mbedtls",
+  "wpad-openssl",
+  "ustp",
+  "lldpd",
+  "usteer",
+  "dnsmasq",
+  "odhcpd",
+  "firewall4",
+  "umdns",
+  "headwire",
+  "headwire-base",
+];
+
+interface OverviewTitle {
+  vendor?: string;
+  model?: string;
+  variant?: string;
+  title?: string;
+}
+
+interface OverviewProfile {
   id: string;
-  name: string;
-  vendor: string;
   target: string;
-  subtarget: string;
-  profile: string;
+  titles?: OverviewTitle[];
+}
+
+interface DownloadsOverview {
+  profiles?: OverviewProfile[];
+}
+
+interface AsuOverview {
+  branches?: Record<
+    string,
+    {
+      targets?: Record<string, string>;
+    }
+  >;
+}
+
+interface DeviceEntry {
+  id: string;
+  target: string;
+  arch: FeedArch;
+  openwrt_arch: string;
+  vendor: string;
+  model: string;
+  title: string;
+}
+
+interface CatalogCache {
+  release: string;
+  fetched_at: number;
+  devices: DeviceEntry[];
+}
+
+interface AsuImage {
+  name: string;
+  sha256: string;
+  type: string;
+  filesystem?: string;
+}
+
+interface AsuBuildResponse {
+  request_hash?: string;
+  detail?: string;
+  stderr?: string;
+  stdout?: string;
+  bin_dir?: string;
+  images?: AsuImage[];
+}
+
+interface CachedBuildMeta {
+  download_url: string;
   filename: string;
-  url_path: string;
   sha256: string;
   size: number;
   stock_openwrt_url: string;
-}
-
-interface ImageManifest {
-  release: string;
-  openwrt_release: string;
   built_at: string;
-  placeholder?: boolean;
-  devices: DeviceManifestEntry[];
 }
 
-const PLACEHOLDER_MANIFEST: ImageManifest = {
-  release: "0.1.0-dev",
-  openwrt_release: "25.12.5",
-  built_at: "1970-01-01T00:00:00Z",
-  placeholder: true,
-  devices: [
-    {
-      id: "glinet_gl-mt3000",
-      name: "GL.iNet Beryl AX (GL-MT3000)",
-      vendor: "GL.iNet",
-      target: "mediatek",
-      subtarget: "filogic",
-      profile: "glinet_gl-mt3000",
-      filename: "headwires-0.1.0-dev-glinet_gl-mt3000-sysupgrade.bin",
-      url_path: "/downloads/0.1.0-dev/headwires-0.1.0-dev-glinet_gl-mt3000-sysupgrade.bin",
-      sha256: "",
-      size: 0,
-      stock_openwrt_url:
-        "https://downloads.openwrt.org/releases/25.12.5/targets/mediatek/filogic/",
-    },
-    {
-      id: "glinet_gl-mt6000",
-      name: "GL.iNet Flint 2 (GL-MT6000)",
-      vendor: "GL.iNet",
-      target: "mediatek",
-      subtarget: "filogic",
-      profile: "glinet_gl-mt6000",
-      filename: "headwires-0.1.0-dev-glinet_gl-mt6000-sysupgrade.bin",
-      url_path: "/downloads/0.1.0-dev/headwires-0.1.0-dev-glinet_gl-mt6000-sysupgrade.bin",
-      sha256: "",
-      size: 0,
-      stock_openwrt_url:
-        "https://downloads.openwrt.org/releases/25.12.5/targets/mediatek/filogic/",
-    },
-  ],
-};
-
-// Strict validation for /downloads/<release>/<filename>.
-// Rejects path traversal (".."), encoded slashes, and unexpected characters.
+const FEED_PATH_RE = /^\/feed\/(aarch64|armv7|x86_64)\/([A-Za-z0-9._-]+)$/;
+const BUILD_POLL_RE = /^\/api\/build\/([0-9a-f]{16,64})$/;
 const DOWNLOAD_PATH_RE =
-  /^\/downloads\/([A-Za-z0-9][A-Za-z0-9._-]{0,63})\/([A-Za-z0-9][A-Za-z0-9._-]{0,127}-sysupgrade\.bin)$/;
+  /^\/downloads\/([A-Za-z0-9._-]{1,32})\/([A-Za-z0-9_-]{1,64})\/([A-Za-z0-9_-]{1,64})\/([A-Za-z0-9._-]{1,128})\/([A-Za-z0-9._-]{1,200})$/;
 
-async function handleManifest(request: Request, env: Env): Promise<Response> {
+function mapOpenWrtArch(openwrtArch: string): FeedArch | null {
+  if (openwrtArch.startsWith("aarch64_")) return "aarch64";
+  if (openwrtArch.startsWith("arm_")) return "armv7";
+  if (openwrtArch === "x86_64") return "x86_64";
+  return null;
+}
+
+function jsonResponse(
+  data: unknown,
+  status = 200,
+  extraHeaders?: Record<string, string>,
+): Response {
+  const headers = new Headers({
+    "Content-Type": "application/json; charset=utf-8",
+    "X-Content-Type-Options": "nosniff",
+    ...extraHeaders,
+  });
+  return new Response(JSON.stringify(data), { status, headers });
+}
+
+function normalizeTitle(profile: OverviewProfile): {
+  vendor: string;
+  model: string;
+  title: string;
+} {
+  const first = profile.titles?.[0];
+  if (!first) {
+    return { vendor: "Generic", model: profile.id, title: profile.id };
+  }
+
+  if (first.title && !first.model) {
+    const title = first.title.trim();
+    const vendor = first.vendor?.trim() || "Generic";
+    return { vendor, model: title, title };
+  }
+
+  const vendor = first.vendor?.trim() || "Generic";
+  const baseModel = (first.model || profile.id).trim();
+  const variant = first.variant?.trim();
+  const model = variant ? `${baseModel} (${variant})` : baseModel;
+  const title = first.vendor ? `${vendor} ${model}` : model;
+  return { vendor, model, title };
+}
+
+async function loadCatalog(env: Env): Promise<CatalogCache> {
+  const cachedObj = await env.IMAGES.get(CATALOG_CACHE_KEY);
+  if (cachedObj) {
+    try {
+      const parsed = (await cachedObj.json()) as CatalogCache;
+      if (
+        parsed &&
+        parsed.release === OPENWRT_RELEASE &&
+        Array.isArray(parsed.devices) &&
+        typeof parsed.fetched_at === "number" &&
+        Date.now() - parsed.fetched_at < CATALOG_TTL_MS
+      ) {
+        return parsed;
+      }
+    } catch {
+      // Fall through and refresh cache if corrupt.
+    }
+  }
+
+  const [downloadsResp, asuResp] = await Promise.all([
+    fetch(`${DOWNLOADS_BASE}/.overview.json`, {
+      headers: { Accept: "application/json" },
+    }),
+    fetch(`${ASU_BASE}/json/v1/overview.json`, {
+      headers: { Accept: "application/json" },
+    }),
+  ]);
+
+  if (!downloadsResp.ok) {
+    throw new Error(`Failed to fetch OpenWrt overview (${downloadsResp.status})`);
+  }
+  if (!asuResp.ok) {
+    throw new Error(`Failed to fetch ASU overview (${asuResp.status})`);
+  }
+
+  const downloadsOverview = (await downloadsResp.json()) as DownloadsOverview;
+  const asuOverview = (await asuResp.json()) as AsuOverview;
+
+  const targetArchMap = asuOverview.branches?.[OPENWRT_BRANCH]?.targets ?? {};
+  const seen = new Set<string>();
+  const devices: DeviceEntry[] = [];
+
+  for (const profile of downloadsOverview.profiles ?? []) {
+    if (!profile.id || !profile.target) continue;
+    const openwrtArch = targetArchMap[profile.target];
+    if (!openwrtArch) continue;
+
+    const arch = mapOpenWrtArch(openwrtArch);
+    if (!arch) continue;
+
+    const dedupeKey = `${profile.target}:${profile.id}`;
+    if (seen.has(dedupeKey)) continue;
+    seen.add(dedupeKey);
+
+    const { vendor, model, title } = normalizeTitle(profile);
+    devices.push({
+      id: profile.id,
+      target: profile.target,
+      arch,
+      openwrt_arch: openwrtArch,
+      vendor,
+      model,
+      title,
+    });
+  }
+
+  devices.sort((a, b) => {
+    const v = a.vendor.localeCompare(b.vendor, "en", { sensitivity: "base" });
+    if (v !== 0) return v;
+    return a.model.localeCompare(b.model, "en", { sensitivity: "base" });
+  });
+
+  const catalog: CatalogCache = {
+    release: OPENWRT_RELEASE,
+    fetched_at: Date.now(),
+    devices,
+  };
+
+  await env.IMAGES.put(CATALOG_CACHE_KEY, JSON.stringify(catalog), {
+    httpMetadata: { contentType: "application/json; charset=utf-8" },
+  });
+
+  return catalog;
+}
+
+async function getAvailableFeedArches(env: Env): Promise<FeedArch[]> {
+  const checks = await Promise.all(
+    FEED_ARCHES.map(async (arch) => {
+      const head = await env.IMAGES.head(`feed/${arch}/packages.adb`);
+      return head ? arch : null;
+    }),
+  );
+  return checks.filter((arch): arch is FeedArch => arch !== null);
+}
+
+async function handleDevices(request: Request, env: Env): Promise<Response> {
   if (request.method !== "GET" && request.method !== "HEAD") {
     return new Response("Method Not Allowed", {
       status: 405,
@@ -75,25 +250,460 @@ async function handleManifest(request: Request, env: Env): Promise<Response> {
     });
   }
 
-  const headers = new Headers({
-    "Content-Type": "application/json; charset=utf-8",
-    "Cache-Control": "public, max-age=60",
-    "X-Content-Type-Options": "nosniff",
-  });
+  try {
+    const [catalog, feedArches] = await Promise.all([
+      loadCatalog(env),
+      getAvailableFeedArches(env),
+    ]);
 
-  const object = await env.IMAGES.get("manifest.json");
-  if (!object) {
-    const body = JSON.stringify(PLACEHOLDER_MANIFEST, null, 2);
-    return new Response(request.method === "HEAD" ? null : body, {
-      status: 200,
-      headers,
+    const payload = {
+      release: OPENWRT_RELEASE,
+      count: catalog.devices.length,
+      feed_arches: feedArches,
+      devices: catalog.devices,
+    };
+
+    if (request.method === "HEAD") {
+      return new Response(null, {
+        status: 200,
+        headers: {
+          "Content-Type": "application/json; charset=utf-8",
+          "Cache-Control": "public, max-age=300",
+          "X-Content-Type-Options": "nosniff",
+        },
+      });
+    }
+
+    return jsonResponse(payload, 200, {
+      "Cache-Control": "public, max-age=300",
+    });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : "Failed to load device catalog";
+    return jsonResponse({ error: message }, 502);
+  }
+}
+
+async function handleFeed(
+  request: Request,
+  env: Env,
+  pathname: string,
+): Promise<Response> {
+  if (request.method !== "GET" && request.method !== "HEAD") {
+    return new Response("Method Not Allowed", {
+      status: 405,
+      headers: { Allow: "GET, HEAD" },
     });
   }
 
-  headers.set("ETag", object.httpEtag);
-  return new Response(request.method === "HEAD" ? null : object.body, {
+  if (pathname.includes("..") || pathname.includes("\\")) {
+    return new Response("Bad Request", { status: 400 });
+  }
+
+  const match = FEED_PATH_RE.exec(pathname);
+  if (!match) {
+    return new Response("Not Found", { status: 404 });
+  }
+
+  const [, arch, file] = match;
+  if (file.includes("..")) {
+    return new Response("Bad Request", { status: 400 });
+  }
+
+  const key = `feed/${arch}/${file}`;
+  const contentType = file.endsWith(".pub")
+    ? "text/plain; charset=utf-8"
+    : "application/octet-stream";
+
+  if (request.method === "HEAD") {
+    const head = await env.IMAGES.head(key);
+    if (!head) {
+      return new Response("Not Found", { status: 404 });
+    }
+    return new Response(null, {
+      status: 200,
+      headers: {
+        "Content-Type": contentType,
+        "Content-Length": String(head.size),
+        "Cache-Control": "public, max-age=300",
+        ETag: head.httpEtag,
+        "X-Content-Type-Options": "nosniff",
+      },
+    });
+  }
+
+  const object = await env.IMAGES.get(key);
+  if (!object) {
+    return new Response("Not Found", { status: 404 });
+  }
+
+  return new Response(object.body, {
     status: 200,
-    headers,
+    headers: {
+      "Content-Type": contentType,
+      "Content-Length": String(object.size),
+      "Cache-Control": "public, max-age=300",
+      ETag: object.httpEtag,
+      "X-Content-Type-Options": "nosniff",
+    },
+  });
+}
+
+function selectSysupgradeImage(images: AsuImage[]): AsuImage | null {
+  const sysupgrade = images.filter(
+    (img) =>
+      img.type === "sysupgrade" ||
+      img.type.includes("sysupgrade") ||
+      img.name.includes("sysupgrade"),
+  );
+  if (sysupgrade.length === 0) return null;
+
+  const squashfs = sysupgrade.find(
+    (img) => img.filesystem === "squashfs" || img.name.includes("squashfs"),
+  );
+  return squashfs ?? sysupgrade[0];
+}
+
+async function sha256Hex(buf: ArrayBuffer): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", buf);
+  const bytes = new Uint8Array(digest);
+  let hex = "";
+  for (let i = 0; i < bytes.length; i++) {
+    hex += bytes[i].toString(16).padStart(2, "0");
+  }
+  return hex;
+}
+
+function buildCacheKeys(target: string, profile: string): {
+  binKey: string;
+  metaKey: string;
+} {
+  const prefix = `images/${OPENWRT_RELEASE}/${target}/${profile}`;
+  return {
+    binKey: `${prefix}/sysupgrade.bin`,
+    metaKey: `${prefix}/sysupgrade.json`,
+  };
+}
+
+async function ingestAsuBuild(
+  env: Env,
+  target: string,
+  profile: string,
+  asuJson: AsuBuildResponse,
+): Promise<CachedBuildMeta> {
+  if (!asuJson.bin_dir || !Array.isArray(asuJson.images)) {
+    throw new Error("ASU build response is missing bin_dir or images");
+  }
+
+  const img = selectSysupgradeImage(asuJson.images);
+  if (!img) {
+    throw new Error(`No sysupgrade image returned by ASU for ${target}/${profile}`);
+  }
+
+  if (img.name.includes("/") || img.name.includes("..") || !/^[A-Za-z0-9._-]+$/.test(img.name)) {
+    throw new Error(`Unexpected ASU image filename: ${img.name}`);
+  }
+
+  const imageUrl = `${ASU_BASE}/store/${asuJson.bin_dir}/${img.name}`;
+  const imgResp = await fetch(imageUrl);
+  if (!imgResp.ok) {
+    throw new Error(`Failed to download built image from ASU (${imgResp.status})`);
+  }
+
+  const buf = await imgResp.arrayBuffer();
+  const actualSha256 = await sha256Hex(buf);
+  const expectedSha256 = img.sha256.toLowerCase();
+
+  if (actualSha256 !== expectedSha256) {
+    throw new Error(
+      `SHA-256 mismatch for ${img.name}: expected ${expectedSha256}, got ${actualSha256}`,
+    );
+  }
+
+  const { binKey, metaKey } = buildCacheKeys(target, profile);
+  const meta: CachedBuildMeta = {
+    download_url: `/downloads/${OPENWRT_RELEASE}/${target}/${profile}/${img.name}`,
+    filename: img.name,
+    sha256: actualSha256,
+    size: buf.byteLength,
+    stock_openwrt_url: `${DOWNLOADS_BASE}/targets/${target}/`,
+    built_at: new Date().toISOString(),
+  };
+
+  await Promise.all([
+    env.IMAGES.put(binKey, buf, {
+      httpMetadata: { contentType: "application/octet-stream" },
+    }),
+    env.IMAGES.put(metaKey, JSON.stringify(meta), {
+      httpMetadata: { contentType: "application/json; charset=utf-8" },
+    }),
+  ]);
+
+  return meta;
+}
+
+async function handleBuildStart(request: Request, env: Env): Promise<Response> {
+  if (request.method !== "POST") {
+    return new Response("Method Not Allowed", {
+      status: 405,
+      headers: { Allow: "POST" },
+    });
+  }
+
+  let body: { target?: unknown; profile?: unknown };
+  try {
+    body = (await request.json()) as { target?: unknown; profile?: unknown };
+  } catch {
+    return jsonResponse({ error: "Invalid JSON request body" }, 400);
+  }
+
+  const target = typeof body.target === "string" ? body.target.trim() : "";
+  const profile = typeof body.profile === "string" ? body.profile.trim() : "";
+  if (!target || !profile) {
+    return jsonResponse({ error: "Both target and profile are required" }, 400);
+  }
+
+  let catalog: CatalogCache;
+  try {
+    catalog = await loadCatalog(env);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : "Failed to load device catalog";
+    return jsonResponse({ error: message }, 502);
+  }
+
+  const device = catalog.devices.find(
+    (d) => d.target === target && d.id === profile,
+  );
+  if (!device) {
+    return jsonResponse(
+      { error: `Unsupported device ${target}/${profile} for OpenWrt ${OPENWRT_RELEASE}` },
+      400,
+    );
+  }
+
+  const { metaKey } = buildCacheKeys(target, profile);
+  const cachedMetaObj = await env.IMAGES.get(metaKey);
+  if (cachedMetaObj) {
+    try {
+      const cachedMeta = (await cachedMetaObj.json()) as CachedBuildMeta;
+      return jsonResponse({
+        status: "ready",
+        cached: true,
+        ...cachedMeta,
+      });
+    } catch {
+      // Ignore corrupt cache metadata and rebuild.
+    }
+  }
+
+  const [keyObj, adbHead] = await Promise.all([
+    env.IMAGES.get(`feed/${device.arch}/key.pub`),
+    env.IMAGES.head(`feed/${device.arch}/packages.adb`),
+  ]);
+
+  if (!keyObj || !adbHead) {
+    return jsonResponse(
+      {
+        error: `Headwires package feed for ${device.arch} is not published yet; run the feed workflow first`,
+      },
+      503,
+    );
+  }
+
+  const pubKey = (await keyObj.text()).trim();
+  if (!pubKey) {
+    return jsonResponse(
+      {
+        error: `Headwires package feed key for ${device.arch} is empty; republish the feed`,
+      },
+      503,
+    );
+  }
+
+  const asuPayload = {
+    version: OPENWRT_RELEASE,
+    target,
+    profile,
+    diff_packages: true,
+    packages: HEADWIRES_PACKAGES,
+    repositories: {
+      headwires: `https://headwires.net/feed/${device.arch}/packages.adb`,
+    },
+    repository_keys: [pubKey],
+  };
+
+  let asuResp: Response;
+  try {
+    asuResp = await fetch(`${ASU_BASE}/api/v1/build`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json",
+      },
+      body: JSON.stringify(asuPayload),
+    });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : "Failed to reach OpenWrt ASU";
+    return jsonResponse({ error: message }, 502);
+  }
+
+  let asuJson: AsuBuildResponse = {};
+  try {
+    asuJson = (await asuResp.json()) as AsuBuildResponse;
+  } catch {
+    // Non-JSON response handled below.
+  }
+
+  if (asuResp.status === 202) {
+    return jsonResponse(
+      {
+        status: "building",
+        request_hash: asuJson.request_hash ?? "",
+        target,
+        profile,
+        detail: asuJson.detail ?? "Queued on OpenWrt Attended Sysupgrade",
+      },
+      202,
+    );
+  }
+
+  if (asuResp.status === 200) {
+    try {
+      const meta = await ingestAsuBuild(env, target, profile, asuJson);
+      return jsonResponse({
+        status: "ready",
+        cached: false,
+        ...meta,
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "Failed to ingest built image";
+      return jsonResponse({ error: message }, 502);
+    }
+  }
+
+  const status = asuResp.status >= 400 && asuResp.status < 500 ? asuResp.status : 502;
+  return jsonResponse(
+    {
+      error: asuJson.detail || `OpenWrt ASU build failed (HTTP ${asuResp.status})`,
+      stderr: asuJson.stderr ? asuJson.stderr.slice(-1000) : undefined,
+    },
+    status,
+  );
+}
+
+async function handleBuildPoll(
+  request: Request,
+  env: Env,
+  hash: string,
+  url: URL,
+): Promise<Response> {
+  if (request.method !== "GET") {
+    return new Response("Method Not Allowed", {
+      status: 405,
+      headers: { Allow: "GET" },
+    });
+  }
+
+  const target = (url.searchParams.get("target") ?? "").trim();
+  const profile = (url.searchParams.get("profile") ?? "").trim();
+  if (!target || !profile) {
+    return jsonResponse({ error: "Query parameters target and profile are required" }, 400);
+  }
+
+  let catalog: CatalogCache;
+  try {
+    catalog = await loadCatalog(env);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : "Failed to load device catalog";
+    return jsonResponse({ error: message }, 502);
+  }
+
+  const device = catalog.devices.find(
+    (d) => d.target === target && d.id === profile,
+  );
+  if (!device) {
+    return jsonResponse(
+      { error: `Unsupported device ${target}/${profile} for OpenWrt ${OPENWRT_RELEASE}` },
+      400,
+    );
+  }
+
+  const { metaKey } = buildCacheKeys(target, profile);
+  const cachedMetaObj = await env.IMAGES.get(metaKey);
+  if (cachedMetaObj) {
+    try {
+      const cachedMeta = (await cachedMetaObj.json()) as CachedBuildMeta;
+      return jsonResponse({
+        status: "ready",
+        cached: true,
+        ...cachedMeta,
+      });
+    } catch {
+      // Ignore corrupt cache metadata and poll ASU.
+    }
+  }
+
+  let asuResp: Response;
+  try {
+    asuResp = await fetch(`${ASU_BASE}/api/v1/build/${hash}`, {
+      headers: { Accept: "application/json" },
+    });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : "Failed to poll OpenWrt ASU";
+    return jsonResponse({ error: message }, 502);
+  }
+
+  let asuJson: AsuBuildResponse = {};
+  try {
+    asuJson = (await asuResp.json()) as AsuBuildResponse;
+  } catch {
+    // Non-JSON response handled below.
+  }
+
+  if (asuResp.status === 202) {
+    return jsonResponse(
+      {
+        status: "building",
+        request_hash: hash,
+        target,
+        profile,
+        detail: asuJson.detail ?? "Building image on OpenWrt ASU…",
+      },
+      202,
+    );
+  }
+
+  if (asuResp.status === 200) {
+    try {
+      const meta = await ingestAsuBuild(env, target, profile, asuJson);
+      return jsonResponse({
+        status: "ready",
+        cached: false,
+        ...meta,
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "Failed to ingest built image";
+      return jsonResponse({ error: message }, 502);
+    }
+  }
+
+  const status = asuResp.status >= 400 && asuResp.status < 500 ? asuResp.status : 502;
+  return jsonResponse(
+    {
+      error: asuJson.detail || `OpenWrt ASU build failed (HTTP ${asuResp.status})`,
+      stderr: asuJson.stderr ? asuJson.stderr.slice(-1000) : undefined,
+    },
+    status,
+  );
+}
+
+function downloadHeaders(filename: string, size: number, httpEtag: string): Headers {
+  return new Headers({
+    "Content-Type": "application/octet-stream",
+    "Content-Disposition": `attachment; filename="${filename}"`,
+    "Content-Length": String(size),
+    "Cache-Control": "public, max-age=31536000, immutable",
+    ETag: httpEtag,
+    "X-Content-Type-Options": "nosniff",
   });
 }
 
@@ -118,12 +728,18 @@ async function handleDownload(
     return new Response("Not Found", { status: 404 });
   }
 
-  const [, release, filename] = match;
-  if (release.includes("..") || filename.includes("..")) {
+  const [, release, target, subtarget, profile, filename] = match;
+  if (
+    release.includes("..") ||
+    target.includes("..") ||
+    subtarget.includes("..") ||
+    profile.includes("..") ||
+    filename.includes("..")
+  ) {
     return new Response("Bad Request", { status: 400 });
   }
 
-  const key = `${release}/${filename}`;
+  const key = `images/${release}/${target}/${subtarget}/${profile}/sysupgrade.bin`;
 
   if (request.method === "HEAD") {
     const head = await env.IMAGES.head(key);
@@ -147,27 +763,30 @@ async function handleDownload(
   });
 }
 
-function downloadHeaders(filename: string, size: number, httpEtag: string): Headers {
-  return new Headers({
-    "Content-Type": "application/octet-stream",
-    "Content-Disposition": `attachment; filename="${filename}"`,
-    "Content-Length": String(size),
-    "Cache-Control": "public, max-age=31536000, immutable",
-    ETag: httpEtag,
-    "X-Content-Type-Options": "nosniff",
-  });
-}
-
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
+    const { pathname } = url;
 
-    if (url.pathname === "/api/manifest.json") {
-      return handleManifest(request, env);
+    if (pathname === "/api/devices") {
+      return handleDevices(request, env);
     }
 
-    if (url.pathname.startsWith("/downloads/")) {
-      return handleDownload(request, env, url.pathname);
+    if (pathname === "/api/build") {
+      return handleBuildStart(request, env);
+    }
+
+    const pollMatch = BUILD_POLL_RE.exec(pathname);
+    if (pollMatch) {
+      return handleBuildPoll(request, env, pollMatch[1], url);
+    }
+
+    if (pathname.startsWith("/feed/")) {
+      return handleFeed(request, env, pathname);
+    }
+
+    if (pathname.startsWith("/downloads/")) {
+      return handleDownload(request, env, pathname);
     }
 
     return env.ASSETS.fetch(request);
