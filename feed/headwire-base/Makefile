@@ -67,7 +67,7 @@ define Package/headwire-base/install
 	# operator edits on every upgrade. keep.d is the package-facing half of
 	# the same mechanism and is what is used here.
 	$(INSTALL_DIR) $(1)/lib/upgrade/keep.d
-	$(INSTALL_DATA) ./files/keep.d-headwire $(1)/lib/upgrade/keep.d/headwire
+	$(INSTALL_DATA) ./files/keep.d-headwire $(1)/lib/upgrade/keep.d/headwire-base
 endef
 
 $(eval $(call BuildPackage,headwire-base))
