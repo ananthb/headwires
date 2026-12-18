@@ -52,7 +52,7 @@ ubusd -s "$sock" >/dev/null 2>&1 &
 ubusd_pid=$!
 
 start() {
-	HW_PREFIX="$P" "$bin" --safety-only &
+	env "$@" HW_PREFIX="$P" "$bin" --safety-only &
 	daemon_pid=$!
 	i=0
 	until ubus -s "$sock" list headwire.safety >/dev/null 2>&1 \
@@ -179,9 +179,9 @@ echo "== boot 6: bootstrap-only, then five minutes of uptime clears the count"
 stop
 echo 5 > "$P/etc/headwire/bootcount"
 rm -f "$P/var/run/headwire.booted"
-start
+start HW_STABLE_UPTIME_MS=1
 [ "$(link running)" = "$m/bootstrap" ] || fail "running $(link running), want $m/bootstrap"
-# The host has been up far longer than five minutes, so the clear is immediate.
+# Override the 5-minute threshold in test mode so freshly booted CI VMs clear immediately.
 [ "$(cat "$P/etc/headwire/bootcount")" = 0 ] || fail "bootcount $(cat "$P/etc/headwire/bootcount")"
 
 echo "== no confirm: the 90 s window expires and lastgood is restored"

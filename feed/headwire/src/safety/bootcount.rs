@@ -3,7 +3,7 @@
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -96,6 +96,25 @@ pub fn boottime_ms() -> i64 {
     (ts.tv_sec as i64) * 1000 + (ts.tv_nsec as i64) / 1_000_000
 }
 
+fn resolve_stable_timeout_ms(paths: &Paths, override_ms: Option<&str>) -> i64 {
+    // Allow tests running under HW_PREFIX to override the 5-minute uptime threshold
+    // so fresh CI VMs do not skip the immediate clear.
+    if paths.root != Path::new("/etc/headwire") {
+        if let Some(val) = override_ms {
+            if let Ok(ms) = val.parse::<i64>() {
+                if ms >= 0 {
+                    return ms;
+                }
+            }
+        }
+    }
+    HW_STABLE_TIMEOUT_MS
+}
+
+fn stable_timeout_ms(paths: &Paths) -> i64 {
+    resolve_stable_timeout_ms(paths, std::env::var("HW_STABLE_UPTIME_MS").ok().as_deref())
+}
+
 /// §6.4 boot-loop recovery: five minutes of uptime clears the counter.
 ///
 /// Returns `Some(deadline)` if a timer must fire later, or `None` if the
@@ -106,7 +125,7 @@ pub fn arm_stable(paths: &Paths) -> Option<Instant> {
     }
 
     let up_ms = boottime_ms();
-    let left_ms = HW_STABLE_TIMEOUT_MS - up_ms;
+    let left_ms = stable_timeout_ms(paths) - up_ms;
 
     if left_ms <= 0 {
         let _ = bootcount_clear(paths);
@@ -232,6 +251,30 @@ mod tests {
         assert_eq!(
             link_target(&paths.running).as_deref(),
             Some("gen/1/bootstrap")
+        );
+    }
+
+    #[test]
+    fn stable_timeout_override_only_applies_under_prefix() {
+        let real_paths = Paths::new("");
+        assert_eq!(
+            resolve_stable_timeout_ms(&real_paths, Some("1")),
+            HW_STABLE_TIMEOUT_MS
+        );
+
+        let (_dir, test_paths) = make_boot_env();
+        assert_eq!(resolve_stable_timeout_ms(&test_paths, Some("1")), 1);
+        assert_eq!(
+            resolve_stable_timeout_ms(&test_paths, None),
+            HW_STABLE_TIMEOUT_MS
+        );
+        assert_eq!(
+            resolve_stable_timeout_ms(&test_paths, Some("-5")),
+            HW_STABLE_TIMEOUT_MS
+        );
+        assert_eq!(
+            resolve_stable_timeout_ms(&test_paths, Some("bad")),
+            HW_STABLE_TIMEOUT_MS
         );
     }
 }

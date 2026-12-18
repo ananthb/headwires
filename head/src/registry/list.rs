@@ -30,7 +30,7 @@ pub struct HeadEntry {
 /// `wire_id` so issuance is deterministic (§5.10).
 pub(crate) fn serialize_wires(site: [u8; 8], version: u64, entries: &[WireEntry]) -> Vec<u8> {
     let mut es = entries.to_vec();
-    es.sort_by(|a, b| a.wire_id.cmp(&b.wire_id));
+    es.sort_by_key(|a| a.wire_id);
 
     let mut buf = Vec::with_capacity(HEADER_LEN + es.len() * 40 + SIGNATURE_LEN);
     buf.extend_from_slice(WIRES_MAGIC);
@@ -49,7 +49,7 @@ pub(crate) fn serialize_wires(site: [u8; 8], version: u64, entries: &[WireEntry]
 
 pub(crate) fn serialize_heads(site: [u8; 8], version: u64, entries: &[HeadEntry]) -> Vec<u8> {
     let mut es = entries.to_vec();
-    es.sort_by(|a, b| a.head_id.cmp(&b.head_id));
+    es.sort_by_key(|a| a.head_id);
 
     let mut buf = Vec::with_capacity(HEADER_LEN + es.len() * 64 + SIGNATURE_LEN);
     buf.extend_from_slice(HEADS_MAGIC);
@@ -106,7 +106,7 @@ pub fn verify_wires(
     }
 
     let mut entries = Vec::with_capacity(count);
-    for chunk in body.chunks_exact(ENTRY_LEN) {
+    for chunk in body.as_chunks::<ENTRY_LEN>().0 {
         let mut wire_id = [0u8; 6];
         wire_id.copy_from_slice(&chunk[0..6]);
         let flags = u16::from_be_bytes([chunk[6], chunk[7]]);

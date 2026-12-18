@@ -23,6 +23,9 @@ use tracing::{info, warn};
 
 use crate::{discovery, gateway, intent, registry, render, ubus};
 
+/// Optional per-wire device lookup callback.
+pub type DeviceLookup = Arc<dyn Fn(&str) -> Option<render::Device> + Send + Sync>;
+
 /// Configures a [`Controller`].
 #[derive(Default)]
 pub struct Config {
@@ -31,7 +34,7 @@ pub struct Config {
     /// Optional fallback device if no per-wire device callback returns one.
     pub device: Option<render::Device>,
     /// Optional per-wire device lookup.
-    pub device_for: Option<Arc<dyn Fn(&str) -> Option<render::Device> + Send + Sync>>,
+    pub device_for: Option<DeviceLookup>,
     pub disable_discovery: bool,
 }
 
@@ -53,7 +56,7 @@ struct WireSession {
 struct ControllerInner {
     intent: Arc<intent::Store>,
     device: Option<render::Device>,
-    device_for: Option<Arc<dyn Fn(&str) -> Option<render::Device> + Send + Sync>>,
+    device_for: Option<DeviceLookup>,
     disable_discovery: bool,
 
     sessions: StdMutex<SessionTables>,
@@ -810,7 +813,7 @@ mod tests {
         let hdr = ((id as u32) << 24) | ((4 + payload.len()) as u32);
         buf.extend_from_slice(&hdr.to_be_bytes());
         buf.extend_from_slice(payload);
-        while buf.len() % 4 != 0 {
+        while !buf.len().is_multiple_of(4) {
             buf.push(0);
         }
     }

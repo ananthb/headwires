@@ -296,7 +296,8 @@ mod tests {
 
     #[test]
     fn test_validate_catches() {
-        let cases: Vec<(&str, Box<dyn Fn(&mut Intent)>)> = vec![
+        type Mutator = Box<dyn Fn(&mut Intent)>;
+        let cases: Vec<(&str, Mutator)> = vec![
             (
                 "mgmt vlan collision",
                 Box::new(|it| it.vlans[0].id = it.site.mgmt_vlan),

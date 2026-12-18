@@ -128,21 +128,17 @@ impl Client {
             };
             for a in &m.attrs {
                 match a.id {
-                    ATTR_OBJ_PATH => {
-                        if !a.payload.is_empty() {
-                            obj.path = String::from_utf8_lossy(&a.payload[..a.payload.len() - 1])
-                                .into_owned();
-                        }
+                    ATTR_OBJ_PATH if !a.payload.is_empty() => {
+                        obj.path =
+                            String::from_utf8_lossy(&a.payload[..a.payload.len() - 1]).into_owned();
                     }
-                    ATTR_OBJ_ID => {
-                        if a.payload.len() >= 4 {
-                            obj.id = u32::from_be_bytes([
-                                a.payload[0],
-                                a.payload[1],
-                                a.payload[2],
-                                a.payload[3],
-                            ]);
-                        }
+                    ATTR_OBJ_ID if a.payload.len() >= 4 => {
+                        obj.id = u32::from_be_bytes([
+                            a.payload[0],
+                            a.payload[1],
+                            a.payload[2],
+                            a.payload[3],
+                        ]);
                     }
                     _ => {}
                 }
