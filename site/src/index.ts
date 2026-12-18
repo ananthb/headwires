@@ -35,6 +35,7 @@ const HEADWIRES_PACKAGES = [
 ];
 
 const FEATURE_PACKAGES: Record<string, readonly string[]> = {
+  controller: ["headwire-head"],
   tailscale: ["tailscale"],
   multiwan: [
     "mwan3",

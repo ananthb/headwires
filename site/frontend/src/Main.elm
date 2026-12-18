@@ -80,7 +80,8 @@ type alias FeatureOption =
 
 featureOptions : List FeatureOption
 featureOptions =
-    [ { id = "tailscale", label = "Tailscale", shortLabel = "Tailscale" }
+    [ { id = "controller", label = "Controller", shortLabel = "Controller" }
+    , { id = "tailscale", label = "Tailscale", shortLabel = "Tailscale" }
     , { id = "multiwan", label = "Multi-WAN", shortLabel = "Multi-WAN" }
     ]
 
