@@ -150,10 +150,12 @@ SDK_DIR="$(prepare_sdk)"
 echo "==> Configuring OpenWrt SDK feeds for ${ARCH} (${SDK_TARGET}/${SDK_SUBTARGET})"
 cd "${SDK_DIR}"
 
-cp feeds.conf.default feeds.conf
-echo "src-link headwires ${REPO_ROOT}/feed" >> feeds.conf
+# Only link the local headwires feed: upstream dependencies (wpad-openssl,
+# dnsmasq, firewall4, etc.) are already provided by OpenWrt's own repositories
+# during ASU builds, so cloning/compiling upstream feeds here is unnecessary.
+echo "src-link headwires ${REPO_ROOT}/feed" > feeds.conf
 
-./scripts/feeds update -a >/dev/null
+./scripts/feeds update headwires >/dev/null
 ./scripts/feeds install -a -p headwires >/dev/null
 
 PACKAGES=()
