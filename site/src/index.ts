@@ -43,7 +43,6 @@ const FEATURE_PACKAGES: Record<string, readonly string[]> = {
     "kmod-usb-serial-option",
     "sqm-scripts",
   ],
-  doh: ["https-dns-proxy"],
 };
 
 function normalizeFeatures(input: unknown): string[] {

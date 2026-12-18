@@ -74,8 +74,7 @@ type alias FeatureOption =
 featureOptions : List FeatureOption
 featureOptions =
     [ { id = "tailscale", label = "Tailscale", shortLabel = "Tailscale" }
-    , { id = "multiwan", label = "Multi-WAN / 5G", shortLabel = "Multi-WAN / 5G" }
-    , { id = "doh", label = "DoH DNS", shortLabel = "DoH" }
+    , { id = "multiwan", label = "Multi-WAN", shortLabel = "Multi-WAN" }
     ]
 
 
@@ -1481,7 +1480,7 @@ viewSelectedBar model =
                         ]
                     ]
                 , div [ class "detail-rows" ]
-                    (viewDetailRow "Options" [ viewFeatureToggles model.features ]
+                    (viewDetailRow "Features" [ viewFeatureToggles model.features ]
                         :: cachedRow
                         :: viewBuildRows model readyResult
                     )
