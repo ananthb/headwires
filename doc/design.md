@@ -1592,12 +1592,10 @@ a cluster that did not exist when its image was built.
 - **Hot-standby Noise session survival.** §5.4's sub-100 ms failover now assumes
   the standby link holds a live Noise session while unbridged. Confirm the
   heartbeat keeps it alive and that bridge-add triggers no re-handshake.
-- **The headwires feed through public ASU.** §3 prefers upstream's hosted ASU,
-  which requires its build requests to accept an external repository (the ASU
-  API carries `repositories` and `repository_keys` fields). Confirm the public
-  instance permits them, and how its cache keys a request that includes them.
-  If it does not, option 2 — a headwires-hosted ASU with the feed configured
-  server-side — is the fallback and needs no code either way.
+- **The headwires feed through public ASU.** *Resolved.* Public
+  `sysupgrade.openwrt.org` rejects third-party repositories with
+  `"Repository not allowed"`; Headwires uses a self-hosted stateless ASU
+  instance allowlisting `https://headwires.net/feed/`.
 - **NDP, RA and mDNS across the 4-addr backhaul.** IPv6 leans on multicast —
   neighbour solicitation, router advertisement — and so does discovery
   (§6.5); the backhaul converts multicast to unicast (§5.1). Confirm ND, DAD,

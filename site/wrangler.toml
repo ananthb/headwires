@@ -2,6 +2,9 @@ name = "headwires"
 main = "src/index.ts"
 compatibility_date = "2026-01-01"
 
+[vars]
+ASU_BASE = "https://asu.headwires.net"
+
 [build]
 command = "./scripts/build-frontend.sh"
 

@@ -2,11 +2,13 @@ export interface Env {
   IMAGES: R2Bucket;
   ASSETS: Fetcher;
   FEED_UPLOAD_TOKEN?: { get(): Promise<string> };
+  ASU_BASE?: string;
 }
 
 const OPENWRT_RELEASE = "25.12.6";
 const OPENWRT_BRANCH = "25.12";
-const ASU_BASE = "https://sysupgrade.openwrt.org";
+const UPSTREAM_ASU_OVERVIEW = "https://sysupgrade.openwrt.org/json/v1/overview.json";
+const DEFAULT_ASU_BASE = "https://asu.headwires.net";
 const DOWNLOADS_BASE = `https://downloads.openwrt.org/releases/${OPENWRT_RELEASE}`;
 const CATALOG_CACHE_KEY = `cache/devices-${OPENWRT_RELEASE}.json`;
 const CATALOG_TTL_MS = 6 * 60 * 60 * 1000;
@@ -105,6 +107,10 @@ const BUILD_POLL_RE = /^\/api\/build\/([0-9a-f]{16,64})$/;
 const DOWNLOAD_PATH_RE =
   /^\/downloads\/([A-Za-z0-9._-]{1,32})\/([A-Za-z0-9_-]{1,64})\/([A-Za-z0-9_-]{1,64})\/([A-Za-z0-9._-]{1,128})\/([A-Za-z0-9._-]{1,200})$/;
 
+function getAsuBase(env: Env): string {
+  return (env.ASU_BASE || DEFAULT_ASU_BASE).replace(/\/+$/, "");
+}
+
 function mapOpenWrtArch(openwrtArch: string): FeedArch | null {
   if (openwrtArch.startsWith("aarch64_")) return "aarch64";
   if (openwrtArch.startsWith("arm_")) return "armv7";
@@ -184,7 +190,7 @@ async function loadCatalog(env: Env): Promise<CatalogCache> {
     fetch(`${DOWNLOADS_BASE}/.overview.json`, {
       headers: { Accept: "application/json" },
     }),
-    fetch(`${ASU_BASE}/json/v1/overview.json`, {
+    fetch(UPSTREAM_ASU_OVERVIEW, {
       headers: { Accept: "application/json" },
     }),
   ]);
@@ -495,7 +501,8 @@ async function ingestAsuBuild(
     throw new Error(`Unexpected ASU image filename: ${img.name}`);
   }
 
-  const imageUrl = `${ASU_BASE}/store/${asuJson.bin_dir}/${img.name}`;
+  const asuBase = getAsuBase(env);
+  const imageUrl = `${asuBase}/store/${asuJson.bin_dir}/${img.name}`;
   const imgResp = await fetch(imageUrl);
   if (!imgResp.ok) {
     throw new Error(`Failed to download built image from ASU (${imgResp.status})`);
@@ -623,9 +630,10 @@ async function handleBuildStart(request: Request, env: Env): Promise<Response> {
     repository_keys: [pubKey],
   };
 
+  const asuBase = getAsuBase(env);
   let asuResp: Response;
   try {
-    asuResp = await fetch(`${ASU_BASE}/api/v1/build`, {
+    asuResp = await fetch(`${asuBase}/api/v1/build`, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -734,9 +742,10 @@ async function handleBuildPoll(
     }
   }
 
+  const asuBase = getAsuBase(env);
   let asuResp: Response;
   try {
-    asuResp = await fetch(`${ASU_BASE}/api/v1/build/${hash}`, {
+    asuResp = await fetch(`${asuBase}/api/v1/build/${hash}`, {
       headers: { Accept: "application/json" },
     });
   } catch (err) {
