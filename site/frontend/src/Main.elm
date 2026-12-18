@@ -6,11 +6,10 @@ import Browser.Navigation as Nav
 import Dict exposing (Dict)
 import Html exposing (Html, a, button, code, div, h1, h2, h3, header, input, li, main_, nav, ol, p, section, span, strong, text)
 import Html.Attributes exposing (attribute, class, classList, download, href, placeholder, rel, target, type_, value)
-import Html.Events exposing (onClick, onInput)
+import Html.Events exposing (on, onClick, onInput)
 import Http
 import Json.Decode as Decode exposing (Decoder)
 import Json.Encode as Encode
-import Process
 import RemoteData exposing (RemoteData(..), WebData)
 import Set exposing (Set)
 import Task
@@ -21,6 +20,9 @@ import Url.Parser.Query as Query
 
 
 port copyText : String -> Cmd msg
+
+
+port scrollDeviceIntoView : String -> Cmd msg
 
 
 main : Program () Model Msg
@@ -41,7 +43,12 @@ main =
 
 pageSize : Int
 pageSize =
-    15
+    30
+
+
+scrollLoadThresholdPx : Float
+scrollLoadThresholdPx =
+    160
 
 
 pollIntervalMs : Float
@@ -188,12 +195,19 @@ init _ url key =
 -- MSG
 
 
+type alias ScrollMetrics =
+    { scrollTop : Float
+    , clientHeight : Float
+    , scrollHeight : Float
+    }
+
+
 type Msg
     = GotCatalog (WebData Catalog)
     | GotCachedBuilds DeviceKey (WebData (List CachedBuild))
     | QueryChanged String
     | ArchSelected (Maybe String)
-    | ShowMore
+    | ListScrolled ScrollMetrics
     | DeviceSelected Device
     | ClearSelection
     | ToggleFeature String
@@ -206,7 +220,7 @@ type Msg
     | ResetCopied Time.Posix
     | OnUrlRequest Browser.UrlRequest
     | OnUrlChange Url.Url
-    | ScrolledToSelected Int (Result Dom.Error ())
+    | NoOp
 
 
 
@@ -440,16 +454,28 @@ visibleCountCovering targetDev allDevices query archFilter currentVisible =
             currentVisible
 
 
-scrollToSelectedTask : Task.Task Dom.Error ()
-scrollToSelectedTask =
-    Dom.getElement "selected-device"
-        |> Task.andThen (\el -> Dom.setViewport 0 (max 0 (el.element.y - 24)))
+scrollToDeviceCmd : Device -> Cmd Msg
+scrollToDeviceCmd device =
+    scrollDeviceIntoView (deviceRowId device)
 
 
-scrollToSelectedCmd : Int -> Cmd Msg
-scrollToSelectedCmd retriesLeft =
-    scrollToSelectedTask
-        |> Task.attempt (ScrolledToSelected retriesLeft)
+resetListScrollCmd : Cmd Msg
+resetListScrollCmd =
+    Dom.setViewportOf "device-list" 0 0
+        |> Task.attempt (\_ -> NoOp)
+
+
+scrollMetricsDecoder : Decoder ScrollMetrics
+scrollMetricsDecoder =
+    Decode.map3 ScrollMetrics
+        (Decode.at [ "target", "scrollTop" ] Decode.float)
+        (Decode.at [ "target", "clientHeight" ] Decode.float)
+        (Decode.at [ "target", "scrollHeight" ] Decode.float)
+
+
+onListScroll : Html.Attribute Msg
+onListScroll =
+    on "scroll" (Decode.map ListScrolled scrollMetricsDecoder)
 
 
 clearSelectionState : Model -> Model
@@ -594,7 +620,7 @@ update msg model =
                                 , visibleCount = nextVisible
                               }
                             , Cmd.batch
-                                [ scrollToSelectedCmd 3
+                                [ scrollToDeviceCmd dev
                                 , fetchCachedBuilds dev
                                 ]
                             )
@@ -615,7 +641,10 @@ update msg model =
                     { model | query = q, visibleCount = pageSize }
             in
             ( nextModel
-            , Nav.replaceUrl model.key (toUrl nextModel)
+            , Cmd.batch
+                [ Nav.replaceUrl model.key (toUrl nextModel)
+                , resetListScrollCmd
+                ]
             )
 
         ArchSelected maybeArch ->
@@ -628,11 +657,37 @@ update msg model =
                         { model | archFilter = maybeArch, visibleCount = pageSize }
                 in
                 ( nextModel
-                , Nav.pushUrl model.key (toUrl nextModel)
+                , Cmd.batch
+                    [ Nav.pushUrl model.key (toUrl nextModel)
+                    , resetListScrollCmd
+                    ]
                 )
 
-        ShowMore ->
-            ( { model | visibleCount = model.visibleCount + pageSize }, Cmd.none )
+        ListScrolled metrics ->
+            let
+                distanceFromBottom =
+                    metrics.scrollHeight - metrics.scrollTop - metrics.clientHeight
+            in
+            if distanceFromBottom <= scrollLoadThresholdPx then
+                case model.catalog of
+                    Success catalog ->
+                        let
+                            total =
+                                List.length (filterDevices model.query model.archFilter catalog.devices)
+                        in
+                        if model.visibleCount < total then
+                            ( { model | visibleCount = min total (model.visibleCount + pageSize) }
+                            , Cmd.none
+                            )
+
+                        else
+                            ( model, Cmd.none )
+
+                    _ ->
+                        ( model, Cmd.none )
+
+            else
+                ( model, Cmd.none )
 
         DeviceSelected device ->
             if isSelectedKey (deviceKey device) model.selected then
@@ -902,7 +957,7 @@ update msg model =
                                               }
                                                 |> selectDeviceState dev
                                             , Cmd.batch
-                                                [ scrollToSelectedCmd 3
+                                                [ scrollToDeviceCmd dev
                                                 , fetchCachedBuilds dev
                                                 ]
                                             )
@@ -930,21 +985,8 @@ update msg model =
                                     , Cmd.none
                                     )
 
-        ScrolledToSelected retriesLeft result ->
-            case result of
-                Ok () ->
-                    ( model, Cmd.none )
-
-                Err _ ->
-                    if retriesLeft > 0 && model.selected /= Nothing then
-                        ( model
-                        , Process.sleep 20
-                            |> Task.andThen (\_ -> scrollToSelectedTask)
-                            |> Task.attempt (ScrolledToSelected (retriesLeft - 1))
-                        )
-
-                    else
-                        ( model, Cmd.none )
+        NoOp ->
+            ( model, Cmd.none )
 
 
 
@@ -1696,17 +1738,19 @@ viewCatalog : Model -> Html Msg
 viewCatalog model =
     case model.catalog of
         NotAsked ->
-            text ""
+            div [ class "device-section" ] []
 
         Loading ->
-            div [ class "catalog-loading" ]
+            div [ class "device-section catalog-loading" ]
                 [ viewLoadingLine
                 , p [ class "list-status" ] [ text "Loading supported devices…" ]
                 ]
 
         Failure err ->
-            p [ class "error-text list-error", attribute "role" "alert" ]
-                [ text (httpErrorToString err) ]
+            div [ class "device-section" ]
+                [ p [ class "error-text list-error", attribute "role" "alert" ]
+                    [ text (httpErrorToString err) ]
+                ]
 
         Success catalog ->
             let
@@ -1723,24 +1767,27 @@ viewCatalog model =
                     total - List.length visible
             in
             if total == 0 then
-                p [ class "list-status" ] [ text "No routers match your filter." ]
+                div [ class "device-section" ]
+                    [ p [ class "list-status" ] [ text "No routers match your filter." ] ]
 
             else
                 section [ class "device-section", attribute "aria-label" "Supported routers" ]
-                    [ div [ class "device-list", attribute "role" "listbox" ]
-                        (List.map (viewDeviceRow model.selected) visible)
-                    , if remaining > 0 then
-                        div [ class "show-more-row" ]
-                            [ button
-                                [ type_ "button"
-                                , class "text-link"
-                                , onClick ShowMore
-                                ]
-                                [ text ("Show more (" ++ String.fromInt remaining ++ " remaining)") ]
-                            ]
+                    [ div
+                        [ class "device-list"
+                        , Html.Attributes.id "device-list"
+                        , attribute "role" "listbox"
+                        , onListScroll
+                        ]
+                        (List.map (viewDeviceRow model.selected) visible
+                            ++ (if remaining > 0 then
+                                    [ div [ class "list-more mono" ]
+                                        [ text ("Showing " ++ String.fromInt (List.length visible) ++ " of " ++ String.fromInt total ++ " · scroll for more") ]
+                                    ]
 
-                      else
-                        text ""
+                                else
+                                    []
+                               )
+                        )
                     ]
 
 
@@ -1791,34 +1838,36 @@ viewInstructions model =
     in
     section [ class "instructions", attribute "aria-labelledby" "flashing-heading" ]
         [ h2 [ class "section-heading", Html.Attributes.id "flashing-heading" ] [ text "Flashing" ]
-        , div [ class "instructions-group" ]
-            [ h3 [ class "sub-heading" ] [ text "OpenWrt LuCI" ]
-            , ol [ class "steps" ]
-                [ li []
-                    [ text "Open "
-                    , strong [] [ text "System → Backup / Flash Firmware → Flash image…" ]
-                    , text " and select the downloaded sysupgrade image."
+        , div [ class "instructions-grid" ]
+            [ div [ class "instructions-group" ]
+                [ h3 [ class "sub-heading" ] [ text "OpenWrt LuCI" ]
+                , ol [ class "steps" ]
+                    [ li []
+                        [ text "Open "
+                        , strong [] [ text "System → Backup / Flash Firmware → Flash image…" ]
+                        , text " and select the downloaded sysupgrade image."
+                        ]
+                    , li []
+                        [ text "Uncheck "
+                        , strong [] [ text "Keep settings" ]
+                        , text "."
+                        ]
+                    , li []
+                        [ text "Verify the SHA-256 checksum matches above, then continue and wait for the router to reboot." ]
                     ]
-                , li []
-                    [ text "Uncheck "
-                    , strong [] [ text "Keep settings" ]
-                    , text "."
-                    ]
-                , li []
-                    [ text "Verify the SHA-256 checksum matches above, then continue and wait for the router to reboot." ]
                 ]
-            ]
-        , div [ class "instructions-group" ]
-            [ h3 [ class "sub-heading" ] [ text "OpenWrt CLI" ]
-            , ol [ class "steps" ]
-                [ li []
-                    [ text "Copy the image to "
-                    , code [ class "mono" ] [ text "/tmp" ]
-                    , text " on the router and verify its SHA-256 checksum."
-                    ]
-                , li []
-                    [ text "Flash without preserving configuration: "
-                    , code [ class "mono inline-cmd" ] [ text ("sysupgrade -n /tmp/" ++ cliFilename) ]
+            , div [ class "instructions-group" ]
+                [ h3 [ class "sub-heading" ] [ text "OpenWrt CLI" ]
+                , ol [ class "steps" ]
+                    [ li []
+                        [ text "Copy the image to "
+                        , code [ class "mono" ] [ text "/tmp" ]
+                        , text " on the router and verify its SHA-256 checksum."
+                        ]
+                    , li []
+                        [ text "Flash without preserving configuration: "
+                        , code [ class "mono inline-cmd" ] [ text ("sysupgrade -n /tmp/" ++ cliFilename) ]
+                        ]
                     ]
                 ]
             ]
