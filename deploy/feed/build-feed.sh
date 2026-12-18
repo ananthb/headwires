@@ -12,6 +12,9 @@
 #                    (default: <repo>/.cache/sdk)
 #   HW_RUST_BIN_DIR  Optional directory containing prebuilt `headwire` binary.
 #                    If unset, cargo cross-compiles headwire with rust-lld.
+#   HEAD_BIN         Optional path to prebuilt `head` binary.
+#                    If unset, cargo cross-compiles head using the OpenWrt
+#                    SDK's musl GCC toolchain for bundled C deps (rusqlite).
 
 set -euo pipefail
 
@@ -106,6 +109,72 @@ resolve_rust_bin_dir() {
   printf '%s\n' "${bin_dir}"
 }
 
+find_sdk_tool() {
+  local sdk_dir="$1"
+  local suffix="$2"
+  local candidate
+  for candidate in "${sdk_dir}"/staging_dir/toolchain-*/bin/*-openwrt-linux-musl*-"${suffix}"; do
+    if [[ -x "${candidate}" ]]; then
+      printf '%s\n' "${candidate}"
+      return
+    fi
+  done
+  echo "error: OpenWrt SDK tool '*-openwrt-linux-musl*-${suffix}' not found under ${sdk_dir}/staging_dir" >&2
+  exit 1
+}
+
+resolve_head_bin() {
+  local sdk_dir="$1"
+
+  if [[ -n "${HEAD_BIN:-}" ]]; then
+    if [[ ! -x "${HEAD_BIN}" ]]; then
+      echo "error: prebuilt head binary not found or not executable: ${HEAD_BIN}" >&2
+      exit 1
+    fi
+    printf '%s\n' "${HEAD_BIN}"
+    return
+  fi
+
+  require_cmd cargo
+  local target_dir="${CARGO_TARGET_DIR:-${REPO_ROOT}/target}"
+  local head_bin="${target_dir}/${RUST_TARGET}/release/head"
+
+  local sdk_gcc sdk_ar
+  sdk_gcc="$(find_sdk_tool "${sdk_dir}" gcc)"
+  sdk_ar="$(find_sdk_tool "${sdk_dir}" ar)"
+
+  local target_lower target_upper
+  target_lower="$(printf '%s' "${RUST_TARGET}" | tr '[:upper:]-' '[:lower:]_')"
+  target_upper="$(printf '%s' "${RUST_TARGET}" | tr '[:lower:]-' '[:upper:]_')"
+
+  echo "==> Cross-compiling head for ${RUST_TARGET} (profile: release, cc: $(basename "${sdk_gcc}"))" >&2
+  env \
+    "STAGING_DIR=${sdk_dir}/staging_dir" \
+    "CC_${target_lower}=${sdk_gcc}" \
+    "AR_${target_lower}=${sdk_ar}" \
+    "CARGO_TARGET_${target_upper}_LINKER=rust-lld" \
+    cargo build \
+      --manifest-path "${REPO_ROOT}/Cargo.toml" \
+      --release \
+      --target "${RUST_TARGET}" \
+      -p head \
+      --bin head >&2
+
+  if [[ ! -x "${head_bin}" ]]; then
+    echo "error: expected compiled binary at ${head_bin}" >&2
+    exit 1
+  fi
+
+  printf '%s\n' "${head_bin}"
+}
+
+pkg_config_name() {
+  case "$1" in
+    head) printf 'headwire-head\n' ;;
+    *) printf '%s\n' "$1" ;;
+  esac
+}
+
 prepare_sdk() {
   local base_url="https://downloads.openwrt.org/releases/${OPENWRT_RELEASE}/targets/${SDK_TARGET}/${SDK_SUBTARGET}"
   local sums_file="${CACHE_DIR}/sha256sums-${OPENWRT_RELEASE}-${SDK_TARGET}-${SDK_SUBTARGET}"
@@ -144,8 +213,9 @@ prepare_sdk() {
   printf '%s\n' "${sdk_dir}"
 }
 
-RUST_BIN_DIR="$(resolve_rust_bin_dir)"
 SDK_DIR="$(prepare_sdk)"
+RUST_BIN_DIR="$(resolve_rust_bin_dir)"
+HEAD_BIN_PATH="$(resolve_head_bin "${SDK_DIR}")"
 
 echo "==> Configuring OpenWrt SDK feeds for ${ARCH} (${SDK_TARGET}/${SDK_SUBTARGET})"
 cd "${SDK_DIR}"
@@ -159,7 +229,7 @@ echo "src-link headwires ${REPO_ROOT}/feed" > feeds.conf
 ./scripts/feeds install -a -p headwires >/dev/null
 
 PACKAGES=()
-for d in "${REPO_ROOT}"/feed/headwire "${REPO_ROOT}"/feed/headwire-*/; do
+for d in "${REPO_ROOT}"/feed/head "${REPO_ROOT}"/feed/headwire "${REPO_ROOT}"/feed/headwire-*/; do
   [[ -d "${d}" ]] || continue
   PACKAGES+=("$(basename "${d}")")
 done
@@ -175,7 +245,7 @@ fi
   printf '# CONFIG_ALL_NONSHARED is not set\n'
   printf 'CONFIG_SIGNED_PACKAGES=y\n'
   for pkg in "${PACKAGES[@]}"; do
-    printf 'CONFIG_PACKAGE_%s=m\n' "${pkg}"
+    printf 'CONFIG_PACKAGE_%s=m\n' "$(pkg_config_name "${pkg}")"
   done
 } > .config
 
@@ -185,6 +255,7 @@ for pkg in "${PACKAGES[@]}"; do
   echo "==> [${ARCH}] Compiling package/${pkg}"
   make "package/${pkg}/compile" \
     HW_RUST_BIN_DIR="${RUST_BIN_DIR}" \
+    HEAD_BIN="${HEAD_BIN_PATH}" \
     -j"$(nproc)" \
     V=s > "logs-${pkg}.txt" 2>&1 || {
       tail -40 "logs-${pkg}.txt" >&2

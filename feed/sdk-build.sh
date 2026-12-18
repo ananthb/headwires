@@ -4,9 +4,10 @@
 #   nix run .#sdk -- feed/sdk-build.sh [target] [package...]
 #
 # target defaults to mediatek/filogic; packages default to every package in
-# the feed. Set HW_RUST_BIN_DIR to use prebuilt Rust binaries for the target;
-# otherwise cargo cross-compiles headwire with --profile release-device before
-# invoking the OpenWrt SDK to package .apks.
+# the feed. Set HW_RUST_BIN_DIR / HEAD_BIN to use prebuilt Rust binaries for
+# the target; otherwise cargo cross-compiles headwire (--profile release-device)
+# and head (--release, using the SDK's musl GCC toolchain for bundled SQLite)
+# before invoking the OpenWrt SDK to package .apks.
 # The SDK is unpacked once into .sdk/ and reused; the feed is src-linked, so
 # edits here show up without a commit. Built packages land in
 # build/feed/<target>/.
@@ -23,8 +24,17 @@ if [ -z "$tarball" ]; then
 	exit 1
 fi
 
+sdk="$repo/.sdk/$HW_OPENWRT_RELEASE-$(echo "$target" | tr / -)"
+if [ ! -f "$sdk/.unpacked" ]; then
+	rm -rf "$sdk"
+	mkdir -p "$sdk"
+	tar --zstd -xf "$tarball" -C "$sdk" --strip-components=1
+	touch "$sdk/.unpacked"
+fi
+
+rust_target=${HW_RUST_TARGET:-aarch64-unknown-linux-musl}
+
 if [ -z "${HW_RUST_BIN_DIR:-}" ]; then
-	rust_target=${HW_RUST_TARGET:-aarch64-unknown-linux-musl}
 	cargo build --manifest-path "$repo/Cargo.toml" \
 		--profile release-device \
 		--target "$rust_target" \
@@ -33,13 +43,42 @@ if [ -z "${HW_RUST_BIN_DIR:-}" ]; then
 fi
 export HW_RUST_BIN_DIR
 
-sdk="$repo/.sdk/$HW_OPENWRT_RELEASE-$(echo "$target" | tr / -)"
-if [ ! -f "$sdk/.unpacked" ]; then
-	rm -rf "$sdk"
-	mkdir -p "$sdk"
-	tar --zstd -xf "$tarball" -C "$sdk" --strip-components=1
-	touch "$sdk/.unpacked"
+find_sdk_tool() {
+	suffix="$1"
+	for candidate in "$sdk"/staging_dir/toolchain-*/bin/*-openwrt-linux-musl*-"$suffix"; do
+		if [ -x "$candidate" ]; then
+			printf '%s\n' "$candidate"
+			return 0
+		fi
+	done
+	echo "error: OpenWrt SDK tool '*-openwrt-linux-musl*-$suffix' not found under $sdk/staging_dir" >&2
+	exit 1
+}
+
+if [ -z "${HEAD_BIN:-}" ]; then
+	sdk_gcc=$(find_sdk_tool gcc)
+	sdk_ar=$(find_sdk_tool ar)
+	target_lower=$(printf '%s' "$rust_target" | tr '[:upper:]-' '[:lower:]_')
+	target_upper=$(printf '%s' "$rust_target" | tr '[:lower:]-' '[:upper:]_')
+	env \
+		"STAGING_DIR=$sdk/staging_dir" \
+		"CC_${target_lower}=$sdk_gcc" \
+		"AR_${target_lower}=$sdk_ar" \
+		"CARGO_TARGET_${target_upper}_LINKER=rust-lld" \
+		cargo build --manifest-path "$repo/Cargo.toml" \
+			--release \
+			--target "$rust_target" \
+			-p head --bin head
+	HEAD_BIN="${CARGO_TARGET_DIR:-$repo/target}/$rust_target/release/head"
 fi
+export HEAD_BIN
+
+pkg_config_name() {
+	case "$1" in
+		head) printf 'headwire-head\n' ;;
+		*) printf '%s\n' "$1" ;;
+	esac
+}
 
 cd "$sdk"
 if ! grep -q '^src-link headwires ' feeds.conf 2>/dev/null; then
@@ -50,7 +89,7 @@ fi
 ./scripts/feeds install -a -p headwires >/dev/null
 
 all=""
-for d in "$repo"/feed/headwire "$repo"/feed/headwire-*/; do
+for d in "$repo"/feed/head "$repo"/feed/headwire "$repo"/feed/headwire-*/; do
 	[ -d "$d" ] || continue
 	all="$all $(basename "$d")"
 done
@@ -63,13 +102,16 @@ done
 {
 	printf '# CONFIG_ALL is not set\n# CONFIG_ALL_KMODS is not set\n# CONFIG_ALL_NONSHARED is not set\n'
 	for p in $all; do
-		echo "CONFIG_PACKAGE_$p=m"
+		echo "CONFIG_PACKAGE_$(pkg_config_name "$p")=m"
 	done
 } > .config
 make defconfig >/dev/null 2>&1
 
 for p in "$@"; do
-	make "package/$p/compile" HW_RUST_BIN_DIR="$HW_RUST_BIN_DIR" -j"$(nproc)" V=s > "logs-$p.txt" 2>&1 || {
+	make "package/$p/compile" \
+		HW_RUST_BIN_DIR="$HW_RUST_BIN_DIR" \
+		HEAD_BIN="$HEAD_BIN" \
+		-j"$(nproc)" V=s > "logs-$p.txt" 2>&1 || {
 		tail -40 "logs-$p.txt" >&2
 		echo "$p failed; full log: $sdk/logs-$p.txt" >&2
 		exit 1
@@ -79,6 +121,7 @@ done
 out="$repo/build/feed/$(echo "$target" | tr / -)"
 mkdir -p "$out"
 for p in "$@"; do
-	cp bin/packages/*/headwires/"$p"-[0-9]*.apk "$out/"
+	apk_name=$(pkg_config_name "$p")
+	cp bin/packages/*/headwires/"$apk_name"-[0-9]*.apk "$out/"
 done
 ls -l "$out"

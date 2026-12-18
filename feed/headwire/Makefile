@@ -18,7 +18,7 @@ define Package/headwire
   SECTION:=net
   CATEGORY:=Network
   TITLE:=Headwires unified on-device daemon
-  DEPENDS:=+umdns
+  DEPENDS:=+umdns +iwinfo
 endef
 
 define Package/headwire/description
