@@ -854,6 +854,7 @@ mod tests {
                 mgmt_vlan: 4094,
                 meshing: false,
                 adoption: String::new(),
+                dns: None,
             },
             wires: vec![intent::Wire {
                 wire_id: wire_id.to_string(),

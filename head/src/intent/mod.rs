@@ -9,13 +9,17 @@ mod store;
 pub use store::{Generation, NoGenerationsError, Store};
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use anyhow::{bail, Result};
 use serde::{Deserialize, Deserializer, Serialize};
 
 fn is_false(b: &bool) -> bool {
     !*b
+}
+
+fn default_true() -> bool {
+    true
 }
 
 fn is_zero_i32(v: &i32) -> bool {
@@ -45,6 +49,8 @@ pub struct Intent {
     pub port_profiles: Vec<PortProfile>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub wires: Vec<Wire>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tailscale: Option<TailscaleConfig>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -62,6 +68,21 @@ pub struct Site {
     pub meshing: bool,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub adoption: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dns: Option<DnsConfig>,
+}
+
+/// Encrypted upstream DNS configuration (§5.13).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DnsConfig {
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub doh_upstreams: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub force_intercept: bool,
 }
 
 /// VLAN is a client network.
@@ -118,6 +139,12 @@ pub struct Wire {
     pub name: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub wan_port: String,
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub uplinks: Vec<Uplink>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub meshing: Option<bool>,
     #[serde(
@@ -126,6 +153,121 @@ pub struct Wire {
         deserialize_with = "deserialize_null_default"
     )]
     pub ports: BTreeMap<String, String>,
+}
+
+/// Transport type of a WAN uplink (§5.13).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UplinkKind {
+    #[default]
+    Ethernet,
+    Pppoe,
+    WifiSta,
+    Cellular,
+}
+
+/// Per-uplink CAKE SQM configuration (§5.13).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SqmConfig {
+    pub download_kbps: u32,
+    pub upload_kbps: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overhead: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interface: Option<String>,
+}
+
+/// One ordered WAN uplink on a WIRE (§5.13).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Uplink {
+    pub name: String,
+    pub kind: UplinkKind,
+    pub device: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metric: Option<u32>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub untrusted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mtu: Option<u16>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ssid: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub passphrase: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub security: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub username: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub password: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sqm: Option<SqmConfig>,
+}
+
+/// Opt-in native Tailscale site-to-site L3 mesh configuration (§5.14).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TailscaleConfig {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tailnet_domain: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub advertise_exit_node: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub ssh: bool,
+    #[serde(default = "default_true")]
+    pub accept_routes: bool,
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub peers: Vec<SitePeer>,
+}
+
+impl Default for TailscaleConfig {
+    fn default() -> Self {
+        Self {
+            tailnet_domain: String::new(),
+            advertise_exit_node: false,
+            ssh: false,
+            accept_routes: true,
+            peers: Vec::new(),
+        }
+    }
+}
+
+/// Remote site peered over the Tailscale L3 mesh (§5.14).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SitePeer {
+    pub name: String,
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub ipv4_cidrs: Vec<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub ipv6_cidrs: Vec<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub dns_domains: Vec<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub dns_servers: Vec<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub allowed_zones: Vec<String>,
 }
 
 fn is_valid_name(s: &str) -> bool {
@@ -203,6 +345,107 @@ fn valid_subnet(s: &str) -> Result<()> {
     Ok(())
 }
 
+fn valid_ipv4_cidr(s: &str) -> Result<()> {
+    let Some((addr_str, bits_str)) = s.split_once('/') else {
+        bail!("{:?} is not an IPv4 CIDR", s);
+    };
+    if bits_str.contains('/') || bits_str.starts_with('+') {
+        bail!("{:?} is not an IPv4 CIDR", s);
+    }
+    let v4: Ipv4Addr = addr_str
+        .parse()
+        .map_err(|_| anyhow::anyhow!("{:?} is not an IPv4 CIDR", s))?;
+    let bits: u8 = bits_str
+        .parse()
+        .map_err(|_| anyhow::anyhow!("{:?} is not an IPv4 CIDR", s))?;
+    if bits > 32 {
+        bail!("{:?} prefix length out of range (0-32)", s);
+    }
+    let mask = if bits == 0 {
+        0u32
+    } else {
+        !0u32 << (32 - bits)
+    };
+    let ip_u32 = u32::from(v4);
+    if (ip_u32 & mask) != ip_u32 {
+        bail!("{:?} has host bits set", s);
+    }
+    Ok(())
+}
+
+fn valid_ipv6_cidr(s: &str) -> Result<()> {
+    let Some((addr_str, bits_str)) = s.split_once('/') else {
+        bail!("{:?} is not an IPv6 CIDR", s);
+    };
+    if bits_str.contains('/') || bits_str.starts_with('+') {
+        bail!("{:?} is not an IPv6 CIDR", s);
+    }
+    let v6: Ipv6Addr = addr_str
+        .parse()
+        .map_err(|_| anyhow::anyhow!("{:?} is not an IPv6 CIDR", s))?;
+    let bits: u8 = bits_str
+        .parse()
+        .map_err(|_| anyhow::anyhow!("{:?} is not an IPv6 CIDR", s))?;
+    if bits > 128 {
+        bail!("{:?} prefix length out of range (0-128)", s);
+    }
+    let mask = if bits == 0 {
+        0u128
+    } else {
+        !0u128 << (128 - bits)
+    };
+    let ip_u128 = u128::from(v6);
+    if (ip_u128 & mask) != ip_u128 {
+        bail!("{:?} has host bits set", s);
+    }
+    Ok(())
+}
+
+fn valid_doh_url(s: &str) -> Result<()> {
+    let Some(rest) = s.strip_prefix("https://") else {
+        bail!("{:?} must start with https://", s);
+    };
+    if rest.is_empty()
+        || s.bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+    {
+        bail!("{:?} is not a valid https URL", s);
+    }
+    let host_port = rest.split('/').next().unwrap_or("");
+    let host = if let Some(h) = host_port.strip_prefix('[') {
+        h.split(']').next().unwrap_or("")
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    if host.is_empty() {
+        bail!("{:?} has an empty host", s);
+    }
+    Ok(())
+}
+
+fn is_valid_domain_name(s: &str) -> bool {
+    if s.is_empty() || s.len() > 253 {
+        return false;
+    }
+    s.split('.').all(|label| {
+        let b = label.as_bytes();
+        !b.is_empty()
+            && b.len() <= 63
+            && matches!(b[0], b'a'..=b'z' | b'0'..=b'9')
+            && matches!(b[b.len() - 1], b'a'..=b'z' | b'0'..=b'9')
+            && b.iter()
+                .all(|c| matches!(c, b'a'..=b'z' | b'0'..=b'9' | b'-'))
+    })
+}
+
+fn is_valid_sysfs_device(s: &str) -> bool {
+    s.starts_with("/sys/devices/")
+        && s.len() > "/sys/devices/".len()
+        && !s
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+}
+
 impl Intent {
     /// Checks internal consistency. Runs before a generation is written, so
     /// the store never holds an intent the renderer cannot consume.
@@ -223,6 +466,16 @@ impl Intent {
         match s.adoption.as_str() {
             "" | "open" | "strict" => {}
             other => bail!("site: adoption {:?} is not open or strict", other),
+        }
+        if let Some(dns) = &s.dns {
+            if dns.force_intercept && dns.doh_upstreams.is_empty() {
+                bail!("site: dns.force_intercept requires at least one doh_upstream");
+            }
+            for url in &dns.doh_upstreams {
+                if let Err(err) = valid_doh_url(url) {
+                    bail!("site: dns.doh_upstreams: {}", err);
+                }
+            }
         }
 
         let mut vlans: HashMap<i32, &Vlan> = HashMap::with_capacity(self.vlans.len());
@@ -338,6 +591,12 @@ impl Intent {
                     w.wire_id
                 );
             }
+            if !w.wan_port.is_empty() && !w.uplinks.is_empty() {
+                bail!(
+                    "wire {}: cannot set both wan_port and uplinks (wan_port is shorthand for a single Ethernet uplink)",
+                    w.wire_id
+                );
+            }
             if !w.wan_port.is_empty() && !is_valid_port(&w.wan_port) {
                 bail!(
                     "wire {}: wan_port {:?} is not a port name",
@@ -345,6 +604,156 @@ impl Intent {
                     w.wan_port
                 );
             }
+
+            let mut uplink_names: HashSet<&str> = HashSet::new();
+            let mut uplink_ports: HashSet<&str> = HashSet::new();
+            for u in &w.uplinks {
+                if !is_valid_name(&u.name) {
+                    bail!(
+                        "wire {}: uplink name {:?} is not a lowercase label",
+                        w.wire_id,
+                        u.name
+                    );
+                }
+                if matches!(u.name.as_str(), "loopback" | "mgmt" | "lan" | "tailscale") {
+                    bail!("wire {}: uplink name {:?} is reserved", w.wire_id, u.name);
+                }
+                if !uplink_names.insert(u.name.as_str()) {
+                    bail!("wire {}: duplicate uplink name {:?}", w.wire_id, u.name);
+                }
+                if u.metric == Some(0) {
+                    bail!(
+                        "wire {}: uplink {:?}: metric must be > 0",
+                        w.wire_id,
+                        u.name
+                    );
+                }
+                if let Some(mtu) = u.mtu {
+                    if !(576..=9000).contains(&mtu) {
+                        bail!(
+                            "wire {}: uplink {:?}: mtu {} out of range (576-9000)",
+                            w.wire_id,
+                            u.name,
+                            mtu
+                        );
+                    }
+                }
+                match u.kind {
+                    UplinkKind::Ethernet => {
+                        if !is_valid_port(&u.device) {
+                            bail!(
+                                "wire {}: uplink {:?}: ethernet device {:?} is not a port name",
+                                w.wire_id,
+                                u.name,
+                                u.device
+                            );
+                        }
+                        if !uplink_ports.insert(u.device.as_str()) {
+                            bail!(
+                                "wire {}: uplink {:?}: device {:?} already used by another uplink",
+                                w.wire_id,
+                                u.name,
+                                u.device
+                            );
+                        }
+                    }
+                    UplinkKind::Pppoe => {
+                        if !is_valid_port(&u.device) {
+                            bail!(
+                                "wire {}: uplink {:?}: pppoe device {:?} is not a port name",
+                                w.wire_id,
+                                u.name,
+                                u.device
+                            );
+                        }
+                        if u.username.is_empty() {
+                            bail!(
+                                "wire {}: uplink {:?}: pppoe requires username",
+                                w.wire_id,
+                                u.name
+                            );
+                        }
+                        if u.password.is_empty() {
+                            bail!(
+                                "wire {}: uplink {:?}: pppoe requires password",
+                                w.wire_id,
+                                u.name
+                            );
+                        }
+                        if !uplink_ports.insert(u.device.as_str()) {
+                            bail!(
+                                "wire {}: uplink {:?}: device {:?} already used by another uplink",
+                                w.wire_id,
+                                u.name,
+                                u.device
+                            );
+                        }
+                    }
+                    UplinkKind::WifiSta => {
+                        if !matches!(u.device.as_str(), "2g" | "5g" | "6g") {
+                            bail!(
+                                "wire {}: uplink {:?}: wifi_sta device {:?} must be 2g, 5g or 6g",
+                                w.wire_id,
+                                u.name,
+                                u.device
+                            );
+                        }
+                        if u.ssid.is_empty() || u.ssid.len() > 32 {
+                            bail!(
+                                "wire {}: uplink {:?}: wifi_sta ssid must be 1-32 bytes",
+                                w.wire_id,
+                                u.name
+                            );
+                        }
+                        if u.passphrase.len() < 8 || u.passphrase.len() > 63 {
+                            bail!(
+                                "wire {}: uplink {:?}: wifi_sta passphrase must be 8-63 characters",
+                                w.wire_id,
+                                u.name
+                            );
+                        }
+                        match u.security.as_str() {
+                            "psk2" | "sae" | "sae-mixed" => {}
+                            other => bail!(
+                                "wire {}: uplink {:?}: wifi_sta security {:?} is not psk2, sae or sae-mixed",
+                                w.wire_id,
+                                u.name,
+                                other
+                            ),
+                        }
+                    }
+                    UplinkKind::Cellular => {
+                        if !is_valid_sysfs_device(&u.device) {
+                            bail!(
+                                "wire {}: uplink {:?}: cellular device {:?} must be a /sys/devices/... path",
+                                w.wire_id,
+                                u.name,
+                                u.device
+                            );
+                        }
+                    }
+                }
+                if let Some(sqm) = &u.sqm {
+                    if sqm.download_kbps == 0 || sqm.upload_kbps == 0 {
+                        bail!(
+                            "wire {}: uplink {:?}: sqm download_kbps and upload_kbps must be > 0",
+                            w.wire_id,
+                            u.name
+                        );
+                    }
+                    if let Some(iface) = &sqm.interface {
+                        if !is_valid_port(iface) {
+                            bail!(
+                                "wire {}: uplink {:?}: sqm interface {:?} is not a valid interface name",
+                                w.wire_id,
+                                u.name,
+                                iface
+                            );
+                        }
+                    }
+                }
+            }
+
             for (port, profile) in &w.ports {
                 if !is_valid_port(port) {
                     bail!("wire {}: port {:?} is not a port name", w.wire_id, port);
@@ -363,6 +772,84 @@ impl Intent {
                         w.wire_id,
                         port
                     );
+                }
+                if uplink_ports.contains(port.as_str()) {
+                    bail!(
+                        "wire {}: port {} is an uplink device and cannot carry a profile",
+                        w.wire_id,
+                        port
+                    );
+                }
+            }
+        }
+
+        if let Some(ts) = &self.tailscale {
+            if !ts.tailnet_domain.is_empty() && !is_valid_domain_name(&ts.tailnet_domain) {
+                bail!(
+                    "tailscale: tailnet_domain {:?} is not a valid domain name",
+                    ts.tailnet_domain
+                );
+            }
+            let known_zones: HashSet<&str> = if !self.zones.is_empty() {
+                self.zones.iter().map(|z| z.name.as_str()).collect()
+            } else if !self.vlans.is_empty() {
+                self.vlans.iter().map(|v| v.name.as_str()).collect()
+            } else {
+                HashSet::from(["lan"])
+            };
+            let mut peer_names: HashSet<&str> = HashSet::new();
+            for peer in &ts.peers {
+                if !is_valid_name(&peer.name) {
+                    bail!(
+                        "tailscale: peer {:?}: name is not a lowercase label",
+                        peer.name
+                    );
+                }
+                if !peer_names.insert(peer.name.as_str()) {
+                    bail!("tailscale: peer {:?}: duplicate", peer.name);
+                }
+                for cidr in &peer.ipv4_cidrs {
+                    if let Err(err) = valid_ipv4_cidr(cidr) {
+                        bail!("tailscale: peer {:?}: ipv4_cidrs: {}", peer.name, err);
+                    }
+                }
+                for cidr in &peer.ipv6_cidrs {
+                    if let Err(err) = valid_ipv6_cidr(cidr) {
+                        bail!("tailscale: peer {:?}: ipv6_cidrs: {}", peer.name, err);
+                    }
+                }
+                for dom in &peer.dns_domains {
+                    if !is_valid_name(dom) {
+                        bail!(
+                            "tailscale: peer {:?}: dns_domain {:?} is not a bare lowercase label",
+                            peer.name,
+                            dom
+                        );
+                    }
+                }
+                for srv in &peer.dns_servers {
+                    if srv.parse::<IpAddr>().is_err() {
+                        bail!(
+                            "tailscale: peer {:?}: dns_server {:?} is not a valid IP address",
+                            peer.name,
+                            srv
+                        );
+                    }
+                }
+                if !peer.dns_domains.is_empty() && peer.dns_servers.is_empty() {
+                    bail!(
+                        "tailscale: peer {:?}: dns_domains requires at least one dns_server",
+                        peer.name
+                    );
+                }
+                for z in &peer.allowed_zones {
+                    if !known_zones.contains(z.as_str()) {
+                        bail!(
+                            "tailscale: peer {:?}: allowed_zones references unknown zone {:?}",
+                            peer.name,
+                            z
+                        );
+                    }
                 }
             }
         }

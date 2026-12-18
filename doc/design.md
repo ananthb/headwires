@@ -970,6 +970,66 @@ Creating a network is: name it, done — subnetting, addressing and firewalling
 all follow from derivation and defaults, and every derived value can be read
 back but none of them ask to be chosen.
 
+### 5.13 Multi-uplink WAN, untrusted upstreams, and encrypted DNS
+
+A gateway WIRE declares either the single-port shorthand `wan_port` (one
+Ethernet DHCP/DHCPv6-PD uplink) or an ordered `uplinks` list; the two are
+mutually exclusive. Each uplink specifies a lowercase UCI label, transport kind,
+and device:
+
+- **`ethernet`** — DHCPv4 plus DHCPv6-PD (`<name>6`) on a wired port.
+- **`pppoe`** — PPPoE with operator credentials plus DHCPv6-PD (`reqprefix '56'`).
+- **`wifi_sta`** — a client STA vif (`mode 'sta'`) on the matching radio band
+  (`2g`, `5g`, or `6g`), bound to `<name>` for DHCPv4/DHCPv6.
+- **`cellular`** — a ModemManager dual-stack interface (`iptype 'ipv4v6'`) on a
+  sysfs USB path (`/sys/devices/...`), defaulting to MTU `1280`.
+
+Metrics default to `20, 30, 40, ...` in list order unless overridden. When more
+than one uplink is declared, the renderer pre-stages `gateway/mwan3` with
+deterministic `failover_v4` and `failover_v6` policies ordered by metric. Any
+uplink may attach CAKE SQM (`layer_cake.qos`, default overhead `40`), rendered
+into `gateway/sqm`.
+
+**Untrusted upstreams.** Marking an uplink `untrusted` isolates client zones
+from the upstream's private address space (hotel, café, or venue networks). On
+`gateway/firewall`, after any site-peering leak-prevention rules (§5.14), the
+gateway allows TCP `80` and `443` to RFC 1918, CGNAT (`100.64.0.0/10`),
+link-local, and ULA (`fc00::/7`, `fe80::/10`) destinations for captive-portal
+login, and rejects all other traffic to those ranges on `wan`.
+
+**Encrypted upstream DNS.** A site may declare `site.dns` with one or more
+DNS-over-HTTPS (`https://...`) upstreams and an optional `force_intercept` flag.
+The renderer emits `gateway/https-dns-proxy` (binding local resolvers on
+`127.0.0.1` ports `5053`, `5054`, ..., with `force_dns` intercepting LAN TCP/UDP
+`53` and `853` when enabled) and configures `gateway/dhcp` (`dnsmasq`) with
+`noresolv '1'` forwarding to those loopback ports.
+
+### 5.14 Opt-in site-to-site L3 mesh via Tailscale
+
+Site-to-site connectivity between independent Headwires sites is opt-in and
+layered strictly above the local fabric via native Tailscale (`intent.tailscale`).
+Each site remains an independent L2 domain with its own derived ULA `/48` and
+IPv4 subnets (§5.12); peering routes L3 prefixes between gateways without
+stretching broadcast domains.
+
+When enabled, the renderer emits:
+
+- **`config/network`** — an unmanaged `tailscale` interface bound to
+  `tailscale0` (omitted from the bootstrap config).
+- **`gateway/tailscale.json`** — deterministic gateway parameters advertising
+  the site's derived ULA `/48` and every LAN IPv4 subnet, `advertise_exit_node`,
+  `ssh`, `accept_routes` (defaulting `true`), `policy_rule_pref: 500`, and
+  `bypass_fwmark: "0x80000/0xff0000"`.
+- **`gateway/firewall`** — a `tailscale` zone (`masq`, `masq6`, `mtu_fix`),
+  bidirectional forwardings with each peer's `allowed_zones` (all LAN zones when
+  empty), and `Reject-LAN-to-sites-via-upstream` rules (IPv4 and IPv6) blocking
+  every peered site's CIDRs on `wan` so inter-site traffic never leaks to an
+  upstream if the tunnel drops.
+- **`gateway/mwan3`** — when multi-uplink failover is active, `ts_bypass_udp`
+  and `ts_bypass_tcp` rules routing `100.64.0.0/10` via the `default` policy.
+- **`gateway/dhcp`** — split-DNS `server` entries forwarding `tailnet_domain` to
+  `100.100.100.100` and each peer's `dns_domains` to its `dns_servers`.
+
 ---
 
 ## 6. Management plane

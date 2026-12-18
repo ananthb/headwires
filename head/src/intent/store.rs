@@ -156,7 +156,10 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
-    use crate::intent::{PortProfile, Site, Ssid, Vlan, Wire, Zone};
+    use crate::intent::{
+        DnsConfig, PortProfile, Site, SitePeer, SqmConfig, Ssid, TailscaleConfig, Uplink,
+        UplinkKind, Vlan, Wire, Zone,
+    };
 
     fn test_intent() -> Intent {
         let mut ports = BTreeMap::new();
@@ -170,6 +173,7 @@ mod tests {
                 mgmt_vlan: 99,
                 meshing: false,
                 adoption: String::new(),
+                dns: None,
             },
             vlans: vec![
                 Vlan {
@@ -224,9 +228,11 @@ mod tests {
                 pubkey: "k1".to_string(),
                 name: "closet".to_string(),
                 wan_port: "eth1".to_string(),
+                uplinks: vec![],
                 meshing: None,
                 ports,
             }],
+            tailscale: None,
         }
     }
 
@@ -349,5 +355,276 @@ mod tests {
             break_fn(&mut it);
             assert!(it.validate().is_err(), "{}: accepted", name);
         }
+    }
+
+    #[test]
+    fn test_validate_uplinks_tailscale_dns() {
+        let base_uplink = || Uplink {
+            name: "wan".to_string(),
+            kind: UplinkKind::Ethernet,
+            device: "eth0".to_string(),
+            ..Default::default()
+        };
+
+        type Mutator = Box<dyn Fn(&mut Intent)>;
+        let cases: Vec<(&str, Mutator)> = vec![
+            (
+                "both wan_port and uplinks",
+                Box::new(move |it| {
+                    it.wires[0].uplinks.push(base_uplink());
+                }),
+            ),
+            (
+                "duplicate uplink name",
+                Box::new(move |it| {
+                    it.wires[0].wan_port.clear();
+                    it.wires[0].uplinks = vec![
+                        base_uplink(),
+                        Uplink {
+                            name: "wan".to_string(),
+                            kind: UplinkKind::Ethernet,
+                            device: "eth2".to_string(),
+                            ..Default::default()
+                        },
+                    ];
+                }),
+            ),
+            (
+                "reserved uplink name",
+                Box::new(|it| {
+                    it.wires[0].wan_port.clear();
+                    it.wires[0].uplinks = vec![Uplink {
+                        name: "tailscale".to_string(),
+                        kind: UplinkKind::Ethernet,
+                        device: "eth0".to_string(),
+                        ..Default::default()
+                    }];
+                }),
+            ),
+            (
+                "zero uplink metric",
+                Box::new(|it| {
+                    it.wires[0].wan_port.clear();
+                    it.wires[0].uplinks = vec![Uplink {
+                        name: "wan".to_string(),
+                        kind: UplinkKind::Ethernet,
+                        device: "eth0".to_string(),
+                        metric: Some(0),
+                        ..Default::default()
+                    }];
+                }),
+            ),
+            (
+                "uplink port profile collision",
+                Box::new(|it| {
+                    it.wires[0].wan_port.clear();
+                    it.wires[0].uplinks = vec![Uplink {
+                        name: "wan".to_string(),
+                        kind: UplinkKind::Ethernet,
+                        device: "lan2".to_string(),
+                        ..Default::default()
+                    }];
+                }),
+            ),
+            (
+                "pppoe missing password",
+                Box::new(|it| {
+                    it.wires[0].wan_port.clear();
+                    it.wires[0].uplinks = vec![Uplink {
+                        name: "wan".to_string(),
+                        kind: UplinkKind::Pppoe,
+                        device: "eth0".to_string(),
+                        username: "user@isp".to_string(),
+                        ..Default::default()
+                    }];
+                }),
+            ),
+            (
+                "wifi_sta invalid band",
+                Box::new(|it| {
+                    it.wires[0].wan_port.clear();
+                    it.wires[0].uplinks = vec![Uplink {
+                        name: "wwan".to_string(),
+                        kind: UplinkKind::WifiSta,
+                        device: "eth0".to_string(),
+                        ssid: "upstream-wifi".to_string(),
+                        passphrase: "password123".to_string(),
+                        security: "sae-mixed".to_string(),
+                        ..Default::default()
+                    }];
+                }),
+            ),
+            (
+                "wifi_sta short passphrase",
+                Box::new(|it| {
+                    it.wires[0].wan_port.clear();
+                    it.wires[0].uplinks = vec![Uplink {
+                        name: "wwan".to_string(),
+                        kind: UplinkKind::WifiSta,
+                        device: "5g".to_string(),
+                        ssid: "upstream-wifi".to_string(),
+                        passphrase: "short".to_string(),
+                        security: "psk2".to_string(),
+                        ..Default::default()
+                    }];
+                }),
+            ),
+            (
+                "cellular non-sysfs device",
+                Box::new(|it| {
+                    it.wires[0].wan_port.clear();
+                    it.wires[0].uplinks = vec![Uplink {
+                        name: "usbwan".to_string(),
+                        kind: UplinkKind::Cellular,
+                        device: "wwan0".to_string(),
+                        ..Default::default()
+                    }];
+                }),
+            ),
+            (
+                "sqm zero bandwidth",
+                Box::new(|it| {
+                    it.wires[0].wan_port.clear();
+                    it.wires[0].uplinks = vec![Uplink {
+                        name: "wan".to_string(),
+                        kind: UplinkKind::Ethernet,
+                        device: "eth0".to_string(),
+                        sqm: Some(SqmConfig {
+                            download_kbps: 0,
+                            upload_kbps: 10000,
+                            overhead: None,
+                            interface: None,
+                        }),
+                        ..Default::default()
+                    }];
+                }),
+            ),
+            (
+                "tailscale invalid tailnet_domain",
+                Box::new(|it| {
+                    it.tailscale = Some(TailscaleConfig {
+                        tailnet_domain: "not a domain!".to_string(),
+                        ..Default::default()
+                    });
+                }),
+            ),
+            (
+                "tailscale duplicate peer",
+                Box::new(|it| {
+                    it.tailscale = Some(TailscaleConfig {
+                        peers: vec![
+                            SitePeer {
+                                name: "home".to_string(),
+                                ..Default::default()
+                            },
+                            SitePeer {
+                                name: "home".to_string(),
+                                ..Default::default()
+                            },
+                        ],
+                        ..Default::default()
+                    });
+                }),
+            ),
+            (
+                "tailscale peer invalid ipv4 cidr",
+                Box::new(|it| {
+                    it.tailscale = Some(TailscaleConfig {
+                        peers: vec![SitePeer {
+                            name: "home".to_string(),
+                            ipv4_cidrs: vec!["10.1.0.1/24".to_string()],
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    });
+                }),
+            ),
+            (
+                "tailscale peer invalid ipv6 cidr",
+                Box::new(|it| {
+                    it.tailscale = Some(TailscaleConfig {
+                        peers: vec![SitePeer {
+                            name: "home".to_string(),
+                            ipv6_cidrs: vec!["fd00::1/48".to_string()],
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    });
+                }),
+            ),
+            (
+                "tailscale peer unknown allowed_zone",
+                Box::new(|it| {
+                    it.tailscale = Some(TailscaleConfig {
+                        peers: vec![SitePeer {
+                            name: "home".to_string(),
+                            allowed_zones: vec!["nonexistent".to_string()],
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    });
+                }),
+            ),
+            (
+                "tailscale peer dns_domains without servers",
+                Box::new(|it| {
+                    it.tailscale = Some(TailscaleConfig {
+                        peers: vec![SitePeer {
+                            name: "home".to_string(),
+                            dns_domains: vec!["home".to_string()],
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    });
+                }),
+            ),
+            (
+                "dns non-https upstream",
+                Box::new(|it| {
+                    it.site.dns = Some(DnsConfig {
+                        doh_upstreams: vec!["http://1.1.1.1/dns-query".to_string()],
+                        force_intercept: false,
+                    });
+                }),
+            ),
+            (
+                "dns force_intercept without upstreams",
+                Box::new(|it| {
+                    it.site.dns = Some(DnsConfig {
+                        doh_upstreams: vec![],
+                        force_intercept: true,
+                    });
+                }),
+            ),
+        ];
+
+        for (name, break_fn) in cases {
+            let mut it = test_intent();
+            break_fn(&mut it);
+            assert!(it.validate().is_err(), "{}: accepted", name);
+        }
+    }
+
+    #[test]
+    fn test_legacy_json_round_trip() {
+        let legacy = r#"{
+            "site": {
+                "site_id": "legacy-site",
+                "name": "legacy",
+                "domain": "lan",
+                "country": "US",
+                "mgmt_vlan": 99
+            },
+            "wires": [{
+                "wire_id": "a1b2c3d4e5f6",
+                "pubkey": "k1",
+                "wan_port": "eth0"
+            }]
+        }"#;
+        let it: Intent = serde_json::from_str(legacy).unwrap();
+        it.validate().unwrap();
+        assert!(it.site.dns.is_none());
+        assert!(it.tailscale.is_none());
+        assert!(it.wires[0].uplinks.is_empty());
     }
 }

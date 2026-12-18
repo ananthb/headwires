@@ -6,7 +6,7 @@
 
 mod uci;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
@@ -15,7 +15,9 @@ use blake2::{Blake2s256, Digest};
 use serde::{Deserialize, Deserializer, Serialize};
 use sha2::Sha256;
 
-use crate::intent::{Intent, PortProfile, Ssid, Vlan, Wire, Zone};
+use crate::intent::{
+    DnsConfig, Intent, PortProfile, Ssid, TailscaleConfig, Uplink, UplinkKind, Vlan, Wire, Zone,
+};
 use uci::UciFile;
 
 fn deserialize_null_default<'de, D, T>(deserializer: D) -> std::result::Result<T, D::Error>
@@ -119,12 +121,12 @@ pub fn render(it: &Intent, w: &Wire, dev: &Device, gen: i64) -> Result<BTreeMap<
     );
     files.insert(
         "config/wireless".to_string(),
-        render_wireless(it, dev, &full),
+        render_wireless(it, w, dev, &full),
     );
     files.insert("config/dhcp".to_string(), render_dhcp(it, &full, false));
     files.insert(
         "config/firewall".to_string(),
-        render_firewall(it, &full, false),
+        render_firewall(it, w, &full, false),
     );
     files.insert(
         "config/headwire".to_string(),
@@ -133,8 +135,28 @@ pub fn render(it: &Intent, w: &Wire, dev: &Device, gen: i64) -> Result<BTreeMap<
     files.insert("gateway/dhcp".to_string(), render_dhcp(it, &full, true));
     files.insert(
         "gateway/firewall".to_string(),
-        render_firewall(it, &full, true),
+        render_firewall(it, w, &full, true),
     );
+    if w.uplinks.len() > 1 {
+        files.insert("gateway/mwan3".to_string(), render_mwan3(it, w));
+    }
+    if w.uplinks.iter().any(|u| u.sqm.is_some()) {
+        files.insert("gateway/sqm".to_string(), render_sqm(w));
+    }
+    if let Some(ts) = &it.tailscale {
+        files.insert(
+            "gateway/tailscale.json".to_string(),
+            render_tailscale_json(it, ts, &full)?,
+        );
+    }
+    if let Some(dns) = &it.site.dns {
+        if !dns.doh_upstreams.is_empty() {
+            files.insert(
+                "gateway/https-dns-proxy".to_string(),
+                render_https_dns_proxy(dns),
+            );
+        }
+    }
     files.insert("bootstrap/config/system".to_string(), render_system(it, w));
     files.insert(
         "bootstrap/config/network".to_string(),
@@ -142,7 +164,7 @@ pub fn render(it: &Intent, w: &Wire, dev: &Device, gen: i64) -> Result<BTreeMap<
     );
     files.insert(
         "bootstrap/config/wireless".to_string(),
-        render_wireless(it, dev, &boot),
+        render_wireless(it, w, dev, &boot),
     );
     files.insert(
         "bootstrap/config/dhcp".to_string(),
@@ -150,7 +172,7 @@ pub fn render(it: &Intent, w: &Wire, dev: &Device, gen: i64) -> Result<BTreeMap<
     );
     files.insert(
         "bootstrap/config/firewall".to_string(),
-        render_firewall(it, &boot, false),
+        render_firewall(it, w, &boot, false),
     );
     files.insert(
         "bootstrap/config/headwire".to_string(),
@@ -291,6 +313,17 @@ fn render_system(_it: &Intent, w: &Wire) -> Vec<u8> {
     f.into_bytes()
 }
 
+fn uplink_metric(u: &Uplink, idx: usize) -> u32 {
+    u.metric.unwrap_or(20 + (idx as u32) * 10)
+}
+
+fn uplink_v6_name(u: &Uplink) -> String {
+    match u.kind {
+        UplinkKind::Cellular => format!("{}_6", u.name),
+        UplinkKind::Ethernet | UplinkKind::Pppoe | UplinkKind::WifiSta => format!("{}6", u.name),
+    }
+}
+
 fn render_network(it: &Intent, w: &Wire, mgmt: Ipv6Addr, s: &Scope) -> Vec<u8> {
     let mut f = UciFile::new();
 
@@ -344,12 +377,88 @@ fn render_network(it: &Intent, w: &Wire, mgmt: Ipv6Addr, s: &Scope) -> Vec<u8> {
         f.option("reqaddress", "try");
         f.option("reqprefix", "auto");
         f.option_bool("auto", false);
+    } else if !w.uplinks.is_empty() {
+        for (idx, u) in w.uplinks.iter().enumerate() {
+            let metric = uplink_metric(u, idx).to_string();
+            match u.kind {
+                UplinkKind::Ethernet => {
+                    f.section("interface", &u.name);
+                    f.option("device", &u.device);
+                    f.option("proto", "dhcp");
+                    f.option("metric", &metric);
+                    if let Some(mtu) = u.mtu {
+                        f.option("mtu", &mtu.to_string());
+                    }
+                    f.option_bool("auto", false);
+
+                    f.section("interface", &uplink_v6_name(u));
+                    f.option("device", &u.device);
+                    f.option("proto", "dhcpv6");
+                    f.option("reqaddress", "try");
+                    f.option("reqprefix", "auto");
+                    f.option("metric", &metric);
+                    f.option_bool("auto", false);
+                }
+                UplinkKind::Pppoe => {
+                    f.section("interface", &u.name);
+                    f.option("device", &u.device);
+                    f.option("proto", "pppoe");
+                    f.option("username", &u.username);
+                    f.option("password", &u.password);
+                    f.option("metric", &metric);
+                    if let Some(mtu) = u.mtu {
+                        f.option("mtu", &mtu.to_string());
+                    }
+                    f.option_bool("auto", false);
+
+                    f.section("interface", &uplink_v6_name(u));
+                    f.option("device", &format!("@{}", u.name));
+                    f.option("proto", "dhcpv6");
+                    f.option("reqaddress", "try");
+                    f.option("reqprefix", "56");
+                    f.option("metric", &metric);
+                    f.option_bool("auto", false);
+                }
+                UplinkKind::WifiSta => {
+                    f.section("interface", &u.name);
+                    f.option("proto", "dhcp");
+                    f.option("metric", &metric);
+                    if let Some(mtu) = u.mtu {
+                        f.option("mtu", &mtu.to_string());
+                    }
+                    f.option_bool("auto", false);
+
+                    f.section("interface", &uplink_v6_name(u));
+                    f.option("device", &format!("@{}", u.name));
+                    f.option("proto", "dhcpv6");
+                    f.option("reqaddress", "try");
+                    f.option("reqprefix", "auto");
+                    f.option("metric", &metric);
+                    f.option_bool("auto", false);
+                }
+                UplinkKind::Cellular => {
+                    f.section("interface", &u.name);
+                    f.option("proto", "modemmanager");
+                    f.option("device", &u.device);
+                    f.option("iptype", "ipv4v6");
+                    f.option("mtu", &u.mtu.unwrap_or(1280).to_string());
+                    f.option("metric", &metric);
+                    f.option_bool("auto", false);
+                }
+            }
+        }
+    }
+
+    if s.ports && it.tailscale.is_some() {
+        f.section("interface", "tailscale");
+        f.option("proto", "none");
+        f.option("device", "tailscale0");
     }
 
     f.into_bytes()
 }
 
-fn render_wireless(it: &Intent, dev: &Device, s: &Scope) -> Vec<u8> {
+fn render_wireless(it: &Intent, w: &Wire, dev: &Device, s: &Scope) -> Vec<u8> {
     let mut f = UciFile::new();
 
     f.comment("client SSIDs only; backhaul vifs are created by headwire-wifi with");
@@ -390,6 +499,23 @@ fn render_wireless(it: &Intent, dev: &Device, s: &Scope) -> Vec<u8> {
         }
     }
 
+    if s.ports {
+        for u in &w.uplinks {
+            if u.kind != UplinkKind::WifiSta {
+                continue;
+            }
+            if let Some(r) = radios.iter().find(|r| r.band == u.device) {
+                f.section("wifi-iface", &format!("sta_{}", u.name));
+                f.option("device", &r.name);
+                f.option("mode", "sta");
+                f.option("network", &u.name);
+                f.option("ssid", &u.ssid);
+                f.option("encryption", &u.security);
+                f.option("key", &u.passphrase);
+            }
+        }
+    }
+
     f.into_bytes()
 }
 
@@ -406,6 +532,34 @@ fn render_dhcp(it: &Intent, s: &Scope, gateway: bool) -> Vec<u8> {
     f.option("serversfile", "/var/run/headwire/dns.servers");
     if gateway {
         f.option_bool("authoritative", true);
+
+        if let Some(ts) = &it.tailscale {
+            if !ts.tailnet_domain.is_empty() {
+                f.list("server", &format!("/{}/100.100.100.100", ts.tailnet_domain));
+            }
+            let mut peers = ts.peers.clone();
+            peers.sort_by(|a, b| a.name.cmp(&b.name));
+            for peer in &peers {
+                let mut domains = peer.dns_domains.clone();
+                domains.sort();
+                let mut servers = peer.dns_servers.clone();
+                servers.sort();
+                for dom in &domains {
+                    for srv in &servers {
+                        f.list("server", &format!("/{}/{}", dom, srv));
+                    }
+                }
+            }
+        }
+
+        if let Some(dns) = &it.site.dns {
+            if !dns.doh_upstreams.is_empty() {
+                f.option_bool("noresolv", true);
+                for (i, _) in dns.doh_upstreams.iter().enumerate() {
+                    f.list("server", &format!("127.0.0.1#{}", 5053 + i));
+                }
+            }
+        }
     }
 
     for v in &s.vlans {
@@ -428,7 +582,7 @@ fn render_dhcp(it: &Intent, s: &Scope, gateway: bool) -> Vec<u8> {
     f.into_bytes()
 }
 
-fn render_firewall(_it: &Intent, s: &Scope, gateway: bool) -> Vec<u8> {
+fn render_firewall(it: &Intent, w: &Wire, s: &Scope, gateway: bool) -> Vec<u8> {
     let mut f = UciFile::new();
 
     f.section("defaults", "");
@@ -466,8 +620,15 @@ fn render_firewall(_it: &Intent, s: &Scope, gateway: bool) -> Vec<u8> {
     if gateway {
         f.section("zone", "");
         f.option("name", "wan");
-        f.list("network", "wan");
-        f.list("network", "wan6");
+        if w.uplinks.is_empty() {
+            f.list("network", "wan");
+            f.list("network", "wan6");
+        } else {
+            for u in &w.uplinks {
+                f.list("network", &u.name);
+                f.list("network", &uplink_v6_name(u));
+            }
+        }
         f.option("input", "REJECT");
         f.option("output", "ACCEPT");
         f.option("forward", "REJECT");
@@ -482,6 +643,335 @@ fn render_firewall(_it: &Intent, s: &Scope, gateway: bool) -> Vec<u8> {
             f.option("src", &z.name);
             f.option("dest", "wan");
         }
+
+        if let Some(ts) = &it.tailscale {
+            f.section("zone", "");
+            f.option("name", "tailscale");
+            f.list("network", "tailscale");
+            f.option("input", "ACCEPT");
+            f.option("output", "ACCEPT");
+            f.option("forward", "ACCEPT");
+            f.option_bool("masq", true);
+            f.option_bool("masq6", true);
+            f.option_bool("mtu_fix", true);
+
+            let all_allowed =
+                ts.peers.is_empty() || ts.peers.iter().any(|p| p.allowed_zones.is_empty());
+            let allowed_set: BTreeSet<&str> = ts
+                .peers
+                .iter()
+                .flat_map(|p| p.allowed_zones.iter().map(String::as_str))
+                .collect();
+
+            for z in &s.zones {
+                if !all_allowed && !allowed_set.contains(z.name.as_str()) {
+                    continue;
+                }
+                f.section("forwarding", "");
+                f.option("src", &z.name);
+                f.option("dest", "tailscale");
+
+                f.section("forwarding", "");
+                f.option("src", "tailscale");
+                f.option("dest", &z.name);
+            }
+
+            let peer_v4: BTreeSet<&str> = ts
+                .peers
+                .iter()
+                .flat_map(|p| p.ipv4_cidrs.iter().map(String::as_str))
+                .collect();
+            let peer_v6: BTreeSet<&str> = ts
+                .peers
+                .iter()
+                .flat_map(|p| p.ipv6_cidrs.iter().map(String::as_str))
+                .collect();
+
+            for z in &s.zones {
+                if !z.internet {
+                    continue;
+                }
+                if !peer_v4.is_empty() {
+                    f.section("rule", "");
+                    f.option(
+                        "name",
+                        &format!("Reject-LAN-to-sites-via-upstream-{}-v4", z.name),
+                    );
+                    f.option("family", "ipv4");
+                    f.option("src", &z.name);
+                    f.option("dest", "wan");
+                    f.option("proto", "all");
+                    for cidr in &peer_v4 {
+                        f.list("dest_ip", cidr);
+                    }
+                    f.option("target", "REJECT");
+                }
+                if !peer_v6.is_empty() {
+                    f.section("rule", "");
+                    f.option(
+                        "name",
+                        &format!("Reject-LAN-to-sites-via-upstream-{}-v6", z.name),
+                    );
+                    f.option("family", "ipv6");
+                    f.option("src", &z.name);
+                    f.option("dest", "wan");
+                    f.option("proto", "all");
+                    for cidr in &peer_v6 {
+                        f.list("dest_ip", cidr);
+                    }
+                    f.option("target", "REJECT");
+                }
+            }
+        }
+
+        if w.uplinks.iter().any(|u| u.untrusted) {
+            const V4_PRIVATE: &[&str] = &[
+                "10.0.0.0/8",
+                "172.16.0.0/12",
+                "192.168.0.0/16",
+                "100.64.0.0/10",
+                "169.254.0.0/16",
+            ];
+            const V6_PRIVATE: &[&str] = &["fc00::/7", "fe80::/10"];
+
+            for z in &s.zones {
+                if !z.internet {
+                    continue;
+                }
+                f.section("rule", "");
+                f.option(
+                    "name",
+                    &format!("Allow-LAN-to-upstream-portal-{}-v4", z.name),
+                );
+                f.option("family", "ipv4");
+                f.option("src", &z.name);
+                f.option("dest", "wan");
+                f.option("proto", "tcp");
+                f.option("dest_port", "80 443");
+                for cidr in V4_PRIVATE {
+                    f.list("dest_ip", cidr);
+                }
+                f.option("target", "ACCEPT");
+
+                f.section("rule", "");
+                f.option(
+                    "name",
+                    &format!("Allow-LAN-to-upstream-portal-{}-v6", z.name),
+                );
+                f.option("family", "ipv6");
+                f.option("src", &z.name);
+                f.option("dest", "wan");
+                f.option("proto", "tcp");
+                f.option("dest_port", "80 443");
+                for cidr in V6_PRIVATE {
+                    f.list("dest_ip", cidr);
+                }
+                f.option("target", "ACCEPT");
+
+                f.section("rule", "");
+                f.option(
+                    "name",
+                    &format!("Reject-LAN-to-upstream-private-{}-v4", z.name),
+                );
+                f.option("family", "ipv4");
+                f.option("src", &z.name);
+                f.option("dest", "wan");
+                f.option("proto", "all");
+                for cidr in V4_PRIVATE {
+                    f.list("dest_ip", cidr);
+                }
+                f.option("target", "REJECT");
+
+                f.section("rule", "");
+                f.option(
+                    "name",
+                    &format!("Reject-LAN-to-upstream-private-{}-v6", z.name),
+                );
+                f.option("family", "ipv6");
+                f.option("src", &z.name);
+                f.option("dest", "wan");
+                f.option("proto", "all");
+                for cidr in V6_PRIVATE {
+                    f.list("dest_ip", cidr);
+                }
+                f.option("target", "REJECT");
+            }
+        }
+    }
+
+    f.into_bytes()
+}
+
+fn render_mwan3(it: &Intent, w: &Wire) -> Vec<u8> {
+    let mut f = UciFile::new();
+
+    f.section("globals", "globals");
+    f.option("mmx_mask", "0x3F00");
+
+    let mut ordered: Vec<(u32, usize, &Uplink)> = w
+        .uplinks
+        .iter()
+        .enumerate()
+        .map(|(idx, u)| (uplink_metric(u, idx), idx, u))
+        .collect();
+    ordered.sort_by_key(|&(metric, idx, _)| (metric, idx));
+
+    for &(_, _, u) in &ordered {
+        f.section("interface", &u.name);
+        f.option_bool("enabled", true);
+        f.option("family", "ipv4");
+        f.option("initial_state", "online");
+        f.option("track_method", "ping");
+        f.list("track_ip", "1.1.1.1");
+        f.list("track_ip", "9.9.9.9");
+        f.option("reliability", "1");
+        f.option("count", "1");
+        f.option("timeout", "2");
+        f.option("interval", "5");
+        f.option("down", "3");
+        f.option("up", "3");
+
+        let v6_name = uplink_v6_name(u);
+        f.section("interface", &v6_name);
+        f.option_bool("enabled", true);
+        f.option("family", "ipv6");
+        f.option("initial_state", "online");
+        f.option("track_method", "ping");
+        f.list("track_ip", "2606:4700:4700::1111");
+        f.list("track_ip", "2620:fe::fe");
+        f.option("reliability", "1");
+        f.option("count", "1");
+        f.option("timeout", "2");
+        f.option("interval", "5");
+        f.option("down", "3");
+        f.option("up", "3");
+    }
+
+    for &(metric, _, u) in &ordered {
+        let m_str = metric.to_string();
+        f.section("member", &format!("{}_m", u.name));
+        f.option("interface", &u.name);
+        f.option("metric", &m_str);
+        f.option("weight", "1");
+
+        let v6_name = uplink_v6_name(u);
+        f.section("member", &format!("{}_m", v6_name));
+        f.option("interface", &v6_name);
+        f.option("metric", &m_str);
+        f.option("weight", "1");
+    }
+
+    f.section("policy", "failover_v4");
+    for &(_, _, u) in &ordered {
+        f.list("use_member", &format!("{}_m", u.name));
+    }
+    f.option("last_resort", "default");
+
+    f.section("policy", "failover_v6");
+    for &(_, _, u) in &ordered {
+        f.list("use_member", &format!("{}_m", uplink_v6_name(u)));
+    }
+    f.option("last_resort", "default");
+
+    if it.tailscale.is_some() {
+        f.section("rule", "ts_bypass_udp");
+        f.option("dest_ip", "100.64.0.0/10");
+        f.option("proto", "udp");
+        f.option("use_policy", "default");
+
+        f.section("rule", "ts_bypass_tcp");
+        f.option("dest_ip", "100.64.0.0/10");
+        f.option("proto", "tcp");
+        f.option("use_policy", "default");
+    }
+
+    f.section("rule", "default_rule_v4");
+    f.option("dest_ip", "0.0.0.0/0");
+    f.option("family", "ipv4");
+    f.option("use_policy", "failover_v4");
+
+    f.section("rule", "default_rule_v6");
+    f.option("dest_ip", "::/0");
+    f.option("family", "ipv6");
+    f.option("use_policy", "failover_v6");
+
+    f.into_bytes()
+}
+
+fn render_sqm(w: &Wire) -> Vec<u8> {
+    let mut f = UciFile::new();
+
+    for u in &w.uplinks {
+        let Some(sqm) = &u.sqm else {
+            continue;
+        };
+        let iface = sqm.interface.as_deref().unwrap_or(&u.device);
+        f.section("queue", &u.name);
+        f.option_bool("enabled", true);
+        f.option("interface", iface);
+        f.option("download", &sqm.download_kbps.to_string());
+        f.option("upload", &sqm.upload_kbps.to_string());
+        f.option("qdisc", "cake");
+        f.option("script", "layer_cake.qos");
+        f.option("linklayer", "ethernet");
+        f.option("overhead", &sqm.overhead.unwrap_or(40).to_string());
+    }
+
+    f.into_bytes()
+}
+
+#[derive(Serialize)]
+struct TailscaleGatewayConfig {
+    advertise_routes: Vec<String>,
+    advertise_exit_node: bool,
+    ssh: bool,
+    accept_routes: bool,
+    policy_rule_pref: u32,
+    bypass_fwmark: &'static str,
+}
+
+fn render_tailscale_json(it: &Intent, ts: &TailscaleConfig, s: &Scope) -> Result<Vec<u8>> {
+    let mut advertise_routes = Vec::with_capacity(1 + s.vlans.len());
+    advertise_routes.push(ula_prefix(&it.site.site_id).to_string());
+    for v in &s.vlans {
+        if !v.ipv4_subnet.is_empty() {
+            advertise_routes.push(v.ipv4_subnet.clone());
+        } else {
+            advertise_routes.push(ipv4_subnet(&it.site.site_id, v.id));
+        }
+    }
+
+    let cfg = TailscaleGatewayConfig {
+        advertise_routes,
+        advertise_exit_node: ts.advertise_exit_node,
+        ssh: ts.ssh,
+        accept_routes: ts.accept_routes,
+        policy_rule_pref: 500,
+        bypass_fwmark: "0x80000/0xff0000",
+    };
+
+    let mut raw = serde_json::to_vec_pretty(&cfg)?;
+    raw.push(b'\n');
+    Ok(raw)
+}
+
+fn render_https_dns_proxy(dns: &DnsConfig) -> Vec<u8> {
+    let mut f = UciFile::new();
+
+    f.section("main", "config");
+    f.option_bool("force_dns", dns.force_intercept);
+    if dns.force_intercept {
+        f.list("force_dns_port", "53");
+        f.list("force_dns_port", "853");
+    }
+
+    for (i, url) in dns.doh_upstreams.iter().enumerate() {
+        f.section("https-dns-proxy", "");
+        f.option("resolver_url", url);
+        f.option("listen_addr", "127.0.0.1");
+        f.option("listen_port", &(5053 + i).to_string());
+        f.option("user", "nobody");
+        f.option("group", "nogroup");
     }
 
     f.into_bytes()
@@ -503,6 +993,10 @@ fn render_headwire(it: &Intent, w: &Wire, gen: i64, s: &Scope) -> Vec<u8> {
     f.option("adoption", adoption);
     if !w.wan_port.is_empty() {
         f.option("wan_port", &w.wan_port);
+    } else if !w.uplinks.is_empty() {
+        for u in &w.uplinks {
+            f.list("uplink", &u.name);
+        }
     }
 
     if !s.ports {
@@ -574,7 +1068,10 @@ fn ssid_on_band(s: &Ssid, band: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::intent::{PortProfile, Site, Ssid, Vlan, Wire, Zone};
+    use crate::intent::{
+        DnsConfig, PortProfile, Site, SitePeer, SqmConfig, Ssid, TailscaleConfig, Uplink,
+        UplinkKind, Vlan, Wire, Zone,
+    };
 
     fn test_intent() -> Intent {
         let mut ports = BTreeMap::new();
@@ -588,6 +1085,7 @@ mod tests {
                 mgmt_vlan: 99,
                 meshing: false,
                 adoption: String::new(),
+                dns: None,
             },
             vlans: vec![
                 Vlan {
@@ -642,9 +1140,11 @@ mod tests {
                 pubkey: "k1".to_string(),
                 name: "closet".to_string(),
                 wan_port: "eth1".to_string(),
+                uplinks: vec![],
                 meshing: None,
                 ports,
             }],
+            tailscale: None,
         }
     }
 
@@ -995,5 +1495,270 @@ mod tests {
             as_str(&files, "manifest.json").contains(r#""bootstrap/config/network""#),
             "manifest does not hash the bootstrap files (§9 drift)"
         );
+    }
+
+    #[test]
+    fn test_travel_router_multi_uplink_tailscale_doh() {
+        let it = Intent {
+            site: Site {
+                site_id: "travel-site".to_string(),
+                name: "travel".to_string(),
+                domain: "travel".to_string(),
+                country: "US".to_string(),
+                mgmt_vlan: 99,
+                meshing: false,
+                adoption: String::new(),
+                dns: Some(DnsConfig {
+                    doh_upstreams: vec![
+                        "https://dns.quad9.net/dns-query".to_string(),
+                        "https://cloudflare-dns.com/dns-query".to_string(),
+                    ],
+                    force_intercept: true,
+                }),
+            },
+            vlans: vec![Vlan {
+                id: 10,
+                name: "lan".to_string(),
+                ipv4_subnet: "10.77.0.0/24".to_string(),
+                no_dhcp: false,
+            }],
+            zones: vec![Zone {
+                name: "lan".to_string(),
+                vlans: vec![10],
+                internet: true,
+            }],
+            ssids: vec![Ssid {
+                name: "TravelNet".to_string(),
+                vlan: 10,
+                passphrase: "travel-secret-pass".to_string(),
+                security: "sae-mixed".to_string(),
+                bands: vec!["2g".to_string(), "5g".to_string()],
+                isolate: false,
+            }],
+            port_profiles: vec![],
+            wires: vec![Wire {
+                wire_id: "112233445566".to_string(),
+                pubkey: "k-travel".to_string(),
+                name: "travel-gw".to_string(),
+                wan_port: String::new(),
+                uplinks: vec![
+                    Uplink {
+                        name: "wan".to_string(),
+                        kind: UplinkKind::Ethernet,
+                        device: "eth0".to_string(),
+                        metric: None, // defaults to 20
+                        untrusted: true,
+                        ..Default::default()
+                    },
+                    Uplink {
+                        name: "wwan".to_string(),
+                        kind: UplinkKind::WifiSta,
+                        device: "5g".to_string(),
+                        metric: None, // defaults to 30
+                        untrusted: true,
+                        ssid: "upstream-wifi".to_string(),
+                        passphrase: "hotel-wifi-pass".to_string(),
+                        security: "sae-mixed".to_string(),
+                        ..Default::default()
+                    },
+                    Uplink {
+                        name: "usbwan".to_string(),
+                        kind: UplinkKind::Cellular,
+                        device: "/sys/devices/platform/usb0/1-1".to_string(),
+                        metric: None, // defaults to 40
+                        untrusted: false,
+                        sqm: Some(SqmConfig {
+                            download_kbps: 150_000,
+                            upload_kbps: 35_000,
+                            overhead: None, // defaults to 40
+                            interface: Some("wwan0".to_string()),
+                        }),
+                        ..Default::default()
+                    },
+                ],
+                meshing: None,
+                ports: BTreeMap::new(),
+            }],
+            tailscale: Some(TailscaleConfig {
+                tailnet_domain: "example.ts.net".to_string(),
+                advertise_exit_node: false,
+                ssh: true,
+                accept_routes: true,
+                peers: vec![SitePeer {
+                    name: "home".to_string(),
+                    ipv4_cidrs: vec!["10.42.0.0/16".to_string()],
+                    ipv6_cidrs: vec!["fd12:3456:789a::/48".to_string()],
+                    dns_domains: vec!["home".to_string()],
+                    dns_servers: vec!["10.42.0.1".to_string()],
+                    allowed_zones: vec!["lan".to_string()],
+                }],
+            }),
+        };
+
+        let dev = test_device();
+        let files_a = render(&it, &it.wires[0], &dev, 3).unwrap();
+        let files_b = render(&it, &it.wires[0], &dev, 3).unwrap();
+        assert_eq!(
+            files_a, files_b,
+            "travel router render is not deterministic"
+        );
+
+        for expected in [
+            "config/network",
+            "config/wireless",
+            "gateway/dhcp",
+            "gateway/firewall",
+            "gateway/mwan3",
+            "gateway/sqm",
+            "gateway/tailscale.json",
+            "gateway/https-dns-proxy",
+            "manifest.json",
+        ] {
+            assert!(files_a.contains_key(expected), "missing {}", expected);
+        }
+
+        // config/network: 3 uplinks with ordered metrics + tailscale interface
+        let net = as_str(&files_a, "config/network");
+        assert!(net.contains("config interface 'wan'"));
+        assert!(net.contains("option metric '20'"));
+        assert!(net.contains("config interface 'wwan'"));
+        assert!(net.contains("option metric '30'"));
+        assert!(net.contains("config interface 'usbwan'"));
+        assert!(net.contains("option proto 'modemmanager'"));
+        assert!(net.contains("option iptype 'ipv4v6'"));
+        assert!(net.contains("option mtu '1280'"));
+        assert!(net.contains("option metric '40'"));
+        assert!(net.contains("config interface 'tailscale'"));
+        assert!(net.contains("option device 'tailscale0'"));
+
+        // bootstrap/config/network must not carry tailscale interface
+        assert!(!as_str(&files_a, "bootstrap/config/network").contains("'tailscale'"));
+
+        // config/wireless: STA vif on 5g radio (radio1)
+        let wifi = as_str(&files_a, "config/wireless");
+        assert!(wifi.contains("config wifi-iface 'sta_wwan'"));
+        assert!(wifi.contains("option device 'radio1'"));
+        assert!(wifi.contains("option mode 'sta'"));
+        assert!(wifi.contains("option network 'wwan'"));
+        assert!(wifi.contains("option ssid 'upstream-wifi'"));
+
+        // gateway/mwan3: ordered failover + Tailscale bypass
+        let mwan3 = as_str(&files_a, "gateway/mwan3");
+        assert!(mwan3.contains("config policy 'failover_v4'"));
+        assert!(mwan3.contains("config policy 'failover_v6'"));
+        let pos_wan = mwan3.find("list use_member 'wan_m'").unwrap();
+        let pos_wwan = mwan3.find("list use_member 'wwan_m'").unwrap();
+        let pos_usb = mwan3.find("list use_member 'usbwan_m'").unwrap();
+        assert!(pos_wan < pos_wwan && pos_wwan < pos_usb);
+        assert!(mwan3.contains("config rule 'ts_bypass_udp'"));
+        assert!(mwan3.contains("config rule 'ts_bypass_tcp'"));
+        assert!(mwan3.contains("option dest_ip '100.64.0.0/10'"));
+
+        // gateway/sqm: CAKE on wwan0
+        let sqm = as_str(&files_a, "gateway/sqm");
+        assert!(sqm.contains("config queue 'usbwan'"));
+        assert!(sqm.contains("option interface 'wwan0'"));
+        assert!(sqm.contains("option download '150000'"));
+        assert!(sqm.contains("option upload '35000'"));
+        assert!(sqm.contains("option qdisc 'cake'"));
+        assert!(sqm.contains("option script 'layer_cake.qos'"));
+        assert!(sqm.contains("option overhead '40'"));
+
+        // gateway/firewall: wan networks, tailscale zone, leak prevention before portal/private rules
+        let fw = as_str(&files_a, "gateway/firewall");
+        assert!(fw.contains("list network 'wan'"));
+        assert!(fw.contains("list network 'wan6'"));
+        assert!(fw.contains("list network 'wwan'"));
+        assert!(fw.contains("list network 'wwan6'"));
+        assert!(fw.contains("list network 'usbwan'"));
+        assert!(fw.contains("list network 'usbwan_6'"));
+        assert!(fw.contains("option name 'tailscale'"));
+        assert!(fw.contains("option masq6 '1'"));
+        assert!(fw.contains("option dest 'tailscale'"));
+        assert!(fw.contains("option src 'tailscale'"));
+
+        let pos_leak_v4 = fw.find("Reject-LAN-to-sites-via-upstream-lan-v4").unwrap();
+        let pos_leak_v6 = fw.find("Reject-LAN-to-sites-via-upstream-lan-v6").unwrap();
+        let pos_portal_v4 = fw.find("Allow-LAN-to-upstream-portal-lan-v4").unwrap();
+        let pos_private_v4 = fw.find("Reject-LAN-to-upstream-private-lan-v4").unwrap();
+        assert!(pos_leak_v4 < pos_portal_v4);
+        assert!(pos_leak_v6 < pos_portal_v4);
+        assert!(pos_portal_v4 < pos_private_v4);
+        assert!(fw.contains("list dest_ip '10.42.0.0/16'"));
+        assert!(fw.contains("list dest_ip 'fd12:3456:789a::/48'"));
+        assert!(fw.contains("option dest_port '80 443'"));
+        assert!(fw.contains("list dest_ip '192.168.0.0/16'"));
+        assert!(fw.contains("list dest_ip 'fc00::/7'"));
+
+        // gateway/tailscale.json
+        let ts_json: serde_json::Value =
+            serde_json::from_slice(files_a.get("gateway/tailscale.json").unwrap()).unwrap();
+        let routes = ts_json["advertise_routes"].as_array().unwrap();
+        assert_eq!(routes.len(), 2);
+        assert_eq!(
+            routes[0].as_str().unwrap(),
+            ula_prefix("travel-site").to_string()
+        );
+        assert_eq!(routes[1].as_str().unwrap(), "10.77.0.0/24");
+        assert_eq!(ts_json["ssh"], true);
+        assert_eq!(ts_json["accept_routes"], true);
+        assert_eq!(ts_json["policy_rule_pref"], 500);
+        assert_eq!(ts_json["bypass_fwmark"], "0x80000/0xff0000");
+
+        // gateway/dhcp: split-DNS + DoH forwarding
+        let dhcp = as_str(&files_a, "gateway/dhcp");
+        assert!(dhcp.contains("list server '/example.ts.net/100.100.100.100'"));
+        assert!(dhcp.contains("list server '/home/10.42.0.1'"));
+        assert!(dhcp.contains("option noresolv '1'"));
+        assert!(dhcp.contains("list server '127.0.0.1#5053'"));
+        assert!(dhcp.contains("list server '127.0.0.1#5054'"));
+
+        // gateway/https-dns-proxy
+        let hdp = as_str(&files_a, "gateway/https-dns-proxy");
+        assert!(hdp.contains("option force_dns '1'"));
+        assert!(hdp.contains("list force_dns_port '53'"));
+        assert!(hdp.contains("list force_dns_port '853'"));
+        assert!(hdp.contains("option resolver_url 'https://dns.quad9.net/dns-query'"));
+        assert!(hdp.contains("option listen_port '5053'"));
+        assert!(hdp.contains("option resolver_url 'https://cloudflare-dns.com/dns-query'"));
+        assert!(hdp.contains("option listen_port '5054'"));
+
+        // manifest hashes all new files
+        let manifest = as_str(&files_a, "manifest.json");
+        for path in [
+            "gateway/mwan3",
+            "gateway/sqm",
+            "gateway/tailscale.json",
+            "gateway/https-dns-proxy",
+        ] {
+            assert!(manifest.contains(path), "manifest missing {}", path);
+        }
+    }
+
+    #[test]
+    fn test_pppoe_single_uplink_render() {
+        let mut it = test_intent();
+        it.wires[0].wan_port.clear();
+        it.wires[0].uplinks = vec![Uplink {
+            name: "wan".to_string(),
+            kind: UplinkKind::Pppoe,
+            device: "eth0".to_string(),
+            username: "user@isp.example".to_string(),
+            password: "isp-password".to_string(),
+            mtu: Some(1492),
+            ..Default::default()
+        }];
+
+        let files = render(&it, &it.wires[0], &test_device(), 2).unwrap();
+        assert!(
+            !files.contains_key("gateway/mwan3"),
+            "single uplink should not emit mwan3"
+        );
+        let net = as_str(&files, "config/network");
+        assert!(net.contains("option proto 'pppoe'"));
+        assert!(net.contains("option username 'user@isp.example'"));
+        assert!(net.contains("option password 'isp-password'"));
+        assert!(net.contains("option mtu '1492'"));
+        assert!(net.contains("option reqprefix '56'"));
     }
 }
