@@ -627,6 +627,7 @@ async function handleBuildStart(request: Request, env: Env): Promise<Response> {
     repositories: {
       headwires: `https://headwires.net/feed/${device.arch}/packages.adb`,
     },
+    repositories_mode: "append",
     repository_keys: [pubKey],
   };
 
