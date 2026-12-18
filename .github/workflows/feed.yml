@@ -69,12 +69,15 @@ jobs:
           if-no-files-found: error
 
       - name: Upload feed to headwires.net (${{ matrix.arch }})
-        if: ${{ secrets.FEED_UPLOAD_TOKEN != '' }}
         env:
           ARCH: ${{ matrix.arch }}
           FEED_UPLOAD_TOKEN: ${{ secrets.FEED_UPLOAD_TOKEN }}
         run: |
           set -euo pipefail
+          if [ -z "${FEED_UPLOAD_TOKEN:-}" ]; then
+            echo "FEED_UPLOAD_TOKEN is not set; skipping upload."
+            exit 0
+          fi
           shopt -s nullglob
           feed_dir="dist/feed/${ARCH}"
 
