@@ -34,6 +34,36 @@ const HEADWIRES_PACKAGES = [
   "headwire-base",
 ];
 
+const FEATURE_PACKAGES: Record<string, readonly string[]> = {
+  tailscale: ["tailscale"],
+  multiwan: [
+    "mwan3",
+    "modemmanager",
+    "kmod-usb-net-cdc-mbim",
+    "kmod-usb-serial-option",
+    "sqm-scripts",
+  ],
+  doh: ["https-dns-proxy"],
+};
+
+function normalizeFeatures(input: unknown): string[] {
+  if (!Array.isArray(input)) return [];
+  const seen = new Set<string>();
+  for (const item of input) {
+    if (typeof item !== "string") continue;
+    const key = item.trim();
+    if (Object.prototype.hasOwnProperty.call(FEATURE_PACKAGES, key)) {
+      seen.add(key);
+    }
+  }
+  return Array.from(seen).sort();
+}
+
+function parseFeaturesParam(param: string | null): string[] {
+  if (!param) return [];
+  return normalizeFeatures(param.split(","));
+}
+
 interface OverviewTitle {
   vendor?: string;
   model?: string;
@@ -99,13 +129,14 @@ interface CachedBuildMeta {
   size: number;
   stock_openwrt_url: string;
   built_at: string;
+  features?: string[];
 }
 
 const FEED_PATH_RE = /^\/feed\/(aarch64|armv7|x86_64)\/([A-Za-z0-9._-]+)$/;
 const MAX_FEED_UPLOAD_BYTES = 20 * 1024 * 1024;
 const BUILD_POLL_RE = /^\/api\/build\/([0-9a-f]{16,64})$/;
 const DOWNLOAD_PATH_RE =
-  /^\/downloads\/([A-Za-z0-9._-]{1,32})\/([A-Za-z0-9_-]{1,64})\/([A-Za-z0-9_-]{1,64})\/([A-Za-z0-9._-]{1,128})\/([A-Za-z0-9._-]{1,200})$/;
+  /^\/downloads\/([A-Za-z0-9._-]{1,32})\/([A-Za-z0-9_-]{1,64})\/([A-Za-z0-9_-]{1,64})\/([A-Za-z0-9._-]{1,128}(?:--[a-z0-9-]+)?)\/([A-Za-z0-9._-]{1,200})$/;
 
 function getAsuBase(env: Env): string {
   return (env.ASU_BASE || DEFAULT_ASU_BASE).replace(/\/+$/, "");
@@ -471,12 +502,24 @@ async function sha256Hex(buf: ArrayBuffer): Promise<string> {
   return hex;
 }
 
-function buildCacheKeys(target: string, profile: string): {
+function profileWithFeatures(profile: string, features: string[]): string {
+  if (features.length === 0) return profile;
+  return `${profile}--${features.join("-")}`;
+}
+
+function buildCacheKeys(
+  target: string,
+  profile: string,
+  features: string[],
+): {
+  profileSegment: string;
   binKey: string;
   metaKey: string;
 } {
-  const prefix = `images/${OPENWRT_RELEASE}/${target}/${profile}`;
+  const profileSegment = profileWithFeatures(profile, features);
+  const prefix = `images/${OPENWRT_RELEASE}/${target}/${profileSegment}`;
   return {
+    profileSegment,
     binKey: `${prefix}/sysupgrade.bin`,
     metaKey: `${prefix}/sysupgrade.json`,
   };
@@ -486,6 +529,7 @@ async function ingestAsuBuild(
   env: Env,
   target: string,
   profile: string,
+  features: string[],
   asuJson: AsuBuildResponse,
 ): Promise<CachedBuildMeta> {
   if (!asuJson.bin_dir || !Array.isArray(asuJson.images)) {
@@ -518,14 +562,15 @@ async function ingestAsuBuild(
     );
   }
 
-  const { binKey, metaKey } = buildCacheKeys(target, profile);
+  const { profileSegment, binKey, metaKey } = buildCacheKeys(target, profile, features);
   const meta: CachedBuildMeta = {
-    download_url: `/downloads/${OPENWRT_RELEASE}/${target}/${profile}/${img.name}`,
+    download_url: `/downloads/${OPENWRT_RELEASE}/${target}/${profileSegment}/${img.name}`,
     filename: img.name,
     sha256: actualSha256,
     size: buf.byteLength,
     stock_openwrt_url: `${DOWNLOADS_BASE}/targets/${target}/`,
     built_at: new Date().toISOString(),
+    features,
   };
 
   await Promise.all([
@@ -548,9 +593,13 @@ async function handleBuildStart(request: Request, env: Env): Promise<Response> {
     });
   }
 
-  let body: { target?: unknown; profile?: unknown };
+  let body: { target?: unknown; profile?: unknown; features?: unknown };
   try {
-    body = (await request.json()) as { target?: unknown; profile?: unknown };
+    body = (await request.json()) as {
+      target?: unknown;
+      profile?: unknown;
+      features?: unknown;
+    };
   } catch {
     return jsonResponse({ error: "Invalid JSON request body" }, 400);
   }
@@ -560,6 +609,7 @@ async function handleBuildStart(request: Request, env: Env): Promise<Response> {
   if (!target || !profile) {
     return jsonResponse({ error: "Both target and profile are required" }, 400);
   }
+  const features = normalizeFeatures(body.features);
 
   let catalog: CatalogCache;
   try {
@@ -579,7 +629,7 @@ async function handleBuildStart(request: Request, env: Env): Promise<Response> {
     );
   }
 
-  const { metaKey } = buildCacheKeys(target, profile);
+  const { metaKey } = buildCacheKeys(target, profile, features);
   const cachedMetaObj = await env.IMAGES.get(metaKey);
   if (cachedMetaObj) {
     try {
@@ -588,6 +638,7 @@ async function handleBuildStart(request: Request, env: Env): Promise<Response> {
         status: "ready",
         cached: true,
         ...cachedMeta,
+        features,
       });
     } catch {
       // Ignore corrupt cache metadata and rebuild.
@@ -618,12 +669,17 @@ async function handleBuildStart(request: Request, env: Env): Promise<Response> {
     );
   }
 
+  const packages = [
+    ...HEADWIRES_PACKAGES,
+    ...features.flatMap((f) => FEATURE_PACKAGES[f] ?? []),
+  ];
+
   const asuPayload = {
     version: OPENWRT_RELEASE,
     target,
     profile,
     diff_packages: true,
-    packages: HEADWIRES_PACKAGES,
+    packages,
     repositories: {
       headwires: `https://headwires.net/feed/${device.arch}/packages.adb`,
     },
@@ -661,6 +717,7 @@ async function handleBuildStart(request: Request, env: Env): Promise<Response> {
         request_hash: asuJson.request_hash ?? "",
         target,
         profile,
+        features,
         detail: asuJson.detail ?? "Queued on OpenWrt Attended Sysupgrade",
       },
       202,
@@ -669,11 +726,12 @@ async function handleBuildStart(request: Request, env: Env): Promise<Response> {
 
   if (asuResp.status === 200) {
     try {
-      const meta = await ingestAsuBuild(env, target, profile, asuJson);
+      const meta = await ingestAsuBuild(env, target, profile, features, asuJson);
       return jsonResponse({
         status: "ready",
         cached: false,
         ...meta,
+        features,
       });
     } catch (err) {
       const message = err instanceof Error ? err.message : "Failed to ingest built image";
@@ -709,6 +767,7 @@ async function handleBuildPoll(
   if (!target || !profile) {
     return jsonResponse({ error: "Query parameters target and profile are required" }, 400);
   }
+  const features = parseFeaturesParam(url.searchParams.get("features"));
 
   let catalog: CatalogCache;
   try {
@@ -728,7 +787,7 @@ async function handleBuildPoll(
     );
   }
 
-  const { metaKey } = buildCacheKeys(target, profile);
+  const { metaKey } = buildCacheKeys(target, profile, features);
   const cachedMetaObj = await env.IMAGES.get(metaKey);
   if (cachedMetaObj) {
     try {
@@ -737,6 +796,7 @@ async function handleBuildPoll(
         status: "ready",
         cached: true,
         ...cachedMeta,
+        features,
       });
     } catch {
       // Ignore corrupt cache metadata and poll ASU.
@@ -768,6 +828,7 @@ async function handleBuildPoll(
         request_hash: hash,
         target,
         profile,
+        features,
         detail: asuJson.detail ?? "Building image on OpenWrt ASU…",
       },
       202,
@@ -776,11 +837,12 @@ async function handleBuildPoll(
 
   if (asuResp.status === 200) {
     try {
-      const meta = await ingestAsuBuild(env, target, profile, asuJson);
+      const meta = await ingestAsuBuild(env, target, profile, features, asuJson);
       return jsonResponse({
         status: "ready",
         cached: false,
         ...meta,
+        features,
       });
     } catch (err) {
       const message = err instanceof Error ? err.message : "Failed to ingest built image";

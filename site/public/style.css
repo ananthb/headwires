@@ -198,8 +198,49 @@ a {
   border-bottom-color: var(--line-2);
 }
 
+.feature-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.55rem 1.4rem;
+  margin-top: 1.15rem;
+}
+
+.feature-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  padding: 0;
+  background: transparent;
+  border: 0;
+  border-radius: 0;
+  font-size: 0.8125rem;
+  color: var(--muted);
+  cursor: pointer;
+  transition: color 120ms ease;
+}
+
+.feature-toggle:hover,
+.feature-toggle.active {
+  color: var(--fg);
+}
+
+.feature-check {
+  font-size: 0.75rem;
+  color: var(--muted);
+  transition: color 120ms ease;
+}
+
+.feature-toggle:hover .feature-check {
+  color: var(--fg);
+}
+
+.feature-toggle.active .feature-check {
+  color: var(--accent);
+}
+
 .build-actions {
-  margin-top: 1.25rem;
+  margin-top: 1.15rem;
 }
 
 .action-btn {

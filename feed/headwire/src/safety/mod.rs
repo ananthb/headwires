@@ -167,6 +167,10 @@ impl SafetyState {
             return STATUS_UNKNOWN_ERROR;
         }
 
+        if let Err(e) = crate::tailscale::reconcile(&self.paths) {
+            eprintln!("headwire: tailscale reconcile: {e}");
+        }
+
         STATUS_OK
     }
 

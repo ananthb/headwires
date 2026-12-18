@@ -32,6 +32,8 @@ pub struct Paths {
     pub sysupgrade_bin: PathBuf,
     pub board_name: PathBuf,
     pub tar_bin: PathBuf,
+    pub tailscale_bin: PathBuf,
+    pub ip_bin: PathBuf,
     pub ubus_sock: PathBuf,
 }
 
@@ -66,6 +68,16 @@ impl Paths {
             sysupgrade_bin: join("/sbin/sysupgrade"),
             board_name: join("/tmp/sysinfo/board_name"),
             tar_bin: join("/bin/tar"),
+            tailscale_bin: if p.is_empty() {
+                PathBuf::from("tailscale")
+            } else {
+                join("/usr/bin/tailscale")
+            },
+            ip_bin: if p.is_empty() {
+                PathBuf::from("ip")
+            } else {
+                join("/sbin/ip")
+            },
             ubus_sock: join("/var/run/ubus/ubus.sock"),
         }
     }

@@ -11,6 +11,7 @@
 
 mod agent;
 mod safety;
+mod tailscale;
 mod upgrade;
 
 use std::path::PathBuf;
@@ -213,6 +214,9 @@ fn main() -> ExitCode {
     // In unified mode, spawn the management transport supervisor thread after
     // safety boot_sequence() has completed.
     if opts.mode == Mode::Unified {
+        if let Err(e) = tailscale::reconcile(&paths) {
+            eprintln!("headwire: tailscale reconcile: {e}");
+        }
         let allow_missing_seed = opts.seed_path.is_none();
         let agent_opts = AgentOpts {
             state_dir,

@@ -11,6 +11,7 @@ import Http
 import Json.Decode as Decode exposing (Decoder)
 import Json.Encode as Encode
 import Process
+import Set exposing (Set)
 import Task
 import Time
 import Url
@@ -56,6 +57,20 @@ copiedResetMs =
 arches : List String
 arches =
     [ "aarch64", "armv7", "x86_64" ]
+
+
+type alias FeatureOption =
+    { id : String
+    , label : String
+    }
+
+
+featureOptions : List FeatureOption
+featureOptions =
+    [ { id = "tailscale", label = "Tailscale" }
+    , { id = "multiwan", label = "Multi-WAN / 5G" }
+    , { id = "doh", label = "DoH DNS" }
+    ]
 
 
 
@@ -123,6 +138,7 @@ type alias Model =
     , visibleCount : Int
     , selected : Maybe Device
     , pendingDevice : Maybe DeviceKey
+    , features : Set String
     , buildState : BuildState
     , copied : Bool
     }
@@ -141,6 +157,7 @@ init _ url key =
       , visibleCount = pageSize
       , selected = Nothing
       , pendingDevice = parsed.deviceKey
+      , features = Set.empty
       , buildState = Idle
       , copied = False
       }
@@ -159,8 +176,9 @@ type Msg
     | ShowMore
     | DeviceSelected Device
     | ClearSelection
+    | ToggleFeature String
     | StartBuild
-    | GotBuildResponse DeviceKey (Result String BuildResponse)
+    | GotBuildResponse DeviceKey (List String) (Result String BuildResponse)
     | PollBuild Time.Posix
     | CopySha256 String
     | ResetCopied Time.Posix
@@ -469,6 +487,23 @@ update msg model =
             , Nav.pushUrl model.key (toUrl nextModel)
             )
 
+        ToggleFeature featureId ->
+            let
+                nextFeatures =
+                    if Set.member featureId model.features then
+                        Set.remove featureId model.features
+
+                    else
+                        Set.insert featureId model.features
+            in
+            ( { model
+                | features = nextFeatures
+                , buildState = Idle
+                , copied = False
+              }
+            , Cmd.none
+            )
+
         StartBuild ->
             case model.selected of
                 Nothing ->
@@ -476,23 +511,31 @@ update msg model =
 
                 Just device ->
                     ( { model | buildState = Requesting, copied = False }
-                    , startBuild device
+                    , startBuild device (Set.toList model.features)
                     )
 
-        GotBuildResponse key result ->
-            if not (isSelectedKey key model.selected) then
+        GotBuildResponse key reqFeatures result ->
+            if not (isSelectedKey key model.selected) || reqFeatures /= Set.toList model.features then
                 ( model, Cmd.none )
 
             else
-                case result of
-                    Ok (BuildReady buildResult) ->
-                        ( { model | buildState = Ready buildResult }, Cmd.none )
+                case model.buildState of
+                    Idle ->
+                        ( model, Cmd.none )
 
-                    Ok (BuildBuilding info) ->
-                        ( { model | buildState = Building info }, Cmd.none )
+                    Ready _ ->
+                        ( model, Cmd.none )
 
-                    Err err ->
-                        ( { model | buildState = BuildFailed err }, Cmd.none )
+                    _ ->
+                        case result of
+                            Ok (BuildReady buildResult) ->
+                                ( { model | buildState = Ready buildResult }, Cmd.none )
+
+                            Ok (BuildBuilding info) ->
+                                ( { model | buildState = Building info }, Cmd.none )
+
+                            Err err ->
+                                ( { model | buildState = BuildFailed err }, Cmd.none )
 
         PollBuild _ ->
             case ( model.selected, model.buildState ) of
@@ -501,7 +544,7 @@ update msg model =
                         ( model, Cmd.none )
 
                     else
-                        ( model, pollBuild device requestHash )
+                        ( model, pollBuild device (Set.toList model.features) requestHash )
 
                 _ ->
                     ( model, Cmd.none )
@@ -670,8 +713,8 @@ fetchCatalog =
         }
 
 
-startBuild : Device -> Cmd Msg
-startBuild device =
+startBuild : Device -> List String -> Cmd Msg
+startBuild device features =
     Http.post
         { url = "/api/build"
         , body =
@@ -679,15 +722,23 @@ startBuild device =
                 (Encode.object
                     [ ( "target", Encode.string device.target )
                     , ( "profile", Encode.string device.id )
+                    , ( "features", Encode.list Encode.string features )
                     ]
                 )
-        , expect = expectJsonWithError (GotBuildResponse (deviceKey device)) buildResponseDecoder
+        , expect = expectJsonWithError (GotBuildResponse (deviceKey device) features) buildResponseDecoder
         }
 
 
-pollBuild : Device -> String -> Cmd Msg
-pollBuild device hash =
+pollBuild : Device -> List String -> String -> Cmd Msg
+pollBuild device features hash =
     let
+        featuresQuery =
+            if List.isEmpty features then
+                ""
+
+            else
+                "&features=" ++ encodeQueryParam (String.join "," features)
+
         url =
             "/api/build/"
                 ++ hash
@@ -695,10 +746,11 @@ pollBuild device hash =
                 ++ encodeQueryParam device.target
                 ++ "&profile="
                 ++ encodeQueryParam device.id
+                ++ featuresQuery
     in
     Http.get
         { url = url
-        , expect = expectJsonWithError (GotBuildResponse (deviceKey device)) buildResponseDecoder
+        , expect = expectJsonWithError (GotBuildResponse (deviceKey device) features) buildResponseDecoder
         }
 
 
@@ -1023,8 +1075,54 @@ viewSelectedBar model =
                             [ text "Close" ]
                         ]
                     ]
+                , viewFeatureToggles model.features
                 , viewBuildArea model.buildState model.copied
                 ]
+
+
+viewFeatureToggles : Set String -> Html Msg
+viewFeatureToggles activeFeatures =
+    div
+        [ class "feature-row"
+        , attribute "role" "group"
+        , attribute "aria-label" "Optional appliance features"
+        ]
+        (List.map (viewFeatureToggle activeFeatures) featureOptions)
+
+
+viewFeatureToggle : Set String -> FeatureOption -> Html Msg
+viewFeatureToggle activeFeatures option =
+    let
+        isEnabled =
+            Set.member option.id activeFeatures
+    in
+    button
+        [ type_ "button"
+        , classList
+            [ ( "feature-toggle", True )
+            , ( "active", isEnabled )
+            ]
+        , attribute "role" "checkbox"
+        , attribute "aria-checked"
+            (if isEnabled then
+                "true"
+
+             else
+                "false"
+            )
+        , onClick (ToggleFeature option.id)
+        ]
+        [ span [ class "feature-check mono" ]
+            [ text
+                (if isEnabled then
+                    "[x]"
+
+                 else
+                    "[ ]"
+                )
+            ]
+        , span [ class "feature-label" ] [ text option.label ]
+        ]
 
 
 viewBuildArea : BuildState -> Bool -> Html Msg
