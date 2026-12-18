@@ -138,7 +138,7 @@ a {
 
 .selected-bar {
   margin-top: 2rem;
-  padding: 1.5rem 0;
+  padding: 1.5rem 0 0;
   border-top: 1px solid var(--line-2);
   border-bottom: 1px solid var(--line-2);
 }
@@ -148,6 +148,7 @@ a {
   align-items: flex-start;
   justify-content: space-between;
   gap: 1.25rem;
+  padding-bottom: 1.15rem;
 }
 
 .selected-title {
@@ -198,12 +199,36 @@ a {
   border-bottom-color: var(--line-2);
 }
 
+.detail-rows {
+  display: block;
+}
+
+.detail-row {
+  display: grid;
+  grid-template-columns: 5.5rem minmax(0, 1fr);
+  gap: 0.45rem 1.25rem;
+  align-items: baseline;
+  padding: 0.85rem 0;
+  border-top: 1px solid var(--line);
+}
+
+.detail-key {
+  font-size: 0.75rem;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  flex-shrink: 0;
+}
+
+.detail-val {
+  min-width: 0;
+}
+
 .feature-row {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 0.55rem 1.4rem;
-  margin-top: 1.15rem;
+  gap: 0.5rem 1.35rem;
 }
 
 .feature-toggle {
@@ -239,8 +264,102 @@ a {
   color: var(--accent);
 }
 
-.build-actions {
-  margin-top: 1.15rem;
+.cached-variants {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.35rem 0.6rem;
+}
+
+.cached-variant-link {
+  padding: 0 0 0.1rem;
+  background: transparent;
+  border: 0;
+  border-bottom: 1px solid transparent;
+  border-radius: 0;
+  font-size: 0.8125rem;
+  color: var(--muted);
+  cursor: pointer;
+  transition: color 120ms ease, border-color 120ms ease;
+}
+
+.cached-variant-link:hover {
+  color: var(--fg);
+  border-bottom-color: var(--line-2);
+}
+
+.cached-variant-link.active {
+  color: var(--fg);
+  border-bottom-color: var(--accent);
+}
+
+.cached-sep {
+  font-size: 0.75rem;
+  color: var(--line-2);
+  user-select: none;
+}
+
+/* Hairline loading indicator */
+
+.loading-line {
+  position: relative;
+  width: 100%;
+  height: 1px;
+  background: var(--line);
+  overflow: hidden;
+}
+
+.loading-line::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 32%;
+  height: 100%;
+  background: linear-gradient(90deg, transparent, var(--accent), transparent);
+  animation: loading-slide 1.2s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+@keyframes loading-slide {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(412%);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .loading-line::after {
+    animation: none;
+    width: 100%;
+    opacity: 0.45;
+  }
+}
+
+.loading-block {
+  display: flex;
+  flex-direction: column;
+  gap: 0.55rem;
+}
+
+.loading-label {
+  font-size: 0.8125rem;
+  color: var(--muted);
+}
+
+.status-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.5rem 1rem;
+}
+
+.elapsed-text {
+  font-size: 0.75rem;
+  color: var(--muted);
+  white-space: nowrap;
 }
 
 .action-btn {
@@ -266,7 +385,13 @@ a {
 }
 
 .build-error-wrap {
-  margin-top: 1rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.85rem;
+}
+
+.build-retry {
+  display: block;
 }
 
 .error-text {
@@ -275,15 +400,11 @@ a {
   color: var(--danger);
 }
 
-.build-ready {
-  margin-top: 1.25rem;
-}
-
 .download-row {
   display: flex;
   flex-wrap: wrap;
   align-items: baseline;
-  gap: 0.85rem;
+  gap: 0.35rem 0.85rem;
 }
 
 .download-link {
@@ -301,26 +422,22 @@ a {
   border-bottom-color: var(--fg);
 }
 
-.download-size {
-  font-size: 0.8125rem;
+.download-meta {
+  font-size: 0.75rem;
   color: var(--muted);
   white-space: nowrap;
+}
+
+.cached-tag {
+  color: var(--fg);
 }
 
 .sha-row {
   display: flex;
   flex-wrap: wrap;
   align-items: baseline;
-  gap: 0.75rem;
-  margin-top: 0.85rem;
+  gap: 0.4rem 0.75rem;
   font-size: 0.75rem;
-}
-
-.sha-label {
-  color: var(--muted);
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
-  flex-shrink: 0;
 }
 
 .sha-value {
@@ -344,6 +461,18 @@ a {
 .copy-link:hover {
   color: var(--fg);
   border-bottom-color: var(--fg);
+}
+
+.catalog-loading {
+  margin-top: 1.75rem;
+}
+
+.catalog-loading .list-status {
+  margin: 0.9rem 0 2rem;
+}
+
+.list-error {
+  margin: 1.75rem 0;
 }
 
 /* Device list */
@@ -507,6 +636,11 @@ a {
   .selected-top {
     flex-direction: column;
     gap: 0.75rem;
+  }
+
+  .detail-row {
+    grid-template-columns: 1fr;
+    gap: 0.35rem;
   }
 
   .device-row {

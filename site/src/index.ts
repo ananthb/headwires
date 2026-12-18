@@ -860,6 +860,137 @@ async function handleBuildPoll(
   );
 }
 
+function parseFeaturesFromSegment(segment: string, profile: string): string[] {
+  if (segment === profile) return [];
+  const prefix = `${profile}--`;
+  if (!segment.startsWith(prefix)) return [];
+  return normalizeFeatures(segment.slice(prefix.length).split("-"));
+}
+
+async function handleCachedBuilds(
+  request: Request,
+  env: Env,
+  url: URL,
+): Promise<Response> {
+  if (request.method !== "GET") {
+    return new Response("Method Not Allowed", {
+      status: 405,
+      headers: { Allow: "GET" },
+    });
+  }
+
+  const target = (url.searchParams.get("target") ?? "").trim();
+  const profile = (url.searchParams.get("profile") ?? "").trim();
+  if (!target || !profile) {
+    return jsonResponse(
+      { error: "Query parameters target and profile are required" },
+      400,
+    );
+  }
+
+  let catalog: CatalogCache;
+  try {
+    catalog = await loadCatalog(env);
+  } catch (err) {
+    const message =
+      err instanceof Error ? err.message : "Failed to load device catalog";
+    return jsonResponse({ error: message }, 502);
+  }
+
+  const device = catalog.devices.find(
+    (d) => d.target === target && d.id === profile,
+  );
+  if (!device) {
+    return jsonResponse(
+      {
+        error: `Unsupported device ${target}/${profile} for OpenWrt ${OPENWRT_RELEASE}`,
+      },
+      400,
+    );
+  }
+
+  const basePrefix = `images/${OPENWRT_RELEASE}/${target}/`;
+  const listPrefix = `${basePrefix}${profile}`;
+  const matching: Array<{ key: string; segment: string }> = [];
+
+  let cursor: string | undefined;
+  do {
+    const listed = await env.IMAGES.list({ prefix: listPrefix, cursor });
+    for (const obj of listed.objects) {
+      if (!obj.key.startsWith(basePrefix) || !obj.key.endsWith("/sysupgrade.json")) {
+        continue;
+      }
+      const segment = obj.key.slice(
+        basePrefix.length,
+        obj.key.length - "/sysupgrade.json".length,
+      );
+      if (segment.includes("/")) continue;
+      if (segment !== profile && !segment.startsWith(`${profile}--`)) {
+        continue;
+      }
+      matching.push({ key: obj.key, segment });
+    }
+    cursor = listed.truncated ? listed.cursor : undefined;
+  } while (cursor);
+
+  const entries = await Promise.all(
+    matching.map(async ({ key, segment }) => {
+      const obj = await env.IMAGES.get(key);
+      if (!obj) return null;
+      try {
+        const meta = (await obj.json()) as CachedBuildMeta;
+        if (
+          !meta ||
+          typeof meta.download_url !== "string" ||
+          typeof meta.filename !== "string" ||
+          typeof meta.sha256 !== "string" ||
+          typeof meta.size !== "number"
+        ) {
+          return null;
+        }
+        const features = Array.isArray(meta.features)
+          ? normalizeFeatures(meta.features)
+          : parseFeaturesFromSegment(segment, profile);
+        return {
+          features,
+          download_url: meta.download_url,
+          filename: meta.filename,
+          sha256: meta.sha256,
+          size: meta.size,
+          stock_openwrt_url:
+            typeof meta.stock_openwrt_url === "string"
+              ? meta.stock_openwrt_url
+              : `${DOWNLOADS_BASE}/targets/${target}/`,
+          built_at: typeof meta.built_at === "string" ? meta.built_at : "",
+        };
+      } catch {
+        return null;
+      }
+    }),
+  );
+
+  const cached = entries
+    .filter((entry): entry is NonNullable<typeof entry> => entry !== null)
+    .sort((a, b) => {
+      if (a.features.length !== b.features.length) {
+        return a.features.length - b.features.length;
+      }
+      return a.features.join(",").localeCompare(b.features.join(","));
+    });
+
+  return jsonResponse(
+    {
+      target,
+      profile,
+      cached,
+    },
+    200,
+    {
+      "Cache-Control": "no-store",
+    },
+  );
+}
+
 function downloadHeaders(filename: string, size: number, httpEtag: string): Headers {
   return new Headers({
     "Content-Type": "application/octet-stream",
@@ -934,6 +1065,10 @@ export default {
 
     if (pathname === "/api/devices") {
       return handleDevices(request, env);
+    }
+
+    if (pathname === "/api/cached") {
+      return handleCachedBuilds(request, env, url);
     }
 
     if (pathname === "/api/build") {

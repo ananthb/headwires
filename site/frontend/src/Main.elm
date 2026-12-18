@@ -11,11 +11,11 @@ import Http
 import Json.Decode as Decode exposing (Decoder)
 import Json.Encode as Encode
 import Process
+import RemoteData exposing (RemoteData(..), WebData)
 import Set exposing (Set)
 import Task
 import Time
 import Url
-import Url.Builder as Builder
 import Url.Parser as Parser exposing ((</>), (<?>))
 import Url.Parser.Query as Query
 
@@ -49,6 +49,11 @@ pollIntervalMs =
     2500
 
 
+elapsedIntervalMs : Float
+elapsedIntervalMs =
+    1000
+
+
 copiedResetMs : Float
 copiedResetMs =
     2000
@@ -62,15 +67,23 @@ arches =
 type alias FeatureOption =
     { id : String
     , label : String
+    , shortLabel : String
     }
 
 
 featureOptions : List FeatureOption
 featureOptions =
-    [ { id = "tailscale", label = "Tailscale" }
-    , { id = "multiwan", label = "Multi-WAN / 5G" }
-    , { id = "doh", label = "DoH DNS" }
+    [ { id = "tailscale", label = "Tailscale", shortLabel = "Tailscale" }
+    , { id = "multiwan", label = "Multi-WAN / 5G", shortLabel = "Multi-WAN / 5G" }
+    , { id = "doh", label = "DoH DNS", shortLabel = "DoH" }
     ]
+
+
+validFeatureIds : Set String
+validFeatureIds =
+    featureOptions
+        |> List.map .id
+        |> Set.fromList
 
 
 
@@ -96,10 +109,15 @@ type alias Catalog =
     }
 
 
-type CatalogState
-    = LoadingCatalog
-    | CatalogLoaded Catalog
-    | CatalogFailed String
+type alias CachedBuild =
+    { features : List String
+    , downloadUrl : String
+    , filename : String
+    , sha256 : String
+    , size : Int
+    , stockOpenwrtUrl : String
+    , builtAt : String
+    }
 
 
 type alias BuildResult =
@@ -120,8 +138,8 @@ type BuildResponse
 
 type BuildState
     = Idle
-    | Requesting
-    | Building { requestHash : String, detail : String }
+    | Requesting Int
+    | Building { requestHash : String, detail : String, elapsedSeconds : Int }
     | Ready BuildResult
     | BuildFailed String
 
@@ -132,7 +150,8 @@ type alias DeviceKey =
 
 type alias Model =
     { key : Nav.Key
-    , catalog : CatalogState
+    , catalog : WebData Catalog
+    , cachedBuilds : WebData (List CachedBuild)
     , query : String
     , archFilter : Maybe String
     , visibleCount : Int
@@ -151,13 +170,14 @@ init _ url key =
             parseUrl url
     in
     ( { key = key
-      , catalog = LoadingCatalog
+      , catalog = Loading
+      , cachedBuilds = NotAsked
       , query = parsed.query
       , archFilter = parsed.archFilter
       , visibleCount = pageSize
       , selected = Nothing
       , pendingDevice = parsed.deviceKey
-      , features = Set.empty
+      , features = parsed.features
       , buildState = Idle
       , copied = False
       }
@@ -170,16 +190,19 @@ init _ url key =
 
 
 type Msg
-    = GotCatalog (Result String Catalog)
+    = GotCatalog (WebData Catalog)
+    | GotCachedBuilds DeviceKey (WebData (List CachedBuild))
     | QueryChanged String
     | ArchSelected (Maybe String)
     | ShowMore
     | DeviceSelected Device
     | ClearSelection
     | ToggleFeature String
+    | SelectCachedVariant (List String)
     | StartBuild
     | GotBuildResponse DeviceKey (List String) (Result String BuildResponse)
     | PollBuild Time.Posix
+    | TickElapsed Time.Posix
     | CopySha256 String
     | ResetCopied Time.Posix
     | OnUrlRequest Browser.UrlRequest
@@ -194,6 +217,7 @@ type Msg
 type alias UrlParams =
     { query : String
     , archFilter : Maybe String
+    , features : Set String
     , deviceKey : Maybe DeviceKey
     }
 
@@ -205,14 +229,32 @@ archDict =
         |> Dict.fromList
 
 
-queryParamsParser : Query.Parser ( String, Maybe String )
+parseFeaturesQuery : Maybe String -> Set String
+parseFeaturesQuery maybeRaw =
+    case maybeRaw of
+        Nothing ->
+            Set.empty
+
+        Just raw ->
+            raw
+                |> String.split ","
+                |> List.map String.trim
+                |> List.filter (\f -> Set.member f validFeatureIds)
+                |> Set.fromList
+
+
+queryParamsParser : Query.Parser ( String, Maybe String, Set String )
 queryParamsParser =
-    Query.map2
-        (\maybeQ maybeArch ->
-            ( Maybe.withDefault "" maybeQ, maybeArch )
+    Query.map3
+        (\maybeQ maybeArch maybeFeatures ->
+            ( Maybe.withDefault "" maybeQ
+            , maybeArch
+            , parseFeaturesQuery maybeFeatures
+            )
         )
         (Query.string "q")
         (Query.enum "arch" archDict)
+        (Query.string "features")
 
 
 deviceRouteParser : Parser.Parser (DeviceKey -> a) a
@@ -226,17 +268,19 @@ routeParser : Parser.Parser (UrlParams -> a) a
 routeParser =
     Parser.oneOf
         [ Parser.map
-            (\( query, archFilter ) ->
+            (\( query, archFilter, features ) ->
                 { query = query
                 , archFilter = archFilter
+                , features = features
                 , deviceKey = Nothing
                 }
             )
             (Parser.top <?> queryParamsParser)
         , Parser.map
-            (\key ( query, archFilter ) ->
+            (\key ( query, archFilter, features ) ->
                 { query = query
                 , archFilter = archFilter
+                , features = features
                 , deviceKey = Just key
                 }
             )
@@ -250,6 +294,7 @@ parseUrl url =
         |> Maybe.withDefault
             { query = ""
             , archFilter = Nothing
+            , features = Set.empty
             , deviceKey = Nothing
             }
 
@@ -267,27 +312,50 @@ selectedDeviceKey model =
 toUrl : Model -> String
 toUrl model =
     let
-        queryParams =
+        hasDevice =
+            selectedDeviceKey model /= Nothing
+
+        path =
+            case selectedDeviceKey model of
+                Just ( targetPath, deviceId ) ->
+                    case String.split "/" targetPath of
+                        [ t1, t2 ] ->
+                            "/device/"
+                                ++ Url.percentEncode t1
+                                ++ "/"
+                                ++ Url.percentEncode t2
+                                ++ "/"
+                                ++ Url.percentEncode deviceId
+
+                        _ ->
+                            "/"
+
+                Nothing ->
+                    "/"
+
+        featureList =
+            Set.toList model.features
+
+        queryParts =
             List.filterMap identity
                 [ if String.isEmpty model.query then
                     Nothing
 
                   else
-                    Just (Builder.string "q" model.query)
-                , Maybe.map (Builder.string "arch") model.archFilter
+                    Just ("q=" ++ Url.percentEncode model.query)
+                , Maybe.map (\arch -> "arch=" ++ Url.percentEncode arch) model.archFilter
+                , if hasDevice && not (List.isEmpty featureList) then
+                    Just ("features=" ++ String.join "," featureList)
+
+                  else
+                    Nothing
                 ]
     in
-    case selectedDeviceKey model of
-        Just ( targetPath, deviceId ) ->
-            case String.split "/" targetPath of
-                [ t1, t2 ] ->
-                    Builder.absolute [ "device", t1, t2, deviceId ] queryParams
+    if List.isEmpty queryParts then
+        path
 
-                _ ->
-                    Builder.absolute [] queryParams
-
-        Nothing ->
-            Builder.absolute [] queryParams
+    else
+        path ++ "?" ++ String.join "&" queryParts
 
 
 isExternalPath : String -> Bool
@@ -390,6 +458,7 @@ clearSelectionState model =
     { model
         | selected = Nothing
         , pendingDevice = Nothing
+        , cachedBuilds = NotAsked
         , buildState = Idle
         , copied = False
     }
@@ -400,24 +469,114 @@ selectDeviceState device model =
     { model
         | selected = Just device
         , pendingDevice = Nothing
+        , cachedBuilds = Loading
         , buildState = Idle
         , copied = False
     }
 
 
+cachedBuildToResult : CachedBuild -> BuildResult
+cachedBuildToResult cached =
+    { cached = True
+    , downloadUrl = cached.downloadUrl
+    , filename = cached.filename
+    , sha256 = cached.sha256
+    , size = cached.size
+    , stockOpenwrtUrl = cached.stockOpenwrtUrl
+    , builtAt = cached.builtAt
+    }
+
+
+buildResultToCached : List String -> BuildResult -> CachedBuild
+buildResultToCached features res =
+    { features = List.sort features
+    , downloadUrl = res.downloadUrl
+    , filename = res.filename
+    , sha256 = res.sha256
+    , size = res.size
+    , stockOpenwrtUrl = res.stockOpenwrtUrl
+    , builtAt = res.builtAt
+    }
+
+
+sortCachedBuilds : List CachedBuild -> List CachedBuild
+sortCachedBuilds list =
+    List.sortWith
+        (\a b ->
+            case compare (List.length a.features) (List.length b.features) of
+                EQ ->
+                    compare (String.join "," a.features) (String.join "," b.features)
+
+                other ->
+                    other
+        )
+        list
+
+
+upsertCachedBuild : CachedBuild -> WebData (List CachedBuild) -> WebData (List CachedBuild)
+upsertCachedBuild entry existing =
+    let
+        targetFeatures =
+            List.sort entry.features
+
+        normalizedEntry =
+            { entry | features = targetFeatures }
+    in
+    case existing of
+        Success list ->
+            let
+                withoutSame =
+                    List.filter (\item -> List.sort item.features /= targetFeatures) list
+            in
+            Success (sortCachedBuilds (normalizedEntry :: withoutSame))
+
+        _ ->
+            Success [ normalizedEntry ]
+
+
+findMatchingCached : Set String -> WebData (List CachedBuild) -> Maybe CachedBuild
+findMatchingCached selectedFeatures cachedBuilds =
+    case cachedBuilds of
+        Success list ->
+            let
+                wanted =
+                    Set.toList selectedFeatures
+            in
+            list
+                |> List.filter (\item -> List.sort item.features == wanted)
+                |> List.head
+
+        _ ->
+            Nothing
+
+
+activeReadyResult : Model -> Maybe BuildResult
+activeReadyResult model =
+    case model.buildState of
+        Ready res ->
+            Just res
+
+        Idle ->
+            findMatchingCached model.features model.cachedBuilds
+                |> Maybe.map cachedBuildToResult
+
+        _ ->
+            Nothing
+
+
 update : Msg -> Model -> ( Model, Cmd Msg )
 update msg model =
     case msg of
-        GotCatalog (Ok catalog) ->
+        GotCatalog (Success catalog) ->
             case model.pendingDevice of
                 Nothing ->
-                    ( { model | catalog = CatalogLoaded catalog }, Cmd.none )
+                    ( { model | catalog = Success catalog }, Cmd.none )
 
                 Just key ->
                     case findDeviceByKey key catalog.devices of
                         Nothing ->
                             ( { model
-                                | catalog = CatalogLoaded catalog
+                                | catalog = Success catalog
                                 , pendingDevice = Nothing
                               }
                             , Cmd.none
@@ -429,16 +588,27 @@ update msg model =
                                     visibleCountCovering dev catalog.devices model.query model.archFilter model.visibleCount
                             in
                             ( { model
-                                | catalog = CatalogLoaded catalog
+                                | catalog = Success catalog
                                 , selected = Just dev
                                 , pendingDevice = Nothing
+                                , cachedBuilds = Loading
                                 , visibleCount = nextVisible
                               }
-                            , scrollToSelectedCmd 3
+                            , Cmd.batch
+                                [ scrollToSelectedCmd 3
+                                , fetchCachedBuilds dev
+                                ]
                             )
 
-        GotCatalog (Err err) ->
-            ( { model | catalog = CatalogFailed err }, Cmd.none )
+        GotCatalog other ->
+            ( { model | catalog = other }, Cmd.none )
+
+        GotCachedBuilds key webData ->
+            if not (isSelectedKey key model.selected) then
+                ( model, Cmd.none )
+
+            else
+                ( { model | cachedBuilds = webData }, Cmd.none )
 
         QueryChanged q ->
             let
@@ -466,17 +636,26 @@ update msg model =
             ( { model | visibleCount = model.visibleCount + pageSize }, Cmd.none )
 
         DeviceSelected device ->
-            let
-                nextModel =
-                    if isSelectedKey (deviceKey device) model.selected then
+            if isSelectedKey (deviceKey device) model.selected then
+                let
+                    nextModel =
                         clearSelectionState model
+                in
+                ( nextModel
+                , Nav.pushUrl model.key (toUrl nextModel)
+                )
 
-                    else
+            else
+                let
+                    nextModel =
                         selectDeviceState device model
-            in
-            ( nextModel
-            , Nav.pushUrl model.key (toUrl nextModel)
-            )
+                in
+                ( nextModel
+                , Cmd.batch
+                    [ Nav.pushUrl model.key (toUrl nextModel)
+                    , fetchCachedBuilds device
+                    ]
+                )
 
         ClearSelection ->
             let
@@ -495,13 +674,34 @@ update msg model =
 
                     else
                         Set.insert featureId model.features
+
+                nextModel =
+                    { model
+                        | features = nextFeatures
+                        , buildState = Idle
+                        , copied = False
+                    }
             in
-            ( { model
-                | features = nextFeatures
-                , buildState = Idle
-                , copied = False
-              }
-            , Cmd.none
+            ( nextModel
+            , Nav.replaceUrl model.key (toUrl nextModel)
+            )
+
+        SelectCachedVariant variantFeatures ->
+            let
+                nextFeatures =
+                    variantFeatures
+                        |> List.filter (\f -> Set.member f validFeatureIds)
+                        |> Set.fromList
+
+                nextModel =
+                    { model
+                        | features = nextFeatures
+                        , buildState = Idle
+                        , copied = False
+                    }
+            in
+            ( nextModel
+            , Nav.replaceUrl model.key (toUrl nextModel)
             )
 
         StartBuild ->
@@ -510,7 +710,7 @@ update msg model =
                     ( model, Cmd.none )
 
                 Just device ->
-                    ( { model | buildState = Requesting, copied = False }
+                    ( { model | buildState = Requesting 0, copied = False }
                     , startBuild device (Set.toList model.features)
                     )
 
@@ -526,13 +726,42 @@ update msg model =
                     Ready _ ->
                         ( model, Cmd.none )
 
-                    _ ->
+                    currentState ->
+                        let
+                            currentElapsed =
+                                case currentState of
+                                    Requesting secs ->
+                                        secs
+
+                                    Building { elapsedSeconds } ->
+                                        elapsedSeconds
+
+                                    _ ->
+                                        0
+                        in
                         case result of
                             Ok (BuildReady buildResult) ->
-                                ( { model | buildState = Ready buildResult }, Cmd.none )
+                                ( { model
+                                    | buildState = Ready buildResult
+                                    , cachedBuilds =
+                                        upsertCachedBuild
+                                            (buildResultToCached reqFeatures buildResult)
+                                            model.cachedBuilds
+                                  }
+                                , Cmd.none
+                                )
 
                             Ok (BuildBuilding info) ->
-                                ( { model | buildState = Building info }, Cmd.none )
+                                ( { model
+                                    | buildState =
+                                        Building
+                                            { requestHash = info.requestHash
+                                            , detail = info.detail
+                                            , elapsedSeconds = currentElapsed
+                                            }
+                                  }
+                                , Cmd.none
+                                )
 
                             Err err ->
                                 ( { model | buildState = BuildFailed err }, Cmd.none )
@@ -545,6 +774,22 @@ update msg model =
 
                     else
                         ( model, pollBuild device (Set.toList model.features) requestHash )
+
+                _ ->
+                    ( model, Cmd.none )
+
+        TickElapsed _ ->
+            case model.buildState of
+                Requesting secs ->
+                    ( { model | buildState = Requesting (secs + 1) }, Cmd.none )
+
+                Building info ->
+                    ( { model
+                        | buildState =
+                            Building { info | elapsedSeconds = info.elapsedSeconds + 1 }
+                      }
+                    , Cmd.none
+                    )
 
                 _ ->
                     ( model, Cmd.none )
@@ -577,8 +822,11 @@ update msg model =
 
                 deviceChanged =
                     parsed.deviceKey /= selectedDeviceKey model
+
+                featuresChanged =
+                    parsed.features /= model.features
             in
-            if not filterChanged && not deviceChanged then
+            if not filterChanged && not deviceChanged && not featuresChanged then
                 ( model, Cmd.none )
 
             else
@@ -594,16 +842,33 @@ update msg model =
                     let
                         nextVisible =
                             case ( model.catalog, model.selected ) of
-                                ( CatalogLoaded catalog, Just dev ) ->
+                                ( Success catalog, Just dev ) ->
                                     visibleCountCovering dev catalog.devices parsed.query parsed.archFilter baseVisible
 
                                 _ ->
                                     baseVisible
+
+                        nextBuildState =
+                            if featuresChanged then
+                                Idle
+
+                            else
+                                model.buildState
+
+                        nextCopied =
+                            if featuresChanged then
+                                False
+
+                            else
+                                model.copied
                     in
                     ( { model
                         | query = parsed.query
                         , archFilter = parsed.archFilter
+                        , features = parsed.features
                         , visibleCount = nextVisible
+                        , buildState = nextBuildState
+                        , copied = nextCopied
                       }
                     , Cmd.none
                     )
@@ -614,6 +879,7 @@ update msg model =
                             ( { model
                                 | query = parsed.query
                                 , archFilter = parsed.archFilter
+                                , features = parsed.features
                                 , visibleCount = baseVisible
                               }
                                 |> clearSelectionState
@@ -622,7 +888,7 @@ update msg model =
 
                         Just newKey ->
                             case model.catalog of
-                                CatalogLoaded catalog ->
+                                Success catalog ->
                                     case findDeviceByKey newKey catalog.devices of
                                         Just dev ->
                                             let
@@ -632,16 +898,21 @@ update msg model =
                                             ( { model
                                                 | query = parsed.query
                                                 , archFilter = parsed.archFilter
+                                                , features = parsed.features
                                                 , visibleCount = nextVisible
                                               }
                                                 |> selectDeviceState dev
-                                            , scrollToSelectedCmd 3
+                                            , Cmd.batch
+                                                [ scrollToSelectedCmd 3
+                                                , fetchCachedBuilds dev
+                                                ]
                                             )
 
                                         Nothing ->
                                             ( { model
                                                 | query = parsed.query
                                                 , archFilter = parsed.archFilter
+                                                , features = parsed.features
                                                 , visibleCount = baseVisible
                                               }
                                                 |> clearSelectionState
@@ -652,6 +923,7 @@ update msg model =
                                     ( { model
                                         | query = parsed.query
                                         , archFilter = parsed.archFilter
+                                        , features = parsed.features
                                         , visibleCount = baseVisible
                                       }
                                         |> clearSelectionState
@@ -691,6 +963,17 @@ subscriptions model =
                 _ ->
                     Sub.none
 
+        elapsedSub =
+            case model.buildState of
+                Requesting _ ->
+                    Time.every elapsedIntervalMs TickElapsed
+
+                Building _ ->
+                    Time.every elapsedIntervalMs TickElapsed
+
+                _ ->
+                    Sub.none
+
         copiedSub =
             if model.copied then
                 Time.every copiedResetMs ResetCopied
@@ -698,7 +981,7 @@ subscriptions model =
             else
                 Sub.none
     in
-    Sub.batch [ pollSub, copiedSub ]
+    Sub.batch [ pollSub, elapsedSub, copiedSub ]
 
 
 
@@ -709,7 +992,25 @@ fetchCatalog : Cmd Msg
 fetchCatalog =
     Http.get
         { url = "/api/devices"
-        , expect = expectJsonWithError GotCatalog catalogDecoder
+        , expect = Http.expectJson (RemoteData.fromResult >> GotCatalog) catalogDecoder
+        }
+
+
+fetchCachedBuilds : Device -> Cmd Msg
+fetchCachedBuilds device =
+    let
+        url =
+            "/api/cached?target="
+                ++ Url.percentEncode device.target
+                ++ "&profile="
+                ++ Url.percentEncode device.id
+    in
+    Http.get
+        { url = url
+        , expect =
+            Http.expectJson
+                (RemoteData.fromResult >> GotCachedBuilds (deviceKey device))
+                cachedBuildsDecoder
         }
 
 
@@ -737,15 +1038,15 @@ pollBuild device features hash =
                 ""
 
             else
-                "&features=" ++ encodeQueryParam (String.join "," features)
+                "&features=" ++ Url.percentEncode (String.join "," features)
 
         url =
             "/api/build/"
                 ++ hash
                 ++ "?target="
-                ++ encodeQueryParam device.target
+                ++ Url.percentEncode device.target
                 ++ "&profile="
-                ++ encodeQueryParam device.id
+                ++ Url.percentEncode device.id
                 ++ featuresQuery
     in
     Http.get
@@ -754,16 +1055,23 @@ pollBuild device features hash =
         }
 
 
-encodeQueryParam : String -> String
-encodeQueryParam s =
-    s
-        |> String.replace "%" "%25"
-        |> String.replace "/" "%2F"
-        |> String.replace "&" "%26"
-        |> String.replace "=" "%3D"
-        |> String.replace "?" "%3F"
-        |> String.replace "#" "%23"
-        |> String.replace " " "%20"
+httpErrorToString : Http.Error -> String
+httpErrorToString err =
+    case err of
+        Http.BadUrl url ->
+            "Invalid request URL: " ++ url
+
+        Http.Timeout ->
+            "Request timed out. Please try again."
+
+        Http.NetworkError ->
+            "Network error. Check your connection and try again."
+
+        Http.BadStatus code ->
+            "Request failed (HTTP " ++ String.fromInt code ++ ")"
+
+        Http.BadBody msg ->
+            "Unexpected server response: " ++ msg
 
 
 expectJsonWithError : (Result String a -> msg) -> Decoder a -> Http.Expect msg
@@ -823,6 +1131,23 @@ deviceDecoder =
         (Decode.field "title" Decode.string)
 
 
+cachedBuildsDecoder : Decoder (List CachedBuild)
+cachedBuildsDecoder =
+    Decode.field "cached" (Decode.list cachedBuildDecoder)
+
+
+cachedBuildDecoder : Decoder CachedBuild
+cachedBuildDecoder =
+    Decode.map7 CachedBuild
+        (Decode.oneOf [ Decode.field "features" (Decode.list Decode.string), Decode.succeed [] ])
+        (Decode.field "download_url" Decode.string)
+        (Decode.field "filename" Decode.string)
+        (Decode.field "sha256" Decode.string)
+        (Decode.field "size" Decode.int)
+        (Decode.field "stock_openwrt_url" Decode.string)
+        (Decode.oneOf [ Decode.field "built_at" Decode.string, Decode.succeed "" ])
+
+
 buildResponseDecoder : Decoder BuildResponse
 buildResponseDecoder =
     Decode.field "status" Decode.string
@@ -837,7 +1162,7 @@ buildResponseDecoder =
                             (Decode.field "request_hash" Decode.string)
                             (Decode.oneOf
                                 [ Decode.field "detail" Decode.string
-                                , Decode.succeed "Building on OpenWrt ASU…"
+                                , Decode.succeed "Building sysupgrade image…"
                                 ]
                             )
 
@@ -946,6 +1271,58 @@ formatOneDecimal n =
     String.fromInt whole ++ "." ++ String.fromInt frac
 
 
+formatBuiltAt : String -> String
+formatBuiltAt raw =
+    if String.length raw >= 16 && String.contains "T" raw then
+        String.slice 0 16 raw
+            |> String.replace "T" " "
+            |> (\s -> s ++ " UTC")
+
+    else
+        raw
+
+
+formatElapsed : Int -> String
+formatElapsed totalSeconds =
+    if totalSeconds < 60 then
+        String.fromInt totalSeconds ++ "s"
+
+    else
+        let
+            mins =
+                totalSeconds // 60
+
+            secs =
+                modBy 60 totalSeconds
+
+            secsStr =
+                if secs < 10 then
+                    "0" ++ String.fromInt secs
+
+                else
+                    String.fromInt secs
+        in
+        String.fromInt mins ++ "m " ++ secsStr ++ "s"
+
+
+variantLabel : List String -> String
+variantLabel features =
+    let
+        featureSet =
+            Set.fromList features
+
+        labels =
+            featureOptions
+                |> List.filter (\opt -> Set.member opt.id featureSet)
+                |> List.map .shortLabel
+    in
+    if List.isEmpty labels then
+        "Base"
+
+    else
+        String.join " + " labels
+
+
 
 -- VIEW
 
@@ -973,18 +1350,21 @@ view model =
     }
 
 
-viewHeader : CatalogState -> Html Msg
+viewHeader : WebData Catalog -> Html Msg
 viewHeader catalogState =
     let
         metaText =
             case catalogState of
-                LoadingCatalog ->
+                NotAsked ->
+                    "OpenWrt 25.12.6"
+
+                Loading ->
                     "OpenWrt 25.12.6 · loading…"
 
-                CatalogLoaded catalog ->
+                Success catalog ->
                     "OpenWrt " ++ catalog.release ++ " · " ++ String.fromInt catalog.count ++ " devices"
 
-                CatalogFailed _ ->
+                Failure _ ->
                     "OpenWrt 25.12.6"
     in
     header [ class "header" ]
@@ -1027,6 +1407,19 @@ viewArchLink label value_ current =
         [ text label ]
 
 
+viewLoadingLine : Html Msg
+viewLoadingLine =
+    div [ class "loading-line", attribute "aria-hidden" "true" ] []
+
+
+viewDetailRow : String -> List (Html Msg) -> Html Msg
+viewDetailRow label content =
+    div [ class "detail-row" ]
+        [ span [ class "detail-key mono" ] [ text label ]
+        , div [ class "detail-val" ] content
+        ]
+
+
 viewSelectedBar : Model -> Html Msg
 viewSelectedBar model =
     case model.selected of
@@ -1037,19 +1430,31 @@ viewSelectedBar model =
             let
                 release =
                     case model.catalog of
-                        CatalogLoaded c ->
+                        Success c ->
                             c.release
 
                         _ ->
                             "25.12.6"
 
+                readyResult =
+                    activeReadyResult model
+
                 stockUrl =
-                    case model.buildState of
-                        Ready res ->
+                    case readyResult of
+                        Just res ->
                             res.stockOpenwrtUrl
 
-                        _ ->
+                        Nothing ->
                             stockUrlFor release device
+
+                cachedRow =
+                    case model.cachedBuilds of
+                        Success ((_ :: _) as list) ->
+                            viewDetailRow "Cached"
+                                [ viewCachedVariants model.features list ]
+
+                        _ ->
+                            text ""
             in
             section [ class "selected-bar", Html.Attributes.id "selected-device", attribute "aria-live" "polite" ]
                 [ div [ class "selected-top" ]
@@ -1075,8 +1480,11 @@ viewSelectedBar model =
                             [ text "Close" ]
                         ]
                     ]
-                , viewFeatureToggles model.features
-                , viewBuildArea model.buildState model.copied
+                , div [ class "detail-rows" ]
+                    (viewDetailRow "Options" [ viewFeatureToggles model.features ]
+                        :: cachedRow
+                        :: viewBuildRows model readyResult
+                    )
                 ]
 
 
@@ -1125,50 +1533,49 @@ viewFeatureToggle activeFeatures option =
         ]
 
 
-viewBuildArea : BuildState -> Bool -> Html Msg
-viewBuildArea buildState copied =
-    case buildState of
-        Idle ->
-            div [ class "build-actions" ]
-                [ button
-                    [ type_ "button"
-                    , class "action-btn"
-                    , onClick StartBuild
-                    ]
-                    [ text "Build sysupgrade image →" ]
-                ]
+viewCachedVariants : Set String -> List CachedBuild -> Html Msg
+viewCachedVariants activeFeatures cachedList =
+    let
+        activeList =
+            Set.toList activeFeatures
 
-        Requesting ->
-            div [ class "build-actions" ]
-                [ span [ class "status-text" ] [ text "Requesting build…" ] ]
-
-        Building { detail } ->
+        viewItem entry =
             let
-                label =
-                    if String.isEmpty detail then
-                        "Building on OpenWrt ASU…"
-
-                    else
-                        detail
+                isActive =
+                    List.sort entry.features == activeList
             in
-            div [ class "build-actions" ]
-                [ span [ class "status-text" ] [ text label ] ]
-
-        BuildFailed err ->
-            div [ class "build-error-wrap" ]
-                [ p [ class "error-text", attribute "role" "alert" ] [ text err ]
-                , div [ class "build-actions" ]
-                    [ button
-                        [ type_ "button"
-                        , class "action-btn"
-                        , onClick StartBuild
-                        ]
-                        [ text "Build sysupgrade image →" ]
+            button
+                [ type_ "button"
+                , classList
+                    [ ( "cached-variant-link", True )
+                    , ( "active", isActive )
                     ]
+                , onClick (SelectCachedVariant entry.features)
                 ]
+                [ text (variantLabel entry.features) ]
+    in
+    div [ class "cached-variants" ]
+        (cachedList
+            |> List.map viewItem
+            |> List.intersperse (span [ class "cached-sep mono", attribute "aria-hidden" "true" ] [ text "·" ])
+        )
 
-        Ready res ->
-            div [ class "build-ready" ]
+
+viewBuildRows : Model -> Maybe BuildResult -> List (Html Msg)
+viewBuildRows model maybeReady =
+    case maybeReady of
+        Just res ->
+            let
+                builtAtStr =
+                    formatBuiltAt res.builtAt
+
+                metaParts =
+                    List.filter (not << String.isEmpty)
+                        [ formatBytes res.size
+                        , builtAtStr
+                        ]
+            in
+            [ viewDetailRow "Image"
                 [ div [ class "download-row" ]
                     [ a
                         [ class "download-link"
@@ -1176,28 +1583,26 @@ viewBuildArea buildState copied =
                         , download res.filename
                         ]
                         [ text ("Download " ++ res.filename) ]
-                    , span [ class "download-size mono" ]
-                        [ text
-                            (formatBytes res.size
-                                ++ (if res.cached then
-                                        " · cached"
+                    , span [ class "download-meta mono" ]
+                        [ text (String.join " · " metaParts)
+                        , if res.cached then
+                            span [ class "cached-tag" ] [ text " · cached" ]
 
-                                    else
-                                        ""
-                                   )
-                            )
+                          else
+                            text ""
                         ]
                     ]
-                , div [ class "sha-row" ]
-                    [ span [ class "sha-label mono" ] [ text "SHA-256" ]
-                    , code [ class "sha-value mono" ] [ text res.sha256 ]
+                ]
+            , viewDetailRow "SHA-256"
+                [ div [ class "sha-row" ]
+                    [ code [ class "sha-value mono" ] [ text res.sha256 ]
                     , button
                         [ type_ "button"
                         , class "copy-link"
                         , onClick (CopySha256 res.sha256)
                         ]
                         [ text
-                            (if copied then
+                            (if model.copied then
                                 "Copied"
 
                              else
@@ -1206,18 +1611,105 @@ viewBuildArea buildState copied =
                         ]
                     ]
                 ]
+            ]
+
+        Nothing ->
+            case model.buildState of
+                Idle ->
+                    case model.cachedBuilds of
+                        Loading ->
+                            [ viewDetailRow "Status"
+                                [ div [ class "loading-block" ]
+                                    [ span [ class "loading-label" ] [ text "Checking cached builds…" ]
+                                    , viewLoadingLine
+                                    ]
+                                ]
+                            ]
+
+                        _ ->
+                            [ viewDetailRow "Image"
+                                [ button
+                                    [ type_ "button"
+                                    , class "action-btn"
+                                    , onClick StartBuild
+                                    ]
+                                    [ text "Build sysupgrade image →" ]
+                                ]
+                            ]
+
+                Requesting secs ->
+                    [ viewDetailRow "Status"
+                        [ div [ class "loading-block" ]
+                            [ div [ class "status-line" ]
+                                [ span [ class "status-text" ] [ text "Requesting build…" ]
+                                , if secs > 0 then
+                                    span [ class "elapsed-text mono" ] [ text (formatElapsed secs) ]
+
+                                  else
+                                    text ""
+                                ]
+                            , viewLoadingLine
+                            ]
+                        ]
+                    ]
+
+                Building { detail, elapsedSeconds } ->
+                    let
+                        label =
+                            if String.isEmpty detail then
+                                "Building sysupgrade image…"
+
+                            else
+                                detail
+                    in
+                    [ viewDetailRow "Status"
+                        [ div [ class "loading-block" ]
+                            [ div [ class "status-line" ]
+                                [ span [ class "status-text" ] [ text label ]
+                                , span [ class "elapsed-text mono" ] [ text (formatElapsed elapsedSeconds) ]
+                                ]
+                            , viewLoadingLine
+                            ]
+                        ]
+                    ]
+
+                BuildFailed err ->
+                    [ viewDetailRow "Status"
+                        [ div [ class "build-error-wrap" ]
+                            [ p [ class "error-text", attribute "role" "alert" ] [ text err ]
+                            , div [ class "build-retry" ]
+                                [ button
+                                    [ type_ "button"
+                                    , class "action-btn"
+                                    , onClick StartBuild
+                                    ]
+                                    [ text "Build sysupgrade image →" ]
+                                ]
+                            ]
+                        ]
+                    ]
+
+                Ready _ ->
+                    []
 
 
 viewCatalog : Model -> Html Msg
 viewCatalog model =
     case model.catalog of
-        LoadingCatalog ->
-            p [ class "list-status" ] [ text "Loading supported devices…" ]
+        NotAsked ->
+            text ""
 
-        CatalogFailed err ->
-            p [ class "error-text", attribute "role" "alert" ] [ text err ]
+        Loading ->
+            div [ class "catalog-loading" ]
+                [ viewLoadingLine
+                , p [ class "list-status" ] [ text "Loading supported devices…" ]
+                ]
 
-        CatalogLoaded catalog ->
+        Failure err ->
+            p [ class "error-text list-error", attribute "role" "alert" ]
+                [ text (httpErrorToString err) ]
+
+        Success catalog ->
             let
                 filtered =
                     filterDevices model.query model.archFilter catalog.devices
@@ -1291,11 +1783,11 @@ viewInstructions : Model -> Html Msg
 viewInstructions model =
     let
         cliFilename =
-            case model.buildState of
-                Ready res ->
+            case activeReadyResult model of
+                Just res ->
                     res.filename
 
-                _ ->
+                Nothing ->
                     "headwires-...-sysupgrade.bin"
     in
     section [ class "instructions", attribute "aria-labelledby" "flashing-heading" ]
