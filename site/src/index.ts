@@ -881,6 +881,13 @@ export default {
       return handleDownload(request, env, pathname);
     }
 
+    if (
+      (request.method === "GET" || request.method === "HEAD") &&
+      pathname.startsWith("/device/")
+    ) {
+      return env.ASSETS.fetch(new Request(new URL("/", request.url), request));
+    }
+
     return env.ASSETS.fetch(request);
   },
 } satisfies ExportedHandler<Env>;

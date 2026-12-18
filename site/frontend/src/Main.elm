@@ -15,7 +15,7 @@ import Task
 import Time
 import Url
 import Url.Builder as Builder
-import Url.Parser as Parser
+import Url.Parser as Parser exposing ((</>), (<?>))
 import Url.Parser.Query as Query
 
 
@@ -117,7 +117,6 @@ type alias DeviceKey =
 
 type alias Model =
     { key : Nav.Key
-    , basePath : String
     , catalog : CatalogState
     , query : String
     , archFilter : Maybe String
@@ -134,16 +133,8 @@ init _ url key =
     let
         parsed =
             parseUrl url
-
-        basePath =
-            if String.isEmpty url.path then
-                "/"
-
-            else
-                url.path
     in
     ( { key = key
-      , basePath = basePath
       , catalog = LoadingCatalog
       , query = parsed.query
       , archFilter = parsed.archFilter
@@ -196,37 +187,48 @@ archDict =
         |> Dict.fromList
 
 
-parseDeviceKey : String -> Maybe DeviceKey
-parseDeviceKey raw =
-    case String.split ":" raw of
-        [ targetPath, deviceId ] ->
-            if not (String.isEmpty targetPath) && not (String.isEmpty deviceId) then
-                Just ( targetPath, deviceId )
-
-            else
-                Nothing
-
-        _ ->
-            Nothing
-
-
-urlParamsParser : Query.Parser UrlParams
-urlParamsParser =
-    Query.map3
-        (\maybeQ maybeArch maybeDevice ->
-            { query = Maybe.withDefault "" maybeQ
-            , archFilter = maybeArch
-            , deviceKey = Maybe.andThen parseDeviceKey maybeDevice
-            }
+queryParamsParser : Query.Parser ( String, Maybe String )
+queryParamsParser =
+    Query.map2
+        (\maybeQ maybeArch ->
+            ( Maybe.withDefault "" maybeQ, maybeArch )
         )
         (Query.string "q")
         (Query.enum "arch" archDict)
-        (Query.string "device")
+
+
+deviceRouteParser : Parser.Parser (DeviceKey -> a) a
+deviceRouteParser =
+    Parser.map
+        (\t1 t2 devId -> ( t1 ++ "/" ++ t2, devId ))
+        (Parser.s "device" </> Parser.string </> Parser.string </> Parser.string)
+
+
+routeParser : Parser.Parser (UrlParams -> a) a
+routeParser =
+    Parser.oneOf
+        [ Parser.map
+            (\( query, archFilter ) ->
+                { query = query
+                , archFilter = archFilter
+                , deviceKey = Nothing
+                }
+            )
+            (Parser.top <?> queryParamsParser)
+        , Parser.map
+            (\key ( query, archFilter ) ->
+                { query = query
+                , archFilter = archFilter
+                , deviceKey = Just key
+                }
+            )
+            (deviceRouteParser <?> queryParamsParser)
+        ]
 
 
 parseUrl : Url.Url -> UrlParams
 parseUrl url =
-    Parser.parse (Parser.query urlParamsParser) { url | path = "/" }
+    Parser.parse routeParser url
         |> Maybe.withDefault
             { query = ""
             , archFilter = Nothing
@@ -247,7 +249,7 @@ selectedDeviceKey model =
 toUrl : Model -> String
 toUrl model =
     let
-        params =
+        queryParams =
             List.filterMap identity
                 [ if String.isEmpty model.query then
                     Nothing
@@ -255,18 +257,19 @@ toUrl model =
                   else
                     Just (Builder.string "q" model.query)
                 , Maybe.map (Builder.string "arch") model.archFilter
-                , Maybe.map
-                    (\( targetPath, deviceId ) ->
-                        Builder.string "device" (targetPath ++ ":" ++ deviceId)
-                    )
-                    (selectedDeviceKey model)
                 ]
     in
-    if List.isEmpty params then
-        model.basePath
+    case selectedDeviceKey model of
+        Just ( targetPath, deviceId ) ->
+            case String.split "/" targetPath of
+                [ t1, t2 ] ->
+                    Builder.absolute [ "device", t1, t2, deviceId ] queryParams
 
-    else
-        Builder.relative [] params
+                _ ->
+                    Builder.absolute [] queryParams
+
+        Nothing ->
+            Builder.absolute [] queryParams
 
 
 isExternalPath : String -> Bool
@@ -897,7 +900,13 @@ formatOneDecimal n =
 
 view : Model -> Browser.Document Msg
 view model =
-    { title = "Headwires"
+    { title =
+        case model.selected of
+            Just device ->
+                device.title ++ " — Headwires"
+
+            Nothing ->
+                "Headwires"
     , body =
         [ div [ class "page" ]
             [ viewHeader model.catalog
