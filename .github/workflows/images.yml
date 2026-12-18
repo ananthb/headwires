@@ -1,0 +1,123 @@
+name: Build OpenWrt Images
+
+on:
+  workflow_dispatch:
+    inputs:
+      release:
+        description: "Release version override (e.g. 0.1.0); defaults to tag or short SHA"
+        required: false
+        type: string
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-images:
+    name: Build sysupgrade images
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Determine release version
+        id: version
+        env:
+          INPUT_RELEASE: ${{ inputs.release }}
+        run: |
+          if [ -n "${INPUT_RELEASE}" ]; then
+            ver="${INPUT_RELEASE#v}"
+          elif [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            ver="${GITHUB_REF_NAME#v}"
+          else
+            ver="0.0.0-${GITHUB_SHA:0:7}"
+          fi
+          echo "release=${ver}" >> "${GITHUB_OUTPUT}"
+          echo "RELEASE_VERSION=${ver}" >> "${GITHUB_ENV}"
+          echo "Release version: ${ver}"
+
+      - name: Install ImageBuilder host dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            curl \
+            file \
+            gawk \
+            gettext \
+            jq \
+            libncurses-dev \
+            libssl-dev \
+            python3 \
+            rsync \
+            swig \
+            unzip \
+            wget \
+            xsltproc \
+            zlib1g-dev \
+            zstd
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-musl
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Cross-compile headwire (aarch64-unknown-linux-musl)
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: rust-lld
+        run: |
+          cargo build \
+            --profile release-device \
+            --target aarch64-unknown-linux-musl \
+            -p headwire \
+            --bin headwire
+          ls -lh target/aarch64-unknown-linux-musl/release-device/headwire
+          file target/aarch64-unknown-linux-musl/release-device/headwire
+
+      - name: Build OpenWrt sysupgrade images
+        env:
+          RELEASE_VERSION: ${{ steps.version.outputs.release }}
+          HW_RUST_BIN_DIR: ${{ github.workspace }}/target/aarch64-unknown-linux-musl/release-device
+          OUT_DIR: ${{ github.workspace }}/dist/images
+        run: |
+          bash deploy/images/build-images.sh
+
+      - name: Upload images artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: headwires-images-${{ steps.version.outputs.release }}
+          path: dist/images
+          if-no-files-found: error
+
+      - name: Sync images and manifest to Cloudflare R2
+        if: ${{ vars.R2_BUCKET != '' && secrets.R2_ACCESS_KEY_ID != '' }}
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          R2_BUCKET: ${{ vars.R2_BUCKET }}
+          RELEASE_VERSION: ${{ steps.version.outputs.release }}
+        run: |
+          set -euo pipefail
+          endpoint="https://${CF_ACCOUNT_ID}.r2.cloudflarestorage.com"
+
+          # Upload immutable sysupgrade images first so manifest.json never
+          # references an image that has not finished uploading.
+          aws s3 sync \
+            "dist/images/${RELEASE_VERSION}/" \
+            "s3://${R2_BUCKET}/${RELEASE_VERSION}/" \
+            --endpoint-url "${endpoint}" \
+            --cache-control "public, max-age=31536000, immutable" \
+            --content-type "application/octet-stream"
+
+          aws s3 cp \
+            "dist/images/manifest.json" \
+            "s3://${R2_BUCKET}/manifest.json" \
+            --endpoint-url "${endpoint}" \
+            --cache-control "public, max-age=60" \
+            --content-type "application/json"

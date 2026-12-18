@@ -1,0 +1,32 @@
+{
+  "openwrt_release": "25.12.5",
+  "base_packages": [
+    "-dropbear",
+    "-luci",
+    "-uhttpd",
+    "-rpcd",
+    "headwire-base"
+  ],
+  "devices": [
+    {
+      "id": "glinet_gl-mt3000",
+      "name": "GL.iNet Beryl AX (GL-MT3000)",
+      "vendor": "GL.iNet",
+      "target": "mediatek",
+      "subtarget": "filogic",
+      "profile": "glinet_gl-mt3000",
+      "rust_target": "aarch64-unknown-linux-musl",
+      "extra_packages": []
+    },
+    {
+      "id": "glinet_gl-mt6000",
+      "name": "GL.iNet Flint 2 (GL-MT6000)",
+      "vendor": "GL.iNet",
+      "target": "mediatek",
+      "subtarget": "filogic",
+      "profile": "glinet_gl-mt6000",
+      "rust_target": "aarch64-unknown-linux-musl",
+      "extra_packages": []
+    }
+  ]
+}
