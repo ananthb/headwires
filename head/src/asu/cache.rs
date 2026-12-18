@@ -238,7 +238,10 @@ mod tests {
         };
         assert_eq!(cache_key(&r1), cache_key(&r2));
         assert_eq!(cache_key(&r1).len(), 64);
-        assert_eq!(package_set_hash(&r1.packages), package_set_hash(&r2.packages));
+        assert_eq!(
+            package_set_hash(&r1.packages),
+            package_set_hash(&r2.packages)
+        );
         assert_eq!(package_set_hash(&r1.packages).len(), 16);
     }
 

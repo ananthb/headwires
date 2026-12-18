@@ -6,9 +6,7 @@
 
 mod list;
 
-pub use list::{
-    fingerprint, site_id8, verify_heads, verify_wires, wire_id, HeadEntry, WireEntry,
-};
+pub use list::{fingerprint, site_id8, verify_heads, verify_wires, wire_id, HeadEntry, WireEntry};
 
 use std::fs;
 use std::io::Write;
@@ -625,7 +623,13 @@ mod tests {
             .unwrap();
         let (v2, _) = r.approve(&p2.wire_id, "operator").unwrap();
         let (v3, blob3) = r.revoke(&p.wire_id, "operator").unwrap();
-        assert!(v1 < v2 && v2 < v3, "versions not monotonic: {} {} {}", v1, v2, v3);
+        assert!(
+            v1 < v2 && v2 < v3,
+            "versions not monotonic: {} {} {}",
+            v1,
+            v2,
+            v3
+        );
 
         let (entries, _) = verify_wires(&blob3, &r.verify_key(), site, v2).unwrap();
         assert_eq!(entries.len(), 1);

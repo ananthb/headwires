@@ -111,8 +111,8 @@ pub fn parse_endpoint(s: &str) -> Option<EndpointAddr> {
 }
 
 pub fn load(path: &Path) -> Result<Seed> {
-    let raw_bytes = fs::read(path)
-        .with_context(|| format!("seed {} missing or unreadable", path.display()))?;
+    let raw_bytes =
+        fs::read(path).with_context(|| format!("seed {} missing or unreadable", path.display()))?;
     let raw: RawSeed = serde_json::from_slice(&raw_bytes)
         .with_context(|| format!("seed {} is not valid JSON", path.display()))?;
 
@@ -133,9 +133,7 @@ pub fn load(path: &Path) -> Result<Seed> {
             continue;
         };
         if pins.len() >= MAX_PINS {
-            eprintln!(
-                "headwire-agent: warning: more than {MAX_PINS} head_statics; ignoring the rest"
-            );
+            eprintln!("headwire: warning: more than {MAX_PINS} head_statics; ignoring the rest");
             break;
         }
         let pin = decode_hex_32(hex_str)
@@ -156,9 +154,7 @@ pub fn load(path: &Path) -> Result<Seed> {
             match parse_endpoint(ep_str) {
                 Some(ep) => endpoints.push(ep),
                 None => {
-                    eprintln!(
-                        "headwire-agent: warning: unparseable endpoint '{ep_str}' dropped"
-                    );
+                    eprintln!("headwire: warning: unparseable endpoint '{ep_str}' dropped");
                 }
             }
         }
@@ -237,7 +233,6 @@ mod tests {
         assert_eq!(seed.endpoints.len(), 2);
         assert_eq!(seed.mgmt_vlan, Some(99));
 
-        // Empty pins must be refused.
         let p2 = dir.path().join("no-pins.json");
         fs::write(
             &p2,

@@ -178,7 +178,16 @@ impl Generator {
 
             join_set.spawn(async move {
                 let _permit = permit;
-                attempt(client, version, packages, p, pkg_hash, attempted_at, measurement).await
+                attempt(
+                    client,
+                    version,
+                    packages,
+                    p,
+                    pkg_hash,
+                    attempted_at,
+                    measurement,
+                )
+                .await
             });
         }
 

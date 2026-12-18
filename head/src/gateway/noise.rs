@@ -9,11 +9,11 @@
 use anyhow::{anyhow, bail, Context, Result};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
+pub(crate) use headwire_proto::noise::{bytes_equal_32, prologue};
 pub use headwire_proto::noise::{
     generate_keypair, keypair_from_private, Keypair, MAX_NOISE_MSG, MGMT_PORT, NOISE_PATTERN,
     TAG_LEN,
 };
-pub(crate) use headwire_proto::noise::{bytes_equal_32, prologue};
 
 /// Write a length-prefixed Noise frame: `[u16 BE length][msg]`.
 pub(crate) async fn write_frame<W: AsyncWrite + Unpin>(w: &mut W, msg: &[u8]) -> Result<()> {
@@ -52,9 +52,7 @@ pub(crate) async fn respond<S: AsyncRead + AsyncWrite + Unpin>(
     static_key: &Keypair,
     site_id: &str,
 ) -> Result<(snow::TransportState, [u8; 32])> {
-    let params: snow::params::NoiseParams = NOISE_PATTERN
-        .parse()
-        .context("parse Noise pattern")?;
+    let params: snow::params::NoiseParams = NOISE_PATTERN.parse().context("parse Noise pattern")?;
     let pro = prologue(site_id);
     let mut hs = snow::Builder::new(params)
         .local_private_key(&static_key.private)
@@ -65,7 +63,9 @@ pub(crate) async fn respond<S: AsyncRead + AsyncWrite + Unpin>(
     let mut buf = vec![0u8; MAX_NOISE_MSG];
 
     // <- e
-    let msg1 = read_frame(stream).await.context("read handshake message 1")?;
+    let msg1 = read_frame(stream)
+        .await
+        .context("read handshake message 1")?;
     hs.read_message(&msg1, &mut buf)
         .context("handshake message 1")?;
 
@@ -78,7 +78,9 @@ pub(crate) async fn respond<S: AsyncRead + AsyncWrite + Unpin>(
         .context("send handshake message 2")?;
 
     // <- s, se
-    let msg3 = read_frame(stream).await.context("read handshake message 3")?;
+    let msg3 = read_frame(stream)
+        .await
+        .context("read handshake message 3")?;
     hs.read_message(&msg3, &mut buf)
         .context("handshake message 3")?;
 
@@ -107,9 +109,7 @@ pub async fn dial<S: AsyncRead + AsyncWrite + Unpin>(
     pinned_head: &[u8; 32],
     site_id: &str,
 ) -> Result<snow::TransportState> {
-    let params: snow::params::NoiseParams = NOISE_PATTERN
-        .parse()
-        .context("parse Noise pattern")?;
+    let params: snow::params::NoiseParams = NOISE_PATTERN.parse().context("parse Noise pattern")?;
     let pro = prologue(site_id);
     let mut hs = snow::Builder::new(params)
         .local_private_key(&static_key.private)
@@ -128,7 +128,9 @@ pub async fn dial<S: AsyncRead + AsyncWrite + Unpin>(
         .context("send handshake message 1")?;
 
     // <- e, ee, s, es — responder's static arrives here, authenticated.
-    let msg2 = read_frame(stream).await.context("read handshake message 2")?;
+    let msg2 = read_frame(stream)
+        .await
+        .context("read handshake message 2")?;
     hs.read_message(&msg2, &mut buf)
         .context("handshake message 2")?;
 

@@ -1,7 +1,8 @@
 #!/bin/sh
 #
-# C↔Rust transport interop (§6.1): build the C dialler, stand up the Rust
-# gateway, and prove the two Noise implementations agree byte for byte.
+# Transport interop (§6.1, §6.2): build headwire (--agent-only) and test
+# helpers, stand up the Rust gateway, and prove handshake, pinning, relay,
+# and ubus-over-fabric end to end.
 #
 # Run from the repo root inside the dev shell:
 #   nix develop --command sh test/interop/run.sh
@@ -26,11 +27,11 @@ trap cleanup EXIT INT TERM
 
 target_dir=${CARGO_TARGET_DIR:-$root/target}
 
-echo "== building Rust agent and test helpers"
-cargo build --manifest-path "$root/Cargo.toml" -p headwire-agent >/dev/null
+echo "== building headwire and test helpers"
+cargo build --manifest-path "$root/Cargo.toml" -p headwire >/dev/null
 mkdir -p "$work/build"
 cp "$target_dir/debug/hwnoise-test-dial" \
-	"$target_dir/debug/headwire-agent" \
+	"$target_dir/debug/headwire" \
 	"$target_dir/debug/hwtest-provider" \
 	"$work/build/"
 
@@ -59,11 +60,11 @@ echo "== dialling (hwnoise core)"
 	exec "$work/build/hwnoise-test-dial"
 )
 
-# Phase 2: the full agent daemon against a second gateway — identity load,
+# Phase 2: the full agent loop against a second gateway — identity load,
 # seed parse, dial-all, pin check, and the ubus byte relay end to end. The
 # gateway probes through the relay and writes RELAY_OK when the probe comes
 # back through the mock ubusd.
-echo "== agent daemon relay"
+echo "== headwire agent relay"
 kill "$pid" 2>/dev/null || true
 wait "$pid" 2>/dev/null || true
 
@@ -96,7 +97,7 @@ cat > "$state/bootstrap.json" <<EOF
 }
 EOF
 
-"$work/build/headwire-agent" -d "$state" -u "$work/ubus.sock" -B &
+"$work/build/headwire" --agent-only -d "$state" -u "$work/ubus.sock" -B &
 agent_pid=$!
 
 i=0
@@ -109,7 +110,7 @@ kill "$agent_pid" 2>/dev/null || true
 grep -q RELAY_OK "$work/status"
 echo "== relay: $(cat "$work/status")"
 
-# Phase 3: the §6.2 proof in full. A real ubusd, a real C ubus object, and
+# Phase 3: the §6.2 proof in full. A real ubusd, a real ubus object, and
 # the Rust ubus client calling it through the Noise session and the agent's
 # relay — the exact path a config apply and the §6.4 confirm take.
 echo "== ubus over the fabric"
@@ -161,7 +162,7 @@ cat > "$state2/bootstrap.json" <<EOF
 }
 EOF
 
-"$work/build/headwire-agent" -d "$state2" -u "$work/ubusd.sock" -B &
+"$work/build/headwire" --agent-only -d "$state2" -u "$work/ubusd.sock" -B &
 agent_pid=$!
 
 i=0

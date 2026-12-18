@@ -1,7 +1,7 @@
 #!/bin/sh
 # End-to-end host integration test for the Phase 2 management loop (§6, §7):
-# real head, headwire-agent, and headwire-safety Rust binaries, and real ubusd
-# (under a scratch HW_PREFIX with mock headwire-apply).
+# real head and unified headwire Rust binaries, and real ubusd (under a scratch
+# HW_PREFIX with mock headwire-apply).
 #
 # Run from the repo root inside the dev shell:
 #   nix develop --command sh test/serve/run.sh
@@ -12,15 +12,14 @@ P=$(mktemp -d)
 cfg=$P/etc/headwire/config
 sock=$P/var/run/ubus/ubus.sock
 head_state=$P/state
-agent_state=$P/agent
+wire_state=$P/etc/headwire
 
 ubusd_pid=''
-safety_pid=''
+wire_pid=''
 head_pid=''
-agent_pid=''
 
 cleanup() {
-	for p in "$agent_pid" "$head_pid" "$safety_pid" "$ubusd_pid"; do
+	for p in "$head_pid" "$wire_pid" "$ubusd_pid"; do
 		[ -n "$p" ] && kill "$p" 2>/dev/null || true
 	done
 	rm -rf "$P"
@@ -38,7 +37,7 @@ fail() {
 
 call_safety() { ubus -s "$sock" call headwire.safety "$@"; }
 
-mkdir -p "$P/etc/headwire" "$P/var/run/ubus" "$P/sbin" "$P/bin" "$agent_state/identity"
+mkdir -p "$wire_state/identity" "$P/var/run/ubus" "$P/sbin" "$P/bin"
 ln -s "$(command -v tar)" "$P/bin/tar"
 ln -s "$(command -v rm)" "$P/bin/rm"
 
@@ -51,17 +50,15 @@ EOF
 printf '#!/bin/sh\necho reboot >> "%s/rebooted"\n' "$P" > "$P/sbin/reboot"
 chmod +x "$P/sbin/headwire-apply" "$P/sbin/reboot"
 
-echo "== building head, headwire-safety, and headwire-agent"
+echo "== building head and unified headwire"
 cargo build --manifest-path "$repo/Cargo.toml" \
 	-p head --bin head \
-	-p headwire-safety --bin headwire-safety \
-	-p headwire-agent --bin headwire-agent >/dev/null
+	-p headwire --bin headwire >/dev/null
 target_dir="${CARGO_TARGET_DIR:-$repo/target}/debug"
 cp "$target_dir/head" "$P/head"
-cp "$target_dir/headwire-safety" "$P/headwire-safety"
-cp "$target_dir/headwire-agent" "$P/headwire-agent"
+cp "$target_dir/headwire" "$P/headwire"
 
-echo "== starting ubusd and headwire-safety"
+echo "== starting ubusd"
 ubusd -s "$sock" >/dev/null 2>&1 &
 ubusd_pid=$!
 i=0
@@ -71,28 +68,19 @@ while [ ! -S "$sock" ]; do
 	sleep 0.1
 done
 
-HW_PREFIX="$P" "$P/headwire-safety" &
-safety_pid=$!
-i=0
-until ubus -s "$sock" list headwire.safety >/dev/null 2>&1; do
-	i=$((i + 1))
-	[ "$i" -gt 50 ] && fail "headwire-safety never registered"
-	sleep 0.1
-done
-
 echo "== generating WIRE identity"
-# identity_load_or_create runs before seed_load, so pointing at a missing seed
+# identity::load_or_create runs before seed::load, so pointing at a missing seed
 # generates static.key + static.pub and exits immediately.
-"$P/headwire-agent" -d "$agent_state" -b "$P/missing-seed.json" -B >/dev/null 2>&1 || true
-[ -s "$agent_state/identity/static.pub" ] || fail "headwire-agent did not generate static.pub"
-wire_pub=$(od -An -tx1 -v "$agent_state/identity/static.pub" | tr -d ' \n')
+"$P/headwire" --agent-only -d "$wire_state" -b "$P/missing-seed.json" -B >/dev/null 2>&1 || true
+[ -s "$wire_state/identity/static.pub" ] || fail "headwire did not generate static.pub"
+wire_pub=$(od -An -tx1 -v "$wire_state/identity/static.pub" | tr -d ' \n')
 [ "${#wire_pub}" -eq 64 ] || fail "unexpected wire_pub length (${#wire_pub}): $wire_pub"
 
 port=$((20000 + ($$ % 30000)))
 
 echo "== bootstrapping HEAD state and enrolling WIRE"
 "$P/head" bootstrap --state "$head_state" --site test-site \
-	--endpoint "127.0.0.1:$port" --mgmt-vlan 99 > "$agent_state/bootstrap.json"
+	--endpoint "127.0.0.1:$port" --mgmt-vlan 99 > "$wire_state/bootstrap.json"
 
 pending_json=$("$P/head" registry add-pending --state "$head_state" --site test-site --pubkey "$wire_pub")
 wire_id=$(printf '%s\n' "$pending_json" | jq -r '.wire_id')
@@ -168,10 +156,18 @@ echo "== proposing generation 1"
 write_intent "$P/intent1.json" "Test Site Gen 1" "Headwires-Test-1"
 "$P/head" intent propose --state "$head_state" --file "$P/intent1.json" >/dev/null
 
-echo "== starting head serve and headwire-agent"
+echo "== starting head serve and ONE unified headwire daemon"
 start_head
-"$P/headwire-agent" -d "$agent_state" -u "$sock" -B &
-agent_pid=$!
+HW_PREFIX="$P" "$P/headwire" -B &
+wire_pid=$!
+
+i=0
+until ubus -s "$sock" list headwire.safety >/dev/null 2>&1 \
+	&& ubus -s "$sock" list headwire.upgrade >/dev/null 2>&1; do
+	i=$((i + 1))
+	[ "$i" -gt 50 ] && fail "unified headwire never registered ubus objects"
+	sleep 0.1
+done
 
 echo "== waiting for convergence to generation 1"
 wait_converged 1

@@ -2,9 +2,9 @@
 #
 # headwire-apply — copy the running generation over /etc/config and reload.
 #
-# Called only by headwire-safety, never by the agent. Exit non-zero if the
-# reload fails; design section 6.4 step 6 turns that into a reboot, so the
-# status this returns is load-bearing rather than informational.
+# Called only by headwire's safety subsystem. Exit non-zero if the reload
+# fails; design section 6.4 step 6 turns that into a reboot, so the status
+# this returns is load-bearing rather than informational.
 
 RUNNING=/etc/headwire/config/running
 TARGET=/etc/config
@@ -26,7 +26,7 @@ for existing in "$TARGET"/*; do
 done
 
 # Only regular files directly in config/ are copied. The tarball is unpacked
-# into a fresh generation directory (store.c), and this is the second half of
+# into a fresh generation directory (store.rs), and this is the second half of
 # that containment: anything the unpack created outside this shape is ignored
 # rather than installed.
 for src in "$RUNNING"/config/*; do

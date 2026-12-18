@@ -13,7 +13,7 @@ use base64::Engine;
 /// Cap on decoded inline tarball size (design §6.4).
 pub const HW_TARBALL_MAX: usize = 512 * 1024;
 
-/// All filesystem paths owned or invoked by `headwire-safety`, rooted at `HW_PREFIX`.
+/// All filesystem paths owned or invoked by `headwire`, rooted at `HW_PREFIX`.
 #[derive(Debug, Clone)]
 pub struct Paths {
     pub root: PathBuf,
@@ -29,6 +29,8 @@ pub struct Paths {
     pub apply_tmp: PathBuf,
     pub apply_bin: PathBuf,
     pub reboot_bin: PathBuf,
+    pub sysupgrade_bin: PathBuf,
+    pub board_name: PathBuf,
     pub tar_bin: PathBuf,
     pub ubus_sock: PathBuf,
 }
@@ -61,6 +63,8 @@ impl Paths {
             apply_tmp: join("/var/run/headwire-apply.tar.gz"),
             apply_bin: join("/sbin/headwire-apply"),
             reboot_bin: join("/sbin/reboot"),
+            sysupgrade_bin: join("/sbin/sysupgrade"),
+            board_name: join("/tmp/sysinfo/board_name"),
             tar_bin: join("/bin/tar"),
             ubus_sock: join("/var/run/ubus/ubus.sock"),
         }
@@ -72,7 +76,7 @@ fn mkdir_p_0700(path: &Path) -> Result<()> {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
         Err(e) => {
-            eprintln!("headwire-safety: mkdir {}: {e}", path.display());
+            eprintln!("headwire: mkdir {}: {e}", path.display());
             Err(e).with_context(|| format!("mkdir {}", path.display()))
         }
     }
@@ -124,17 +128,13 @@ pub fn link_set(link: &Path, target: &str) -> Result<()> {
     let _ = fs::remove_file(&tmp);
 
     if let Err(e) = symlink(target, &tmp) {
-        eprintln!(
-            "headwire-safety: symlink {} -> {}: {e}",
-            tmp.display(),
-            target
-        );
+        eprintln!("headwire: symlink {} -> {}: {e}", tmp.display(), target);
         return Err(e.into());
     }
 
     if let Err(e) = fs::rename(&tmp, link) {
         eprintln!(
-            "headwire-safety: rename {} -> {}: {e}",
+            "headwire: rename {} -> {}: {e}",
             tmp.display(),
             link.display()
         );
@@ -234,9 +234,7 @@ pub fn store_stage(paths: &Paths, tarball: &str) -> Result<()> {
 
     let ok = matches!(status, Ok(s) if s.success());
     if !ok {
-        eprintln!(
-            "headwire-safety: unpack of {tarball} into generation {gen} failed"
-        );
+        eprintln!("headwire: unpack of {tarball} into generation {gen} failed");
         let _ = fs::remove_dir_all(&dir);
         bail!("unpack failed");
     }
@@ -246,14 +244,14 @@ pub fn store_stage(paths: &Paths, tarball: &str) -> Result<()> {
         return Err(e);
     }
 
-    eprintln!("headwire-safety: staged generation {gen}");
+    eprintln!("headwire: staged generation {gen}");
     Ok(())
 }
 
 /// §6.4 steps 2-3: `lastgood := running`, then `running := candidate`.
 pub fn store_commit(paths: &Paths) -> Result<()> {
     let Some(candidate) = link_target(&paths.candidate) else {
-        eprintln!("headwire-safety: commit with no candidate staged");
+        eprintln!("headwire: commit with no candidate staged");
         bail!("no candidate staged");
     };
 
@@ -267,9 +265,7 @@ pub fn store_commit(paths: &Paths) -> Result<()> {
         None => {
             let cand_boot = format!("{candidate}/bootstrap");
             if !has_config(paths, &cand_boot) {
-                eprintln!(
-                    "headwire-safety: refusing {candidate}: no bootstrap config to roll back to"
-                );
+                eprintln!("headwire: refusing {candidate}: no bootstrap config to roll back to");
                 bail!("no bootstrap config to roll back to");
             }
             link_set(&paths.bootstrap, &cand_boot)?;
@@ -281,31 +277,31 @@ pub fn store_commit(paths: &Paths) -> Result<()> {
     link_set(&paths.running, &candidate)?;
     let _ = fs::remove_file(&paths.candidate);
 
-    eprintln!("headwire-safety: running is now {candidate}, lastgood {running}");
+    eprintln!("headwire: running is now {candidate}, lastgood {running}");
     Ok(())
 }
 
 /// §6.4 step 6, and the >3 boot path: `running := lastgood` and apply.
 pub fn store_revert_lastgood(paths: &Paths) -> Result<()> {
     let Some(lastgood) = link_target(&paths.lastgood) else {
-        eprintln!("headwire-safety: no lastgood to revert to, falling through to bootstrap");
+        eprintln!("headwire: no lastgood to revert to, falling through to bootstrap");
         return store_revert_bootstrap(paths);
     };
 
     link_set(&paths.running, &lastgood)?;
-    eprintln!("headwire-safety: reverted to lastgood {lastgood}");
+    eprintln!("headwire: reverted to lastgood {lastgood}");
     store_apply(paths)
 }
 
 /// The >5 boot path: fabric formation and tunnel, nothing else.
 pub fn store_revert_bootstrap(paths: &Paths) -> Result<()> {
     let Some(bootstrap) = link_target(&paths.bootstrap) else {
-        eprintln!("headwire-safety: no bootstrap config held, nothing to revert to");
+        eprintln!("headwire: no bootstrap config held, nothing to revert to");
         bail!("no bootstrap config held");
     };
 
     link_set(&paths.running, &bootstrap)?;
-    eprintln!("headwire-safety: reverted to bootstrap-only config {bootstrap}");
+    eprintln!("headwire: reverted to bootstrap-only config {bootstrap}");
     store_apply(paths)
 }
 
@@ -321,7 +317,7 @@ pub fn store_promote_bootstrap(paths: &Paths) {
     }
 
     if link_set(&paths.bootstrap, &bootstrap).is_ok() {
-        eprintln!("headwire-safety: bootstrap config is now {bootstrap}");
+        eprintln!("headwire: bootstrap config is now {bootstrap}");
     }
 }
 
@@ -333,10 +329,7 @@ pub fn store_apply(paths: &Paths) -> Result<()> {
 
     if !status.success() {
         let code = status.code().unwrap_or(-1);
-        eprintln!(
-            "headwire-safety: {} exited {code}",
-            paths.apply_bin.display()
-        );
+        eprintln!("headwire: {} exited {code}", paths.apply_bin.display());
         bail!("headwire-apply exited {code}");
     }
 
@@ -373,7 +366,7 @@ pub fn store_prune(paths: &Paths) {
             continue;
         }
 
-        eprintln!("headwire-safety: pruning unreferenced generation {s}");
+        eprintln!("headwire: pruning unreferenced generation {s}");
         let _ = fs::remove_dir_all(entry.path());
     }
 }
@@ -384,7 +377,7 @@ pub fn store_has_candidate(paths: &Paths) -> bool {
 
 /// Sync filesystems and invoke reboot when a rollback reload itself fails.
 pub fn hw_reboot(paths: &Paths, why: &str) {
-    eprintln!("headwire-safety: rebooting: {why}");
+    eprintln!("headwire: rebooting: {why}");
     unsafe {
         libc::sync();
     }
@@ -404,7 +397,6 @@ mod tests {
         fs::create_dir_all(p.join("sbin")).unwrap();
         fs::create_dir_all(p.join("bin")).unwrap();
 
-        // Symlink real tar into scratch prefix
         let tar_path = Command::new("sh")
             .args(["-c", "command -v tar"])
             .output()
@@ -412,15 +404,17 @@ mod tests {
         let real_tar = String::from_utf8(tar_path.stdout).unwrap();
         symlink(real_tar.trim(), p.join("bin/tar")).unwrap();
 
-        // Stub headwire-apply that succeeds unless running/config/fail exists
         let cfg = p.join("etc/headwire/config");
         let apply_script = format!(
             "#!/bin/sh\nt=$(readlink \"{cfg}/running\")\n[ ! -e \"{cfg}/$t/config/fail\" ]\n",
             cfg = cfg.display()
         );
         fs::write(p.join("sbin/headwire-apply"), apply_script).unwrap();
-        fs::set_permissions(p.join("sbin/headwire-apply"), fs::Permissions::from_mode(0o755))
-            .unwrap();
+        fs::set_permissions(
+            p.join("sbin/headwire-apply"),
+            fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
 
         let paths = Paths::new(p.to_str().unwrap());
         store_init(&paths).unwrap();
@@ -469,7 +463,6 @@ mod tests {
     fn store_lifecycle_commit_promote_prune_and_revert() {
         let (dir, paths) = make_test_env();
 
-        // First apply: lastgood and bootstrap point to gen/1/bootstrap
         let tb_a = make_tarball(dir.path(), "a", true, Some(10));
         store_stage(&paths, &tb_a).unwrap();
         store_commit(&paths).unwrap();
@@ -486,7 +479,6 @@ mod tests {
         let mpath = paths.config_dir.join("gen/1/manifest.json");
         assert_eq!(manifest_read_generation(&mpath), Some(10));
 
-        // Second apply + promote
         let tb_b = make_tarball(dir.path(), "b", true, Some(20));
         store_stage(&paths, &tb_b).unwrap();
         store_commit(&paths).unwrap();
@@ -498,7 +490,6 @@ mod tests {
             Some("gen/2/bootstrap")
         );
 
-        // Third apply + promote + prune drops gen/1
         let tb_c = make_tarball(dir.path(), "c", true, Some(30));
         store_stage(&paths, &tb_c).unwrap();
         store_commit(&paths).unwrap();
@@ -508,11 +499,9 @@ mod tests {
         assert!(paths.gen_dir.join("2").exists());
         assert!(paths.gen_dir.join("3").exists());
 
-        // Revert to lastgood
         store_revert_lastgood(&paths).unwrap();
         assert_eq!(link_target(&paths.running).as_deref(), Some("gen/2"));
 
-        // Revert to bootstrap
         store_revert_bootstrap(&paths).unwrap();
         assert_eq!(
             link_target(&paths.running).as_deref(),
@@ -530,11 +519,9 @@ mod tests {
         assert!(decode_tarball_b64("not!valid!b64!").is_err());
         assert!(decode_tarball_b64("aGVs bG8=").is_err());
 
-        // Exceeds HW_TARBALL_MAX
         let big = B64_STANDARD.encode(vec![0u8; HW_TARBALL_MAX + 1]);
         assert!(decode_tarball_b64(&big).is_err());
 
-        // Exactly HW_TARBALL_MAX succeeds
         let exact = B64_STANDARD.encode(vec![42u8; HW_TARBALL_MAX]);
         assert_eq!(decode_tarball_b64(&exact).unwrap().len(), HW_TARBALL_MAX);
     }
@@ -547,15 +534,12 @@ mod tests {
         fs::write(&p, r#"{"generation": 42, "wire_id": "w1"}"#).unwrap();
         assert_eq!(manifest_read_generation(&p), Some(42));
 
-        // Zero is rejected
         fs::write(&p, r#"{"generation": 0}"#).unwrap();
         assert_eq!(manifest_read_generation(&p), None);
 
-        // Nested only is rejected
         fs::write(&p, r#"{"nested": {"generation": 7}}"#).unwrap();
         assert_eq!(manifest_read_generation(&p), None);
 
-        // String value is rejected
         fs::write(&p, r#"{"generation": "42"}"#).unwrap();
         assert_eq!(manifest_read_generation(&p), None);
     }

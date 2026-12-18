@@ -25,7 +25,7 @@ hatch for people who want more is the code itself, not a config option.
 
 Caps are a prose convention only. Identifiers, paths and package names stay
 lowercase: `wire_id`, `wires.signed`, `head_endpoint`, `/etc/headwire/`,
-`headwire-agent`, `headwires-feed`.
+`headwire`, `headwires-feed`.
 
 **"WIRE" always means a unit, never a cable.** Physical links are written "wired
 link", "wired uplink", "wired trunk". This matters in code comments and log
@@ -40,14 +40,13 @@ shim between two things in this tree, you have misread the layout.
 
 ```
 headwires/
-  Cargo.toml                Rust workspace (`proto`, `head`, `feed/headwire-safety`, `feed/headwire-agent`)
+  Cargo.toml                Rust workspace (`proto`, `head`, `feed/headwire`)
   doc/design.md             the spec, section-numbered; cite §N in commits
   flake.nix                 dev shells (`nix develop .#head` / `.#device`) and OpenWrt SDK (`nix run .#sdk`)
   proto/                    Rust — shared `headwire-proto` crate (identity, Noise, pure-Rust ubus wire codec/client/provider)
   feed/                     OpenWrt package feed — the on-device half
-    headwire-safety/        Rust + sh — commit-confirm watchdog, boot counter
+    headwire/               Rust + sh — unified daemon: commit-confirm watchdog (`headwire.safety`), `sysupgrade` verifier/trigger (`headwire.upgrade`), Noise transport & ubus relay
     headwire-fabric/        Rust — announcements, port roles, uplink election, DPP glue
-    headwire-agent/         Rust — Noise transport, ubus proxy
     headwire-wifi/          Rust — hostapd/wpa_supplicant glue, backhaul vifs
     headwire-base/          meta-package, uci-defaults, sysupgrade.conf
   head/                     Rust — the controller
@@ -58,16 +57,16 @@ headwires/
     bench/                  manual hardware bench driver (`hw-bench`)
     harness/                PDU + managed-switch control for hardware CI
     interop/                Noise + agent relay + ubus host integration suite
-    safety/                 watchdog + bootcount + 90 s rollback host suite
-    serve/                  full Phase 2 E2E suite (`head serve` ↔ `headwire-agent` ↔ `ubusd` ↔ `headwire-safety`)
+    safety/                 watchdog + bootcount + upgrade check + 90 s rollback host suite
+    serve/                  full Phase 2 E2E suite (`head serve` ↔ unified `headwire` ↔ `ubusd`)
     scenarios/              failure injection fixtures, see design §10
   deploy/                   container images, service units, release automation
 ```
 
 The entire monorepo (`proto/`, `head/`, `feed/`) is **pure Rust**
-(`headwire-proto`, `head`, `headwire-safety`, `headwire-agent`). On-device
-daemons communicate with OpenWrt `ubusd` directly over `/var/run/ubus/ubus.sock`
-with zero C FFI, and are built as stripped static musl binaries
+(`headwire-proto`, `head`, `headwire`). The unified on-device daemon
+communicates with OpenWrt `ubusd` directly over `/var/run/ubus/ubus.sock`
+with zero C FFI, and is built as a stripped static musl binary
 (`--profile release-device`) targeting Tier-2 musl architectures
 (`aarch64`/`armv7`/`x86_64`). Binary size remains a live constraint (§2).
 
@@ -83,7 +82,7 @@ upstream ASU's job.
 | Check | Command |
 |---|---|
 | All unit tests | `cargo test --workspace` |
-| Device release binaries | `cargo build --profile release-device -p headwire-safety -p headwire-agent --bin headwire-agent` |
+| Device release binary | `cargo build --profile release-device -p headwire --bin headwire` |
 | Watchdog & rollback suite | `nix develop .#device --command sh test/safety/run.sh` |
 | Noise & ubus relay suite | `nix develop --command sh test/interop/run.sh` |
 | Full Phase 2 E2E suite | `nix develop --command sh test/serve/run.sh` |
@@ -101,9 +100,13 @@ If a change would violate one, stop and raise it rather than working around it.
    management transport runs *over* the fabric — a circular dependency here is
    fatal, not merely inconvenient.
 
-2. **The watchdog is independent of the transport.** `headwire-safety` must not
-   link the agent, share its process, or depend on its state. A config that
-   severs the transport must still roll back.
+2. **The watchdog never trusts transport state.** Inside the unified `headwire`
+   daemon, the safety loop runs `boot_sequence()` before any network or agent
+   activity and accepts only a one-way `confirm` over ubus — never reading
+   agent session state. If `headwire` crashes inside a confirm window, `procd`
+   respawns it, it sees `/var/run/headwire.pending` on startup, and rolls back
+   to `lastgood` immediately. A config that severs the transport must still
+   roll back.
 
 3. **Never bridge a port before authentication.** Quarantine → announcement seen
    → Noise handshake → *then* bridge membership. An announcement is an
@@ -154,24 +157,28 @@ assumption and leave it unmarked.
 
 ## Current status
 
-- **Workspace (`proto/`, `head/`, `feed/headwire-safety`, `feed/headwire-agent`):**
-  Pure Rust, zero warnings, `cargo test --workspace` green (62 tests).
+- **Workspace (`proto/`, `head/`, `feed/headwire`):**
+  Pure Rust, zero warnings, `cargo test --workspace` green.
   `headwire-proto` is the single source of truth for device/site IDs (`wire_id`,
   `site_id8`, `fingerprint`), `Noise_XX_25519_ChaChaPoly_BLAKE2s` over `snow`,
   and the pure-Rust OpenWrt `ubus` codec, sync client, and object provider.
 - **Phase 0 (Feed & ASU):** `headwire-base` complete, `head/src/asu` and
   `head/src/hcl` working; `head build` builds and SHA-256-verifies GL-MT3000
   images via public ASU.
-- **Phase 1 (`headwire-safety`):** Atomic symlink store, 90 s commit-confirm,
-  persistent boot counter + 300 s `CLOCK_BOOTTIME` clear, inline `tarball_b64`
-  apply, `generation` in `status`, runtime `HW_PREFIX` support. Verified by
-  `test/safety/run.sh`.
-- **Phase 2 (`headwire-agent` + `head`):** Noise XX transport with multi-pin
-  and dial-all (1 s→60 s backoff), `umdns` browse, byte-for-byte `ubusd` relay,
-  DNS-SD `_headwire._tcp` discovery, SQLite WAL key registry (`wires.signed` /
-  `heads.signed`), SQLite WAL intent store, deterministic UCI renderer, and the
-  `head serve` controller reconciler (`apply` → `confirm`). Verified by
-  `test/interop/run.sh` and `test/serve/run.sh`.
+- **Phase 1 & 2 (`headwire` + `head`):** Unified `headwire` binary combining:
+  - `headwire.safety`: atomic symlink store, 90 s commit-confirm, persistent
+    boot counter + 300 s `CLOCK_BOOTTIME` clear, `HW_PENDING` crash-in-window
+    rollback on `procd` respawn, inline `tarball_b64` apply, `generation` in
+    `status`, runtime `HW_PREFIX` support.
+  - `headwire.upgrade`: Rust `sysupgrade` verification (`verify_sha256`,
+    OpenWrt `fwtool` `FWx0` trailer parsing, board compatibility check) and
+    `sysupgrade` trigger (refused while `confirm_pending` is true).
+  - Agent transport: Noise XX with multi-pin and dial-all (1 s→60 s backoff),
+    `umdns` browse, byte-for-byte `ubusd` relay.
+  - Controller (`head`): DNS-SD `_headwire._tcp` discovery, SQLite WAL key
+    registry (`wires.signed` / `heads.signed`), SQLite WAL intent store,
+    deterministic UCI renderer, and `head serve` reconciler (`apply` → `confirm`).
+  Verified by `test/safety/run.sh`, `test/interop/run.sh`, and `test/serve/run.sh`.
 - **Hardware:** OpenWrt 25.12.5 SDK `.apk` packaging (`feed/sdk-build.sh`)
   targets `mediatek/filogic`; **nothing has run on hardware yet** (bench is
   three GL-MT3000 units with `test/bench/hw-bench`).

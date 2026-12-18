@@ -1,0 +1,93 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust:
+    name: Rust (fmt, clippy, test)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
+
+  shellcheck:
+    name: ShellCheck
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: shellcheck test/safety/run.sh test/interop/run.sh test/serve/run.sh feed/sdk-build.sh
+
+  cross-device:
+    name: Cross-compile headwire (aarch64 musl)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@v2
+      - name: Build static headwire binary
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: rust-lld
+        run: |
+          cargo build --profile release-device --target aarch64-unknown-linux-musl -p headwire --bin headwire
+          ls -lh target/aarch64-unknown-linux-musl/release-device/headwire
+          file target/aarch64-unknown-linux-musl/release-device/headwire
+
+  host-e2e:
+    name: Host E2E (ubusd + interop, serve, safety)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install build and test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake pkg-config libjson-c-dev jq gcc git
+      - name: Build and install libubox and ubus (ubus-as-root)
+        run: |
+          set -euo pipefail
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+
+          git clone --depth 1 https://git.openwrt.org/project/libubox.git "$tmp/libubox"
+          cmake -S "$tmp/libubox" -B "$tmp/libubox/build" \
+            -DCMAKE_INSTALL_PREFIX=/usr/local \
+            -DBUILD_LUA=OFF \
+            -DBUILD_EXAMPLES=OFF
+          cmake --build "$tmp/libubox/build" -j"$(nproc)"
+          sudo cmake --install "$tmp/libubox/build"
+
+          git clone --depth 1 https://git.openwrt.org/project/ubus.git "$tmp/ubus"
+          grep -qF 'if (!cl || !cl->uid || !obj)' "$tmp/ubus/ubusd_acl.c"
+          sed -i 's/if (!cl || !cl->uid || !obj)/if (1)/' "$tmp/ubus/ubusd_acl.c"
+          cmake -S "$tmp/ubus" -B "$tmp/ubus/build" \
+            -DCMAKE_INSTALL_PREFIX=/usr/local \
+            -DCMAKE_PREFIX_PATH=/usr/local \
+            -DBUILD_LUA=OFF \
+            -DBUILD_EXAMPLES=OFF
+          cmake --build "$tmp/ubus/build" -j"$(nproc)"
+          sudo cmake --install "$tmp/ubus/build"
+
+          sudo ldconfig
+          echo "/usr/local/sbin" >> "$GITHUB_PATH"
+      - name: Run interop test
+        run: sh test/interop/run.sh
+      - name: Run serve test
+        run: sh test/serve/run.sh
+      - name: Run safety test
+        run: sh test/safety/run.sh

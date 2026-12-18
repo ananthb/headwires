@@ -1,11 +1,11 @@
 [package]
-name = "headwire-agent"
+name = "headwire"
 version = "0.1.0"
 edition = "2021"
-description = "Headwires device management agent"
+description = "Headwires unified on-device daemon (safety, upgrade, agent)"
 
 [[bin]]
-name = "headwire-agent"
+name = "headwire"
 path = "src/main.rs"
 
 [[bin]]
@@ -18,11 +18,13 @@ path = "src/bin/test_provider.rs"
 
 [dependencies]
 anyhow = "1"
+base64 = "0.22"
 headwire-proto = { path = "../../proto" }
 hex = "0.4"
 libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
 snow = "0.9"
 zeroize = { version = "1", features = ["derive"] }
 

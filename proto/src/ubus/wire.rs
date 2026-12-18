@@ -172,7 +172,8 @@ pub fn read_wire_msg<R: Read>(r: &mut R) -> Result<RawMessage> {
         bail!("ubus message version {}", hdr[0]);
     }
 
-    let cont_len = (u32::from_be_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]) & BLOB_LEN_MASK) as usize;
+    let cont_len =
+        (u32::from_be_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]) & BLOB_LEN_MASK) as usize;
     if !(4..=MAX_CONTAINER_LEN).contains(&cont_len) {
         bail!("ubus container length {cont_len} out of range");
     }
@@ -759,7 +760,9 @@ mod tests {
                         provider.reply_status(&req, STATUS_OK).unwrap();
                     }
                     _ => {
-                        provider.reply_status(&req, STATUS_METHOD_NOT_FOUND).unwrap();
+                        provider
+                            .reply_status(&req, STATUS_METHOD_NOT_FOUND)
+                            .unwrap();
                     }
                 }
             }
@@ -779,10 +782,16 @@ mod tests {
             String::from_utf8_lossy(&list_out.stderr)
         );
         let list_str = String::from_utf8_lossy(&list_out.stdout);
-        assert!(list_str.contains("'headwire.proto_test'"), "got:\n{list_str}");
+        assert!(
+            list_str.contains("'headwire.proto_test'"),
+            "got:\n{list_str}"
+        );
         assert!(list_str.contains("\"echo\""), "got:\n{list_str}");
         assert!(list_str.contains("\"msg\":\"String\""), "got:\n{list_str}");
-        assert!(list_str.contains("\"count\":\"Integer\""), "got:\n{list_str}");
+        assert!(
+            list_str.contains("\"count\":\"Integer\""),
+            "got:\n{list_str}"
+        );
         assert!(list_str.contains("\"ping\""), "got:\n{list_str}");
 
         // 2. Verify `ubus call` invokes our pure-Rust provider and gets JSON back

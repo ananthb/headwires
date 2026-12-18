@@ -32,8 +32,7 @@ define Package/headwire-base
   # only.
   #
   DEPENDS:= \
-	+headwire-safety \
-	+headwire-agent \
+	+headwire \
 	+headwire-fabric \
 	+headwire-wifi \
 	+wpad-openssl \

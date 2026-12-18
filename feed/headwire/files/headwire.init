@@ -1,0 +1,26 @@
+#!/bin/sh /etc/rc.common
+#
+# headwire — unified on-device daemon (design §3, §4, §6.4, §8)
+#
+# Starts before the network (START=09) so boot-loop recovery and pending-confirm
+# rollback land before any suspect configuration is applied. The management
+# transport dials out with exponential backoff once the network comes up.
+
+START=09
+STOP=99
+
+USE_PROCD=1
+PROG=/sbin/headwire
+
+start_service() {
+	procd_open_instance
+	procd_set_param command "$PROG"
+	procd_set_param stderr 1
+
+	# Respawn: if headwire crashes inside a commit-confirm window, procd
+	# restarts it and headwire immediately sees /var/run/headwire.pending
+	# and rolls back to lastgood. The daemon distinguishes a respawn from
+	# a fresh boot via /var/run/headwire.booted so bootcount is unaffected.
+	procd_set_param respawn
+	procd_close_instance
+}

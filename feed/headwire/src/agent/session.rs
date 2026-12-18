@@ -22,7 +22,7 @@ use headwire_proto::noise::{
     MISSED_LIMIT, NOISE_PATTERN, REKEY_EVERY, TAG_LEN,
 };
 
-use crate::seed::EndpointAddr;
+use super::seed::EndpointAddr;
 
 pub const MAX_HEADS: usize = 8;
 const HW_CHUNK: usize = 4096;
@@ -69,9 +69,7 @@ pub fn dial_any_pin<S: Read + Write>(
         return dial_sync(stream, static_key, &pins[0], site_id);
     }
 
-    let params: snow::params::NoiseParams = NOISE_PATTERN
-        .parse()
-        .context("parse Noise pattern")?;
+    let params: snow::params::NoiseParams = NOISE_PATTERN.parse().context("parse Noise pattern")?;
     let pro = prologue(site_id);
     let mut hs = snow::Builder::new(params)
         .local_private_key(&static_key.private)
@@ -147,7 +145,12 @@ fn connect_tcp(ep: &EndpointAddr) -> Result<TcpStream> {
     Err(last_err.unwrap()).context("connect failed")
 }
 
-fn run_once(ep: &EndpointAddr, discovered: bool, cfg: &SessionConfig, backoff: &mut Duration) -> Result<()> {
+fn run_once(
+    ep: &EndpointAddr,
+    discovered: bool,
+    cfg: &SessionConfig,
+    backoff: &mut Duration,
+) -> Result<()> {
     let mut tcp = connect_tcp(ep)?;
     let _ = tcp.set_nodelay(true);
     tcp.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
@@ -164,7 +167,7 @@ fn run_once(ep: &EndpointAddr, discovered: bool, cfg: &SessionConfig, backoff: &
     *backoff = Duration::ZERO;
 
     eprintln!(
-        "headwire-agent: session up with {}{}",
+        "headwire: session up with {}{}",
         ep.host,
         if discovered { " (discovered)" } else { "" }
     );
@@ -219,7 +222,8 @@ fn run_once(ep: &EndpointAddr, discovered: bool, cfg: &SessionConfig, backoff: &
                     rbuf.extend_from_slice(&tmp[..n]);
                     let mut consumed = 0usize;
                     while rbuf.len() - consumed >= 2 {
-                        let frame_len = u16::from_be_bytes([rbuf[consumed], rbuf[consumed + 1]]) as usize;
+                        let frame_len =
+                            u16::from_be_bytes([rbuf[consumed], rbuf[consumed + 1]]) as usize;
                         if rbuf.len() - consumed < 2 + frame_len {
                             break;
                         }
@@ -252,7 +256,8 @@ fn run_once(ep: &EndpointAddr, discovered: bool, cfg: &SessionConfig, backoff: &
                         rbuf.drain(..consumed);
                     }
                 }
-                Err(e) if e.kind() == ErrorKind::Interrupted || e.kind() == ErrorKind::WouldBlock => {}
+                Err(e)
+                    if e.kind() == ErrorKind::Interrupted || e.kind() == ErrorKind::WouldBlock => {}
                 Err(e) => return Err(e).context("TCP read error"),
             }
         }
@@ -265,7 +270,8 @@ fn run_once(ep: &EndpointAddr, discovered: bool, cfg: &SessionConfig, backoff: &
                     send_typed(&mut tcp, &mut transport, FRAME_DATA, &ubuf[..n])
                         .context("send to HEAD failed")?;
                 }
-                Err(e) if e.kind() == ErrorKind::Interrupted || e.kind() == ErrorKind::WouldBlock => {}
+                Err(e)
+                    if e.kind() == ErrorKind::Interrupted || e.kind() == ErrorKind::WouldBlock => {}
                 Err(e) => return Err(e).context("ubus read error"),
             }
         }
@@ -281,8 +287,7 @@ fn run_once(ep: &EndpointAddr, discovered: bool, cfg: &SessionConfig, backoff: &
             next_keepalive = now + DEFAULT_KEEPALIVE;
         }
         if now >= next_rekey {
-            send_typed(&mut tcp, &mut transport, FRAME_REKEY, &[])
-                .context("rekey send failed")?;
+            send_typed(&mut tcp, &mut transport, FRAME_REKEY, &[]).context("rekey send failed")?;
             transport.rekey_outgoing();
             next_rekey = now + REKEY_EVERY;
         }
@@ -292,7 +297,7 @@ fn run_once(ep: &EndpointAddr, discovered: bool, cfg: &SessionConfig, backoff: &
 /// Spawns a background thread maintaining a Noise session + ubus relay to `ep`.
 pub fn spawn_endpoint(ep: EndpointAddr, discovered: bool, cfg: SessionConfig) {
     eprintln!(
-        "headwire-agent: dialling {}:{}{}",
+        "headwire: dialling {}:{}{}",
         ep.host,
         ep.port,
         if discovered { " (discovered)" } else { "" }
@@ -302,7 +307,7 @@ pub fn spawn_endpoint(ep: EndpointAddr, discovered: bool, cfg: SessionConfig) {
         let mut backoff = Duration::ZERO;
         loop {
             if let Err(e) = run_once(&ep, discovered, &cfg, &mut backoff) {
-                eprintln!("headwire-agent: {}:{}: {e:#}", ep.host, ep.port);
+                eprintln!("headwire: {}:{}: {e:#}", ep.host, ep.port);
             }
             backoff = if backoff.is_zero() {
                 BACKOFF_BASE
@@ -328,7 +333,6 @@ mod tests {
         let site = "multi-pin-site";
         let pins = vec![head1.public, head2.public];
 
-        // Server presents head2 (second pin) -> succeeds.
         let (mut a, mut b) = UnixStream::pair().unwrap();
         let head2_priv = head2.private;
         let expected_wire_pub = wire.public;
@@ -353,7 +357,6 @@ mod tests {
         dial_any_pin(&mut a, &wire, &pins, site).unwrap();
         srv.join().unwrap();
 
-        // Server presents rogue key -> rejected before msg3.
         let (mut a2, mut b2) = UnixStream::pair().unwrap();
         let rogue_priv = rogue.private;
         let srv2 = thread::spawn(move || {

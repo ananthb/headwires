@@ -60,8 +60,7 @@ fn run() -> Result<()> {
     let head_pub = decode_hex_32("HW_HEAD_PUB")?;
 
     let kp = keypair_from_private(s_priv);
-    let mut stream =
-        TcpStream::connect(format!("{host}:{port}")).context("connect failed")?;
+    let mut stream = TcpStream::connect(format!("{host}:{port}")).context("connect failed")?;
 
     let mut tr = dial_sync(&mut stream, &kp, &head_pub, &site)?;
 

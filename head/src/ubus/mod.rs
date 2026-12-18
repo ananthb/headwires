@@ -340,7 +340,8 @@ where
         bail!("ubus message version {}", hdr[0]);
     }
 
-    let cont_len = (u32::from_be_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]) & BLOB_LEN_MASK) as usize;
+    let cont_len =
+        (u32::from_be_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]) & BLOB_LEN_MASK) as usize;
     if !(4..=MAX_CONTAINER_LEN).contains(&cont_len) {
         bail!("ubus container length {cont_len} out of range");
     }
@@ -441,7 +442,9 @@ mod tests {
 
         let client = Client::connect(client_io).await.unwrap();
         let err = client.lookup("restricted").await.unwrap_err();
-        let st = err.downcast_ref::<StatusError>().expect("expected StatusError");
+        let st = err
+            .downcast_ref::<StatusError>()
+            .expect("expected StatusError");
         assert_eq!(st.code, STATUS_PERMISSION_DENIED);
         assert_eq!(st.to_string(), "ubus: permission denied");
 

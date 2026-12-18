@@ -3,8 +3,7 @@ resolver = "2"
 members = [
     "proto",
     "head",
-    "feed/headwire-safety",
-    "feed/headwire-agent",
+    "feed/headwire",
 ]
 
 [profile.release-device]

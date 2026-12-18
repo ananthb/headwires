@@ -11,7 +11,7 @@ use std::time::Duration;
 use headwire_proto::ubus::UbusConn;
 use serde_json::{Map, Value};
 
-use crate::seed::EndpointAddr;
+use super::seed::EndpointAddr;
 
 const BROWSE_TIMEOUT: Duration = Duration::from_secs(3);
 

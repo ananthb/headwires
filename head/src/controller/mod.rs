@@ -107,8 +107,8 @@ impl Controller {
 
         create_dir_0700(&cfg.state_dir)?;
 
-        let static_key = load_or_create_key(&cfg.state_dir.join("head.key"))
-            .context("head static key")?;
+        let static_key =
+            load_or_create_key(&cfg.state_dir.join("head.key")).context("head static key")?;
 
         let reg = Arc::new(
             registry::Registry::open(&cfg.state_dir, &cfg.site_id).context("open registry")?,
@@ -167,11 +167,7 @@ impl Controller {
     /// Listens on `listen_addr`, optionally announces via mDNS (§6.5), and
     /// serves gateway sessions until `shutdown` signals `true` (or its sender
     /// drops).
-    pub async fn serve(
-        &self,
-        listen_addr: &str,
-        shutdown: watch::Receiver<bool>,
-    ) -> Result<()> {
+    pub async fn serve(&self, listen_addr: &str, shutdown: watch::Receiver<bool>) -> Result<()> {
         let bind_addr = if listen_addr.is_empty() {
             format!("0.0.0.0:{}", gateway::MGMT_PORT)
         } else if listen_addr.starts_with(':') {
@@ -312,11 +308,7 @@ fn cleanup_session(inner: &ControllerInner, ws: &Arc<WireSession>) {
     }
 }
 
-async fn reconcile(
-    inner: &ControllerInner,
-    ws: &WireSession,
-    client: &ubus::Client,
-) -> Result<()> {
+async fn reconcile(inner: &ControllerInner, ws: &WireSession, client: &ubus::Client) -> Result<()> {
     let _guard = ws.reconcile_mu.lock().await;
 
     // 1. Read current safety status over ubus.
@@ -592,7 +584,10 @@ mod tests {
         assert_eq!(parsed["site_id"], "home-site");
         assert_eq!(parsed["head_verify"], hex::encode(verify.as_bytes()));
         assert_eq!(parsed["mgmt_vlan"], 4094);
-        assert_eq!(parsed["head_statics"], json!([hex::encode(head_key.public)]));
+        assert_eq!(
+            parsed["head_statics"],
+            json!([hex::encode(head_key.public)])
+        );
         assert_eq!(parsed["head_endpoints"], json!(eps));
 
         // Optional fields omitted when empty / 0.
@@ -1146,7 +1141,10 @@ mod tests {
             .await
             .expect("serve did not exit after shutdown")
             .expect("serve task panicked");
-        assert!(res.is_ok(), "serve returned error on clean shutdown: {res:?}");
+        assert!(
+            res.is_ok(),
+            "serve returned error on clean shutdown: {res:?}"
+        );
         ctrl.close();
     }
 }

@@ -1,5 +1,5 @@
 //! Interop fixture: a real ubus object served over a real `ubusd`, standing in
-//! for `headwire-safety`'s ubus surface. The HEAD client calling this through
+//! for `headwire`'s ubus surface. The HEAD client calling this through
 //! the Noise tunnel and the agent's relay is the §6.2 proof.
 //!
 //! Test harness only; never installed on devices.

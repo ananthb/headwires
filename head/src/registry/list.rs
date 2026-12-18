@@ -156,8 +156,9 @@ pub fn verify_heads(
         if body.len() < elen {
             bail!("heads.signed endpoint truncated at entry {}", i);
         }
-        let endpoint = String::from_utf8(body[..elen].to_vec())
-            .map_err(|e| anyhow::anyhow!("heads.signed endpoint invalid utf-8 at entry {}: {}", i, e))?;
+        let endpoint = String::from_utf8(body[..elen].to_vec()).map_err(|e| {
+            anyhow::anyhow!("heads.signed endpoint invalid utf-8 at entry {}: {}", i, e)
+        })?;
         body = &body[elen..];
         entries.push(HeadEntry {
             head_id,
@@ -178,10 +179,7 @@ fn check_envelope<'a>(
     site: [u8; 8],
 ) -> Result<&'a [u8]> {
     if blob.len() < HEADER_LEN + SIGNATURE_LEN {
-        bail!(
-            "list is {} bytes, shorter than any valid list",
-            blob.len()
-        );
+        bail!("list is {} bytes, shorter than any valid list", blob.len());
     }
 
     let (payload, sig_slice) = blob.split_at(blob.len() - SIGNATURE_LEN);

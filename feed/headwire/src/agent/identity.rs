@@ -73,7 +73,7 @@ pub fn load_or_create(state_dir: &Path) -> Result<Identity> {
             let kp = generate_keypair();
             write_atomic(&key_path, &kp.private, 0o600)
                 .with_context(|| format!("cannot persist identity at {}", key_path.display()))?;
-            eprintln!("headwire-agent: generated device identity");
+            eprintln!("headwire: generated device identity");
             kp
         }
     };
@@ -83,10 +83,13 @@ pub fn load_or_create(state_dir: &Path) -> Result<Identity> {
     // The pub file is what adoption tooling reads; rewrite unconditionally
     // so it can never disagree with the private half.
     if let Err(e) = write_atomic(&pub_path, &keypair.public, 0o644) {
-        eprintln!("headwire-agent: warning: could not write {}: {e:#}", pub_path.display());
+        eprintln!(
+            "headwire: warning: could not write {}: {e:#}",
+            pub_path.display()
+        );
     }
 
-    eprintln!("headwire-agent: wire_id {}", hex::encode(wid));
+    eprintln!("headwire: wire_id {}", hex::encode(wid));
 
     Ok(Identity {
         keypair,
@@ -126,6 +129,9 @@ mod tests {
 
         let id = load_or_create(dir.path()).unwrap();
         assert_eq!(fs::read(id_dir.join("static.key")).unwrap().len(), 32);
-        assert_eq!(fs::read(id_dir.join("static.pub")).unwrap(), id.keypair.public);
+        assert_eq!(
+            fs::read(id_dir.join("static.pub")).unwrap(),
+            id.keypair.public
+        );
     }
 }

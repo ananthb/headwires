@@ -92,12 +92,9 @@ async fn run() -> Result<()> {
         let cl = ubus::Client::connect(uc).await?;
         let mut args = Map::new();
         args.insert("msg".to_string(), json!("direct"));
-        let reply = tokio::time::timeout(
-            Duration::from_secs(5),
-            cl.call("hwtest", "echo", args),
-        )
-        .await
-        .context("ubus direct call timed out")??;
+        let reply = tokio::time::timeout(Duration::from_secs(5), cl.call("hwtest", "echo", args))
+            .await
+            .context("ubus direct call timed out")??;
         println!("direct reply: {reply:?}");
         if reply.get("msg") != Some(&json!("direct"))
             || reply.get("from") != Some(&json!("c-provider"))
@@ -239,7 +236,10 @@ async fn run() -> Result<()> {
     );
     write_file_0600(Path::new(&opts.env_out), env.as_bytes())?;
 
-    eprintln!("interop gateway on {local_addr}, wire {} enrolled", p.wire_id);
+    eprintln!(
+        "interop gateway on {local_addr}, wire {} enrolled",
+        p.wire_id
+    );
 
     let (_shutdown_tx, shutdown_rx) = watch::channel(false);
     srv.serve(listener, shutdown_rx).await

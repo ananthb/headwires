@@ -191,7 +191,11 @@ fn valid_subnet(s: &str) -> Result<()> {
     if bits > 30 {
         bail!("{:?} leaves no room for hosts", s);
     }
-    let mask = if bits == 0 { 0u32 } else { !0u32 << (32 - bits) };
+    let mask = if bits == 0 {
+        0u32
+    } else {
+        !0u32 << (32 - bits)
+    };
     let ip_u32 = u32::from(v4);
     if (ip_u32 & mask) != ip_u32 {
         bail!("{:?} has host bits set", s);
@@ -335,7 +339,11 @@ impl Intent {
                 );
             }
             if !w.wan_port.is_empty() && !is_valid_port(&w.wan_port) {
-                bail!("wire {}: wan_port {:?} is not a port name", w.wire_id, w.wan_port);
+                bail!(
+                    "wire {}: wan_port {:?} is not a port name",
+                    w.wire_id,
+                    w.wan_port
+                );
             }
             for (port, profile) in &w.ports {
                 if !is_valid_port(port) {

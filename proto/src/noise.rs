@@ -144,9 +144,7 @@ pub fn dial_sync<S: Read + Write>(
     pinned_head: &[u8; 32],
     site_id: &str,
 ) -> Result<snow::TransportState> {
-    let params: snow::params::NoiseParams = NOISE_PATTERN
-        .parse()
-        .context("parse Noise pattern")?;
+    let params: snow::params::NoiseParams = NOISE_PATTERN.parse().context("parse Noise pattern")?;
     let pro = prologue(site_id);
     let mut hs = snow::Builder::new(params)
         .local_private_key(&static_key.private)

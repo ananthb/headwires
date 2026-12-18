@@ -9,7 +9,7 @@ WIREs.
 
 Casing is a convention, not a namespace: HEAD and WIRE are capitalised in prose
 so the two roles are unmissable, while identifiers, paths and package names stay
-lowercase (`wire_id`, `wires.signed`, `head_endpoint`, `headwire-agent`,
+lowercase (`wire_id`, `wires.signed`, `head_endpoint`, `headwire`,
 `/etc/headwire/`, `headwires-feed`). Collective artifacts take the plural,
 anything on a unit takes the singular.
 
@@ -133,15 +133,16 @@ procd service definitions rather than leaving it to the kernel's heuristics:
 
 ```
 most expendable   usteer, lldpd            purely optimisation
-                  headwire-agent           lose management, keep the network
                   dnsmasq (non-root)       DNS falls back to root
-protected         fabric daemon, netifd
+protected         headwire, fabric daemon, netifd
                   hostapd, wpa_supplicant  clients drop if these die
 most protected    dnsmasq (root only)      site-wide outage if this dies
 ```
 
-The agent being expendable is deliberate and consistent with §4: a WIRE that
-loses its tunnel keeps forwarding traffic and reconnects later.
+`headwire` is protected alongside the fabric daemon and `netifd` because it
+owns commit-confirm rollback (§6.4); if it is ever killed inside a confirm
+window, `procd` respawns it and it rolls back immediately on seeing
+`/var/run/headwire.pending`.
 
 ### 2.5 Published measurements, not a filter
 
@@ -200,21 +201,22 @@ purpose.
 
 ```
 feed/
+  headwire/           Rust + sh — unified daemon: watchdog (headwire.safety), sysupgrade (headwire.upgrade), Noise transport & ubus relay
   headwire-base/      meta-package, uci-defaults, sysupgrade.conf
-  headwire-safety/    Rust + sh — commit-confirm watchdog, boot counter — its own package
-  headwire-agent/     Rust — Noise transport, ubus proxy
   headwire-fabric/    Rust — fabric daemon, hotplug scripts, announcement protocol
   headwire-wifi/      Rust — hostapd/wpa_supplicant glue, backhaul vif management
 ```
 
-`headwire-safety` is its own package and shares nothing with the agent. §6.4
-requires the watchdog to be independent of the transport, since a config that
-severs the tunnel must still roll back; a shared package invites a shared
-process, and a shared process means the watchdog dies with the thing it exists
-to recover from. It is built first, before the transport exists.
+`headwire` is a single stripped static Rust binary, eliminating duplicate
+runtime and crypto overhead on flash-constrained WIREs. It starts early
+(`START=09`) under `procd` respawn and runs the safety boot sequence before any
+network or transport activity. Safety isolation is enforced structurally (§6.4):
+the watchdog never reads agent session state and rolls back immediately if
+respawned with `/var/run/headwire.pending` present.
 
-**Image contents.** Standard OpenWrt plus the feed, minus luci, uhttpd, and the
-rpcd HTTP transport. Add `wpad-openssl` (needed for 802.11r, SAE on client
+**Image contents.** Standard OpenWrt plus the feed, minus `luci`, `uhttpd`,
+`dropbear` (no SSH listener on WIREs), and the `rpcd` HTTP transport. Add
+`wpad-openssl` (needed for 802.11r, SAE on client
 SSIDs, and DPP on the backhaul; the binding constraint is the `full` variant,
 since no `basic`/`mini`/`mesh` build has `CONFIG_DPP` — and `wpad-wolfssl` is
 disqualified outright while `wpad-mbedtls` is a viable size optimisation once
@@ -368,12 +370,15 @@ tunnel runs over the fabric the WIRE is responsible for forming.
 - Upgrade sequencing
 - Everything policy-shaped
 
-**On-device implementation.** All on-device daemons (`headwire-safety`,
-`headwire-agent`, and the fabric/wifi daemons) are pure Rust, sharing
-`headwire-proto` with the HEAD. They speak the OpenWrt `ubus` binary wire
-protocol directly over `/var/run/ubus/ubus.sock` with zero C FFI, and are
+**On-device implementation.** All on-device daemons (`headwire`, and the
+fabric/wifi daemons) are pure Rust, sharing `headwire-proto` with the HEAD.
+`headwire` unifies commit-confirm safety (`headwire.safety`), `sysupgrade`
+verification and trigger (`headwire.upgrade`), and the Noise XX management
+transport + `ubusd` relay in one binary. They speak the OpenWrt `ubus` binary
+wire protocol directly over `/var/run/ubus/ubus.sock` with zero C FFI, and are
 cross-compiled as stripped static musl binaries (`--profile release-device`)
-targeting Tier-2 musl architectures (`aarch64`, `armv7`, `x86_64`).
+targeting Tier-2 musl architectures (`aarch64`, `armv7`, `x86_64`). There is no
+SSH (`dropbear`) and no inbound listener on any WIRE.
 
 ---
 
@@ -1017,13 +1022,13 @@ problem described in §3.
 Both ends share one implementation in **`headwire-proto`** (`proto/src/noise.rs`,
 built on `snow`): protocol constants, X25519 keypairs, BLAKE2s `wire_id`/
 `site_id8`/prologue derivation, framing, and `Noise_XX_25519_ChaChaPoly_BLAKE2s`.
-`headwire-agent` uses the synchronous initiator directly; `head` wraps the same
+`headwire` uses the synchronous initiator directly; `head` wraps the same
 constants and `snow` state machine in its async responder. Both roles live in
-the same protocol crate: the agent initiates (§6.1), and the fabric daemon
+the same protocol crate: `headwire` initiates (§6.1), and the fabric daemon
 responds (§5.10).
 
 The two binaries are tested end-to-end against each other on every
-`test/interop/run.sh` run — `headwire-agent` against the HEAD gateway, covering
+`test/interop/run.sh` run — `headwire --agent-only` against the HEAD gateway, covering
 the handshake, the pin check, data frames, ping/pong, rekey, byte relay, and
 real `ubusd` object invocation. Byte agreement is guaranteed by the shared
 crate and verified by the suite.
@@ -1118,22 +1123,25 @@ and nothing confirmed, so `lastgood` and `bootstrap` both point at the
 candidate's own subtree; a generation that arrives without one, with nothing
 held, is refused rather than applied with nowhere to roll back to.
 
-**The confirm is one-way, and absence is the trigger.** `headwire-safety`
-exposes a ubus object with a single `confirm` method and never calls out to
-anything. The HEAD calls it — a plain ubus call over the re-established
-session, which the agent relays like any other byte (§6.2); the agent holds no
-confirmation logic at all and cannot be wrong about it. The watchdog does not
-ask the agent whether the tunnel is up, does not read its state, and does not
-care whether it is running — it waits to be told, and rolls back if it is not.
+**The confirm is one-way, and absence is the trigger.** `headwire` registers
+`headwire.safety` on ubus (`apply`, `confirm`, `status`) and the watchdog never
+calls out to anything or reads agent session state. The HEAD calls `confirm` —
+a plain ubus call over the re-established session, which the agent thread
+relays like any other byte (§6.2); the agent holds no confirmation logic at all
+and cannot be wrong about it. The watchdog does not ask the agent whether the
+tunnel is up and does not inspect its threads — it waits to be told over ubus,
+and rolls back if it is not.
 
-That direction is the whole point. A severed transport, a crashed agent, a
-wedged ubusd and a HEAD that never acks are indistinguishable to the watchdog,
-and all four produce a rollback. The failure mode is a spurious rollback to a
-config that was actually fine, which costs 90 s and is always recoverable. The
-inverse arrangement — the watchdog satisfying itself by observing transport
-state — makes it depend on the thing it exists to recover from, and its failure
-mode is a device that stays broken. Invariant: nothing in `headwire-safety`
-links the agent, shares its process, or blocks on it.
+That direction and `HW_PENDING`-on-respawn make the unified binary fail-safe.
+A severed transport, a wedged ubusd, and a HEAD that never acks all expire the
+90 s timer and roll back. If `headwire` itself crashes or is OOM-killed inside
+a confirm window, `procd` respawns it, `boot_sequence()` runs before any
+network or agent activity, sees `/var/run/headwire.pending` still on disk, and
+rolls back to `lastgood` immediately. The failure mode is a spurious rollback
+to a config that was actually fine, which costs at most 90 s and is always
+recoverable. The inverse arrangement — the watchdog satisfying itself by
+observing transport state — makes it depend on the thing it exists to recover
+from, and its failure mode is a device that stays broken.
 
 The confirm expresses **the HEAD's judgment**, never the agent's liveness —
 which the relay design makes structural: only the HEAD can originate the call,
@@ -1320,7 +1328,7 @@ Two consequences worth stating rather than discovering:
   low — but "should be" is doing work there, and §12 carries it.
 - **OOM ordering.** §2.4 orders the kills on a WIRE. A co-hosted HEAD is a
   large resident process on that same WIRE and has to take its place in that
-  order, below `headwire-safety` and below the fabric daemon. A device that
+  order, below `headwire` and below the fabric daemon. A device that
   OOM-kills its own fabric to keep a management UI alive has the priorities
   exactly backwards.
 
@@ -1422,6 +1430,18 @@ Never the whole fabric at once, and never a parent before its children.
 
 Config is not preserved — only the bootstrap blob, via `sysupgrade.conf`. The
 HEAD re-pushes everything once the WIRE reconnects.
+
+**On-device upgrade control plane (`headwire.upgrade`).** `headwire` exposes
+`headwire.upgrade` on ubus alongside `headwire.safety`:
+
+- `check(path, sha256)`: streams SHA-256 verification of the staged image,
+  parses OpenWrt's `fwtool` metadata trailer (`FWx0` / `FWIMAGE_INFO`), and
+  verifies that `supported_devices` includes `/tmp/sysinfo/board_name`.
+  Returns `{"compatible": true, "board": ..., "version": ...}`.
+- `flash(path, sha256, keep_config=true)`: refuses with `NOT_SUPPORTED` if a
+  config commit-confirm window is currently pending, runs the full `check`
+  verification pipeline, and invokes `/sbin/sysupgrade` (passing `-n` when
+  `keep_config` is `false`).
 
 **Upgrading the HEAD cluster** follows the same rule for the same reason: never
 all at once. Followers first, one at a time, each rejoining and catching up
@@ -1640,11 +1660,10 @@ a cluster that did not exist when its image was built.
   max message size and the HEAD-side Rust ubus client agree on limits; a §6.3
   config tarball rides inside a ubus call and is the largest thing the channel
   carries.
-- **On-device static binary footprint in the built image.** `headwire-safety`
-  and `headwire-agent` are stripped static musl Rust binaries
-  (`--profile release-device`); measure their combined flash and RSS footprint
-  in an actual image on the smallest Tier-2 musl target (`aarch64`/`armv7`/
-  `x86_64`) against §2's flash budget.
+- **On-device static binary footprint in the built image.** `headwire` is a
+  single stripped static musl Rust binary (`--profile release-device`); measure
+  its flash and RSS footprint in an actual image on the smallest Tier-2 musl
+  target (`aarch64`/`armv7`/`x86_64`) against §2's flash budget.
 - **Write volume of a co-hosted HEAD on eMMC.** §7.3 puts SQLite in WAL mode
   and a Raft log on router storage. Intent changes are rare and telemetry is not
   replicated, so the rate *should* be low — measure it over a week of normal
@@ -1662,7 +1681,7 @@ a cluster that did not exist when its image was built.
   config push is lost mid-flight when the leader steps down.
 - **A co-hosted HEAD under §2.4's OOM ordering.** The HEAD is a large resident
   process on a device whose OOM order was designed without it. Confirm it sits
-  below `headwire-safety` and the fabric daemon in practice and not merely in
+  below `headwire` and the fabric daemon in practice and not merely in
   the configuration.
 - **Gateway promotion time.** End-to-end from WAN loss on the old root to
   clients holding usable leases from the new one. Determines whether

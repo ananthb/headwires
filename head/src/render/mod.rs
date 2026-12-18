@@ -95,12 +95,7 @@ struct Scope {
 /// `/etc/config`, `gateway/*` pre-staged for promotion (§5.9),
 /// `bootstrap/config/*` as the WIRE's last-resort fallback (§6.4), and
 /// `manifest.json`. Deterministic byte-for-byte.
-pub fn render(
-    it: &Intent,
-    w: &Wire,
-    dev: &Device,
-    gen: i64,
-) -> Result<BTreeMap<String, Vec<u8>>> {
+pub fn render(it: &Intent, w: &Wire, dev: &Device, gen: i64) -> Result<BTreeMap<String, Vec<u8>>> {
     it.validate()
         .context("refusing to render an invalid intent")?;
     let mgmt = mgmt_addr(&it.site.site_id, it.site.mgmt_vlan, &w.wire_id)?;
@@ -250,7 +245,11 @@ pub fn gateway_addr(subnet: &str) -> Result<String> {
             if bits > 32 {
                 bail!("invalid prefix {:?}", subnet);
             }
-            let mask = if bits == 0 { 0u32 } else { !0u32 << (32 - bits) };
+            let mask = if bits == 0 {
+                0u32
+            } else {
+                !0u32 << (32 - bits)
+            };
             let masked = u32::from(v4) & mask;
             let next = masked
                 .checked_add(1)
@@ -261,7 +260,11 @@ pub fn gateway_addr(subnet: &str) -> Result<String> {
             if bits > 128 {
                 bail!("invalid prefix {:?}", subnet);
             }
-            let mask = if bits == 0 { 0u128 } else { !0u128 << (128 - bits) };
+            let mask = if bits == 0 {
+                0u128
+            } else {
+                !0u128 << (128 - bits)
+            };
             let masked = u128::from(v6) & mask;
             let next = masked
                 .checked_add(1)
@@ -675,7 +678,11 @@ mod tests {
     fn test_render_deterministic() {
         let a = render_sample();
         let b = render_sample();
-        assert_eq!(a.len(), b.len(), "file sets differ between identical renders");
+        assert_eq!(
+            a.len(),
+            b.len(),
+            "file sets differ between identical renders"
+        );
         for (path, content) in &a {
             assert_eq!(
                 content,
@@ -916,7 +923,9 @@ mod tests {
     fn test_bootstrap_config() {
         let files = render_sample();
 
-        for name in ["system", "network", "wireless", "dhcp", "firewall", "headwire"] {
+        for name in [
+            "system", "network", "wireless", "dhcp", "firewall", "headwire",
+        ] {
             let path = format!("bootstrap/config/{}", name);
             assert!(files.contains_key(&path), "missing {}", path);
         }

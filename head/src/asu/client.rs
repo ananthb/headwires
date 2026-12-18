@@ -166,11 +166,7 @@ impl Client {
 
         let status = hres.status().as_u16();
         let mut body = Vec::new();
-        while let Some(chunk) = hres
-            .chunk()
-            .await
-            .with_context(|| format!("read {path}"))?
-        {
+        while let Some(chunk) = hres.chunk().await.with_context(|| format!("read {path}"))? {
             let remaining = MAX_JSON_BODY.saturating_sub(body.len());
             if remaining == 0 {
                 break;
@@ -188,10 +184,7 @@ impl Client {
                 body,
                 result,
             }),
-            500..=599 => bail!(
-                "asu server error {status} on {path}: {}",
-                truncate(&body)
-            ),
+            500..=599 => bail!("asu server error {status} on {path}: {}", truncate(&body)),
             _ => Err(BuildError {
                 status,
                 detail: result.detail,
@@ -208,10 +201,7 @@ impl Client {
         W: AsyncWrite + Unpin,
     {
         if res.bin_dir.is_empty() {
-            bail!(
-                "build result has no bin_dir, cannot locate {}",
-                img.name
-            );
+            bail!("build result has no bin_dir, cannot locate {}", img.name);
         }
 
         let url = format!(
@@ -286,8 +276,22 @@ pub(crate) fn path_escape(s: &str) -> String {
         let safe = b.is_ascii_alphanumeric()
             || matches!(
                 b,
-                b'-' | b'_' | b'.' | b'~' | b'!' | b'$' | b'&' | b'\'' | b'(' | b')' | b'*'
-                    | b'+' | b',' | b';' | b'=' | b':' | b'@'
+                b'-' | b'_'
+                    | b'.'
+                    | b'~'
+                    | b'!'
+                    | b'$'
+                    | b'&'
+                    | b'\''
+                    | b'('
+                    | b')'
+                    | b'*'
+                    | b'+'
+                    | b','
+                    | b';'
+                    | b'='
+                    | b':'
+                    | b'@'
             );
         if safe {
             out.push(b as char);

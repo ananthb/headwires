@@ -144,8 +144,8 @@ fn get_with_conn(conn: &Connection, gen: i64) -> Result<Intent> {
     let Some(raw) = raw else {
         bail!("generation {} does not exist", gen);
     };
-    let it: Intent = serde_json::from_str(&raw)
-        .with_context(|| format!("generation {} does not parse", gen))?;
+    let it: Intent =
+        serde_json::from_str(&raw).with_context(|| format!("generation {} does not parse", gen))?;
     Ok(it)
 }
 
@@ -246,9 +246,7 @@ mod tests {
 
         let mut it2 = test_intent();
         it2.ssids[0].passphrase = "changed-pass".to_string();
-        let gen2 = s
-            .propose(&it2, "op", "rotate office passphrase")
-            .unwrap();
+        let gen2 = s.propose(&it2, "op", "rotate office passphrase").unwrap();
         assert!(
             gen2 > gen1,
             "generations not monotonic: {} then {}",
@@ -262,11 +260,7 @@ mod tests {
 
         // Rollback is a new generation, not a pointer rewind.
         let gen3 = s.rollback(gen1, "op").unwrap();
-        assert!(
-            gen3 > gen2,
-            "rollback reused a generation number: {}",
-            gen3
-        );
+        assert!(gen3 > gen2, "rollback reused a generation number: {}", gen3);
         let (cur, _) = s.current().unwrap();
         assert_eq!(cur.ssids[0].passphrase, "hunter22222");
 

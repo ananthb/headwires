@@ -679,15 +679,17 @@ dependencies = [
 ]
 
 [[package]]
-name = "headwire-agent"
+name = "headwire"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "headwire-proto",
  "hex",
  "libc",
  "serde",
  "serde_json",
+ "sha2",
  "snow",
  "tempfile",
  "zeroize",
@@ -708,18 +710,6 @@ dependencies = [
  "thiserror",
  "x25519-dalek",
  "zeroize",
-]
-
-[[package]]
-name = "headwire-safety"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "base64 0.22.1",
- "headwire-proto",
- "libc",
- "serde_json",
- "tempfile",
 ]
 
 [[package]]

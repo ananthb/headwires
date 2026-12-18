@@ -1,6 +1,7 @@
 #!/bin/sh
-# headwire-safety on the host: the real daemon, a real ubusd, under a scratch
-# root (HW_PREFIX), driven over ubus the way the HEAD drives it (§6.4).
+# headwire safety + upgrade on the host: the real daemon (--safety-only),
+# a real ubusd, under a scratch root (HW_PREFIX), driven over ubus the way
+# the HEAD drives it (§6.4, §8).
 #
 #   nix develop .#device --command sh test/safety/run.sh
 #
@@ -26,10 +27,12 @@ fail() { echo "FAIL: $*" >&2; exit 1; }
 link() { readlink "$cfg/$1" 2>/dev/null || echo -; }
 last_applied() { tail -n 1 "$P/applied" 2>/dev/null || echo -; }
 call() { ubus -s "$sock" call headwire.safety "$@"; }
+call_upgrade() { ubus -s "$sock" call headwire.upgrade "$@"; }
 
-mkdir -p "$P/etc/headwire" "$P/var/run/ubus" "$P/sbin" "$P/bin" "$P/src"
+mkdir -p "$P/etc/headwire" "$P/var/run/ubus" "$P/sbin" "$P/bin" "$P/src" "$P/tmp/sysinfo"
 ln -s "$(command -v tar)" "$P/bin/tar"
 ln -s "$(command -v rm)" "$P/bin/rm"
+echo "glinet,gl-mt3000" > "$P/tmp/sysinfo/board_name"
 
 # Record which generation each apply saw; fail if the config says to.
 cat > "$P/sbin/headwire-apply" <<EOF
@@ -41,20 +44,21 @@ EOF
 printf '#!/bin/sh\necho reboot >> "%s/rebooted"\n' "$P" > "$P/sbin/reboot"
 chmod +x "$P/sbin/headwire-apply" "$P/sbin/reboot"
 
-echo "== building headwire-safety"
-cargo build --manifest-path "$repo/Cargo.toml" -p headwire-safety >/dev/null
-bin="${CARGO_TARGET_DIR:-$repo/target}/debug/headwire-safety"
+echo "== building headwire"
+cargo build --manifest-path "$repo/Cargo.toml" -p headwire --bin headwire >/dev/null
+bin="${CARGO_TARGET_DIR:-$repo/target}/debug/headwire"
 
 ubusd -s "$sock" >/dev/null 2>&1 &
 ubusd_pid=$!
 
 start() {
-	HW_PREFIX="$P" "$bin" &
+	HW_PREFIX="$P" "$bin" --safety-only &
 	daemon_pid=$!
 	i=0
-	until ubus -s "$sock" list headwire.safety >/dev/null 2>&1; do
+	until ubus -s "$sock" list headwire.safety >/dev/null 2>&1 \
+		&& ubus -s "$sock" list headwire.upgrade >/dev/null 2>&1; do
 		i=$((i + 1))
-		[ "$i" -gt 50 ] && fail "headwire-safety never registered"
+		[ "$i" -gt 50 ] && fail "headwire never registered ubus objects"
 		sleep 0.1
 	done
 }
@@ -145,6 +149,31 @@ call confirm >/dev/null
 st=$(call status)
 printf '%s\n' "$st" | grep -q '"confirm_pending": false' || fail "confirm did not clear confirm_pending: $st"
 printf '%s\n' "$st" | grep -q '"generation": 42' || fail "confirm lost generation 42: $st"
+
+echo "== headwire.upgrade check: verifies SHA-256 + fwtool trailer + board compat"
+fw_img="$P/src/test-sysupgrade.bin"
+fw_meta='{"metadata_version":1,"supported_devices":["glinet,gl-mt3000"],"version":{"version":"25.12.5"}}'
+fw_meta_len=${#fw_meta}
+fw_total=$((fw_meta_len + 16))
+fw_b2=$(((fw_total >> 8) & 255))
+fw_b3=$((fw_total & 255))
+{
+	printf 'FAKE-OPENWRT-IMAGE'
+	printf '%s' "$fw_meta"
+	# 16-byte fwimage_trailer: magic("FWx0"), crc32(0), type(1=INFO), pad(0,0,0), size(BE u32)
+	printf 'FWx0\000\000\000\000\001\000\000\000\000\000'
+	printf '%b' "\\$(printf '%03o' "$fw_b2")\\$(printf '%03o' "$fw_b3")"
+} > "$fw_img"
+fw_sha=$(sha256sum "$fw_img" | awk '{print $1}')
+
+chk=$(call_upgrade check "{\"path\":\"$fw_img\",\"sha256\":\"$fw_sha\"}")
+printf '%s\n' "$chk" | grep -q '"compatible": true' || fail "upgrade check not compatible: $chk"
+printf '%s\n' "$chk" | grep -q '"board": "glinet,gl-mt3000"' || fail "upgrade check wrong board: $chk"
+printf '%s\n' "$chk" | grep -q '"version": "25.12.5"' || fail "upgrade check wrong version: $chk"
+
+if call_upgrade check "{\"path\":\"$fw_img\",\"sha256\":\"0000000000000000000000000000000000000000000000000000000000000000\"}" >/dev/null 2>&1; then
+	fail "upgrade check accepted wrong sha256"
+fi
 
 echo "== boot 6: bootstrap-only, then five minutes of uptime clears the count"
 stop

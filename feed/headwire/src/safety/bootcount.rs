@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 
-use crate::store::{store_revert_bootstrap, store_revert_lastgood, Paths};
+use super::store::{store_revert_bootstrap, store_revert_lastgood, Paths};
 
 /// Above this boot count, revert to `lastgood` (design §6.4).
 pub const HW_BOOTCOUNT_LASTGOOD: u32 = 3;
@@ -52,17 +52,12 @@ pub fn bootcount_write(paths: &Paths, v: u32) -> Result<()> {
     if let Err(e) = fs::rename(&tmp, &paths.bootcount) {
         let _ = fs::remove_file(&tmp);
         eprintln!(
-            "headwire-safety: rename {} -> {}: {e}",
+            "headwire: rename {} -> {}: {e}",
             tmp.display(),
             paths.bootcount.display()
         );
-        return Err(e).with_context(|| {
-            format!(
-                "rename {} -> {}",
-                tmp.display(),
-                paths.bootcount.display()
-            )
-        });
+        return Err(e)
+            .with_context(|| format!("rename {} -> {}", tmp.display(), paths.bootcount.display()));
     }
 
     Ok(())
@@ -72,10 +67,10 @@ pub fn bootcount_write(paths: &Paths, v: u32) -> Result<()> {
 pub fn bootcount_increment(paths: &Paths) -> Result<u32> {
     let v = bootcount_read(paths).saturating_add(1);
     if let Err(e) = bootcount_write(paths, v) {
-        eprintln!("headwire-safety: could not persist bootcount {v}: {e}");
+        eprintln!("headwire: could not persist bootcount {v}: {e}");
         return Err(e);
     }
-    eprintln!("headwire-safety: boot {v}");
+    eprintln!("headwire: boot {v}");
     Ok(v)
 }
 
@@ -85,7 +80,7 @@ pub fn bootcount_clear(paths: &Paths) -> Result<()> {
         return Ok(());
     }
     bootcount_write(paths, 0)?;
-    eprintln!("headwire-safety: bootcount cleared after five minutes up");
+    eprintln!("headwire: bootcount cleared after five minutes up");
     Ok(())
 }
 
@@ -130,10 +125,10 @@ pub fn boot_sequence(paths: &Paths) {
     let first_start = !paths.booted.exists();
 
     if paths.pending.exists() {
-        eprintln!("headwire-safety: restarted with a confirm pending, rolling back");
+        eprintln!("headwire: restarted with a confirm pending, rolling back");
         let _ = fs::remove_file(&paths.pending);
         if store_revert_lastgood(paths).is_err() {
-            eprintln!("headwire-safety: lastgood reload failed during restart rollback");
+            eprintln!("headwire: lastgood reload failed during restart rollback");
         }
     }
 
@@ -153,14 +148,10 @@ pub fn boot_sequence(paths: &Paths) {
     };
 
     if count > HW_BOOTCOUNT_BOOTSTRAP {
-        eprintln!(
-            "headwire-safety: boot {count} exceeds {HW_BOOTCOUNT_BOOTSTRAP}, bootstrap-only config"
-        );
+        eprintln!("headwire: boot {count} exceeds {HW_BOOTCOUNT_BOOTSTRAP}, bootstrap-only config");
         let _ = store_revert_bootstrap(paths);
     } else if count > HW_BOOTCOUNT_LASTGOOD {
-        eprintln!(
-            "headwire-safety: boot {count} exceeds {HW_BOOTCOUNT_LASTGOOD}, reverting to lastgood"
-        );
+        eprintln!("headwire: boot {count} exceeds {HW_BOOTCOUNT_LASTGOOD}, reverting to lastgood");
         let _ = store_revert_lastgood(paths);
     }
 }
@@ -168,7 +159,7 @@ pub fn boot_sequence(paths: &Paths) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::{link_set, link_target, store_init};
+    use crate::safety::store::{link_set, link_target, store_init};
     use std::os::unix::fs::PermissionsExt;
 
     fn make_boot_env() -> (tempfile::TempDir, Paths) {
@@ -180,8 +171,11 @@ mod tests {
         fs::create_dir_all(p.join("sbin")).unwrap();
 
         fs::write(p.join("sbin/headwire-apply"), "#!/bin/sh\nexit 0\n").unwrap();
-        fs::set_permissions(p.join("sbin/headwire-apply"), fs::Permissions::from_mode(0o755))
-            .unwrap();
+        fs::set_permissions(
+            p.join("sbin/headwire-apply"),
+            fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
 
         let paths = Paths::new(p.to_str().unwrap());
         store_init(&paths).unwrap();
@@ -210,13 +204,11 @@ mod tests {
     fn boot_sequence_pending_rolls_back_and_respawn_does_not_increment() {
         let (_dir, paths) = make_boot_env();
 
-        // First boot increments bootcount to 1 and creates booted marker
         boot_sequence(&paths);
         assert_eq!(bootcount_read(&paths), 1);
         assert!(paths.booted.exists());
         assert_eq!(link_target(&paths.running).as_deref(), Some("gen/2"));
 
-        // Respawn inside a confirm window rolls back to lastgood without incrementing bootcount
         fs::write(&paths.pending, b"").unwrap();
         boot_sequence(&paths);
         assert_eq!(bootcount_read(&paths), 1);
@@ -228,13 +220,11 @@ mod tests {
     fn boot_sequence_thresholds_lastgood_and_bootstrap() {
         let (_dir, paths) = make_boot_env();
 
-        // Boot 4 (>3) reverts to lastgood
         bootcount_write(&paths, 3).unwrap();
         boot_sequence(&paths);
         assert_eq!(bootcount_read(&paths), 4);
         assert_eq!(link_target(&paths.running).as_deref(), Some("gen/1"));
 
-        // Boot 6 (>5) reverts to bootstrap
         fs::remove_file(&paths.booted).unwrap();
         bootcount_write(&paths, 5).unwrap();
         boot_sequence(&paths);
