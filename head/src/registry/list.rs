@@ -1,6 +1,7 @@
 use anyhow::{bail, Result};
-use blake2::{Blake2s256, Digest};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+
+pub use headwire_proto::id::{fingerprint, site_id8, wire_id};
 
 pub(crate) const WIRES_MAGIC: &[u8; 4] = b"HWWS";
 pub(crate) const HEADS_MAGIC: &[u8; 4] = b"HWHS";
@@ -23,34 +24,6 @@ pub struct HeadEntry {
     pub head_id: [u8; 6],
     pub pub_key: [u8; 32],
     pub endpoint: String,
-}
-
-/// Derives a device identity from its X25519 static public key:
-/// `BLAKE2s(static.pub)[0..6]` (§3).
-pub fn wire_id(pub_key: &[u8]) -> [u8; 6] {
-    let sum = Blake2s256::digest(pub_key);
-    let mut id = [0u8; 6];
-    id.copy_from_slice(&sum[..6]);
-    id
-}
-
-/// Returns the 8-byte wire form of the seed's `site_id` string, used in
-/// announcements (§5.2) and as the replay binding in signed lists (§5.10).
-pub fn site_id8(site_id: &str) -> [u8; 8] {
-    let mut hasher = Blake2s256::new();
-    hasher.update(b"hw-site:");
-    hasher.update(site_id.as_bytes());
-    let sum = hasher.finalize();
-    let mut out = [0u8; 8];
-    out.copy_from_slice(&sum[..8]);
-    out
-}
-
-/// Renders a `wire_id` the way it appears on a device label and in the
-/// approval UI (§5.11): grouped lowercase hex.
-pub fn fingerprint(id: [u8; 6]) -> String {
-    let h = hex::encode(id);
-    format!("{}-{}-{}", &h[0..4], &h[4..8], &h[8..12])
 }
 
 /// Produces the signed-over payload of `wires.signed`. Entries are sorted by

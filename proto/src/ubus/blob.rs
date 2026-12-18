@@ -8,28 +8,48 @@
 use anyhow::{bail, Result};
 use serde_json::{Map, Number, Value};
 
-// blobmsg value types (blobmsg.h).
-const BM_UNSPEC: u8 = 0;
-const BM_ARRAY: u8 = 1;
-const BM_TABLE: u8 = 2;
-const BM_STRING: u8 = 3;
-const BM_INT64: u8 = 4;
-const BM_INT32: u8 = 5;
-const BM_INT16: u8 = 6;
-const BM_INT8: u8 = 7;
-const BM_DOUBLE: u8 = 8;
+/// OpenWrt `enum blobmsg_type` values (`libubox/blobmsg.h`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum BlobMsgType {
+    Unspec = 0,
+    Array = 1,
+    Table = 2,
+    String = 3,
+    Int64 = 4,
+    Int32 = 5,
+    Int16 = 6,
+    Int8 = 7,
+    Double = 8,
+}
 
-pub(crate) const BLOB_EXTENDED: u32 = 0x8000_0000;
-pub(crate) const BLOB_ID_MASK: u32 = 0x7f00_0000;
-pub(crate) const BLOB_LEN_MASK: u32 = 0x00ff_ffff;
+impl BlobMsgType {
+    /// OpenWrt aliases `BLOBMSG_TYPE_BOOL = BLOBMSG_TYPE_INT8`.
+    pub const BOOL: Self = Self::Int8;
+}
+
+// blobmsg value types (blobmsg.h).
+const BM_UNSPEC: u8 = BlobMsgType::Unspec as u8;
+const BM_ARRAY: u8 = BlobMsgType::Array as u8;
+const BM_TABLE: u8 = BlobMsgType::Table as u8;
+const BM_STRING: u8 = BlobMsgType::String as u8;
+const BM_INT64: u8 = BlobMsgType::Int64 as u8;
+const BM_INT32: u8 = BlobMsgType::Int32 as u8;
+const BM_INT16: u8 = BlobMsgType::Int16 as u8;
+const BM_INT8: u8 = BlobMsgType::Int8 as u8;
+const BM_DOUBLE: u8 = BlobMsgType::Double as u8;
+
+pub const BLOB_EXTENDED: u32 = 0x8000_0000;
+pub const BLOB_ID_MASK: u32 = 0x7f00_0000;
+pub const BLOB_LEN_MASK: u32 = 0x00ff_ffff;
 
 #[inline]
-pub(crate) fn pad4(n: usize) -> usize {
+pub fn pad4(n: usize) -> usize {
     (n + 3) & !3
 }
 
 /// Appends one plain blob attr (ubus top-level attributes).
-pub(crate) fn put_attr(buf: &mut Vec<u8>, id: u8, payload: &[u8]) {
+pub fn put_attr(buf: &mut Vec<u8>, id: u8, payload: &[u8]) {
     let hdr = ((id as u32) << 24) | ((4 + payload.len()) as u32 & BLOB_LEN_MASK);
     buf.extend_from_slice(&hdr.to_be_bytes());
     buf.extend_from_slice(payload);
@@ -39,27 +59,27 @@ pub(crate) fn put_attr(buf: &mut Vec<u8>, id: u8, payload: &[u8]) {
     }
 }
 
-pub(crate) fn put_attr_string(buf: &mut Vec<u8>, id: u8, s: &str) {
+pub fn put_attr_string(buf: &mut Vec<u8>, id: u8, s: &str) {
     let mut payload = Vec::with_capacity(s.len() + 1);
     payload.extend_from_slice(s.as_bytes());
     payload.push(0);
     put_attr(buf, id, &payload);
 }
 
-pub(crate) fn put_attr_u32(buf: &mut Vec<u8>, id: u8, v: u32) {
+pub fn put_attr_u32(buf: &mut Vec<u8>, id: u8, v: u32) {
     put_attr(buf, id, &v.to_be_bytes());
 }
 
 /// One parsed blob attribute with owned payload bytes.
-#[derive(Debug, Clone)]
-pub(crate) struct Attr {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Attr {
     pub id: u8,
     pub extended: bool,
     pub payload: Vec<u8>,
 }
 
 /// Walks a sequence of blob attrs (the payload of a container).
-pub(crate) fn parse_attrs(mut b: &[u8]) -> Result<Vec<Attr>> {
+pub fn parse_attrs(mut b: &[u8]) -> Result<Vec<Attr>> {
     let mut out = Vec::new();
 
     while !b.is_empty() {
@@ -81,6 +101,38 @@ pub(crate) fn parse_attrs(mut b: &[u8]) -> Result<Vec<Attr>> {
     }
 
     Ok(out)
+}
+
+/// Appends one extended blobmsg attribute with raw type id, name, and value bytes.
+pub fn put_blobmsg_raw(buf: &mut Vec<u8>, typ: u8, name: &str, val: &[u8]) -> Result<()> {
+    let name_bytes = name.as_bytes();
+    if name_bytes.len() > u16::MAX as usize {
+        bail!("blobmsg name length {} exceeds u16", name_bytes.len());
+    }
+
+    // blobmsg header: u16 namelen (BE), name, NUL, padded to 4.
+    let name_hdr_unpadded = 2 + name_bytes.len() + 1;
+    let name_hdr_len = pad4(name_hdr_unpadded);
+    let payload_len = name_hdr_len + val.len();
+    let total_len = 4 + payload_len;
+    if total_len > BLOB_LEN_MASK as usize {
+        bail!("blobmsg attribute length {total_len} exceeds 24-bit limit");
+    }
+
+    let hdr = BLOB_EXTENDED | ((typ as u32) << 24) | (total_len as u32);
+    buf.extend_from_slice(&hdr.to_be_bytes());
+    buf.extend_from_slice(&(name_bytes.len() as u16).to_be_bytes());
+    buf.extend_from_slice(name_bytes);
+    buf.push(0);
+    buf.resize(buf.len() + (name_hdr_len - name_hdr_unpadded), 0);
+    buf.extend_from_slice(val);
+
+    let rem = payload_len % 4;
+    if rem != 0 {
+        buf.resize(buf.len() + (4 - rem), 0);
+    }
+
+    Ok(())
 }
 
 /// Encodes a JSON object into a blobmsg attribute sequence — the payload of
@@ -139,34 +191,7 @@ fn put_blobmsg(buf: &mut Vec<u8>, name: &str, v: &Value) -> Result<()> {
         Value::Null => (BM_UNSPEC, Vec::new()),
     };
 
-    let name_bytes = name.as_bytes();
-    if name_bytes.len() > u16::MAX as usize {
-        bail!("blobmsg name length {} exceeds u16", name_bytes.len());
-    }
-
-    // blobmsg header: u16 namelen (BE), name, NUL, padded to 4.
-    let name_hdr_unpadded = 2 + name_bytes.len() + 1;
-    let name_hdr_len = pad4(name_hdr_unpadded);
-    let payload_len = name_hdr_len + val.len();
-    let total_len = 4 + payload_len;
-    if total_len > BLOB_LEN_MASK as usize {
-        bail!("blobmsg attribute length {total_len} exceeds 24-bit limit");
-    }
-
-    let hdr = BLOB_EXTENDED | ((typ as u32) << 24) | (total_len as u32);
-    buf.extend_from_slice(&hdr.to_be_bytes());
-    buf.extend_from_slice(&(name_bytes.len() as u16).to_be_bytes());
-    buf.extend_from_slice(name_bytes);
-    buf.push(0);
-    buf.resize(buf.len() + (name_hdr_len - name_hdr_unpadded), 0);
-    buf.extend_from_slice(&val);
-
-    let rem = payload_len % 4;
-    if rem != 0 {
-        buf.resize(buf.len() + (4 - rem), 0);
-    }
-
-    Ok(())
+    put_blobmsg_raw(buf, typ, name, &val)
 }
 
 /// Parses a blobmsg attribute sequence into a JSON object.

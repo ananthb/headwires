@@ -1,7 +1,7 @@
 #!/bin/sh
 # End-to-end host integration test for the Phase 2 management loop (§6, §7):
-# real head Rust binary, real headwire-agent C daemon, real ubusd, and real
-# headwire-safety C daemon (under a scratch HW_PREFIX with mock headwire-apply).
+# real head, headwire-agent, and headwire-safety Rust binaries, and real ubusd
+# (under a scratch HW_PREFIX with mock headwire-apply).
 #
 # Run from the repo root inside the dev shell:
 #   nix develop --command sh test/serve/run.sh
@@ -51,18 +51,15 @@ EOF
 printf '#!/bin/sh\necho reboot >> "%s/rebooted"\n' "$P" > "$P/sbin/reboot"
 chmod +x "$P/sbin/headwire-apply" "$P/sbin/reboot"
 
-echo "== building head"
-cargo build --manifest-path "$repo/head/Cargo.toml" --bin head >/dev/null
-cp "${CARGO_TARGET_DIR:-$repo/head/target}/debug/head" "$P/head"
-
-echo "== building headwire-safety with HW_PREFIX=$P"
-cmake -S "$repo/feed/headwire-safety/src" -B "$P/build-safety" -Wno-dev \
-	-DCMAKE_C_FLAGS="-DHW_PREFIX=\\\"$P\\\"" >/dev/null
-cmake --build "$P/build-safety" >/dev/null
-
-echo "== building headwire-agent"
-cmake -S "$repo/feed/headwire-agent/src" -B "$P/build-agent" -Wno-dev >/dev/null
-cmake --build "$P/build-agent" --target headwire-agent >/dev/null
+echo "== building head, headwire-safety, and headwire-agent"
+cargo build --manifest-path "$repo/Cargo.toml" \
+	-p head --bin head \
+	-p headwire-safety --bin headwire-safety \
+	-p headwire-agent --bin headwire-agent >/dev/null
+target_dir="${CARGO_TARGET_DIR:-$repo/target}/debug"
+cp "$target_dir/head" "$P/head"
+cp "$target_dir/headwire-safety" "$P/headwire-safety"
+cp "$target_dir/headwire-agent" "$P/headwire-agent"
 
 echo "== starting ubusd and headwire-safety"
 ubusd -s "$sock" >/dev/null 2>&1 &
@@ -74,7 +71,7 @@ while [ ! -S "$sock" ]; do
 	sleep 0.1
 done
 
-"$P/build-safety/headwire-safety" &
+HW_PREFIX="$P" "$P/headwire-safety" &
 safety_pid=$!
 i=0
 until ubus -s "$sock" list headwire.safety >/dev/null 2>&1; do
@@ -86,7 +83,7 @@ done
 echo "== generating WIRE identity"
 # identity_load_or_create runs before seed_load, so pointing at a missing seed
 # generates static.key + static.pub and exits immediately.
-"$P/build-agent/headwire-agent" -d "$agent_state" -b "$P/missing-seed.json" -B >/dev/null 2>&1 || true
+"$P/headwire-agent" -d "$agent_state" -b "$P/missing-seed.json" -B >/dev/null 2>&1 || true
 [ -s "$agent_state/identity/static.pub" ] || fail "headwire-agent did not generate static.pub"
 wire_pub=$(od -An -tx1 -v "$agent_state/identity/static.pub" | tr -d ' \n')
 [ "${#wire_pub}" -eq 64 ] || fail "unexpected wire_pub length (${#wire_pub}): $wire_pub"
@@ -173,7 +170,7 @@ write_intent "$P/intent1.json" "Test Site Gen 1" "Headwires-Test-1"
 
 echo "== starting head serve and headwire-agent"
 start_head
-"$P/build-agent/headwire-agent" -d "$agent_state" -u "$sock" -B &
+"$P/headwire-agent" -d "$agent_state" -u "$sock" -B &
 agent_pid=$!
 
 echo "== waiting for convergence to generation 1"

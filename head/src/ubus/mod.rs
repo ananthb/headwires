@@ -1,11 +1,9 @@
 //! HEAD's async ubus client (design §6.2).
 //!
 //! The agent relays each session to `ubusd` as a byte stream with no protocol
-//! knowledge, so this module implements the ubus wire protocol on the HEAD
-//! side: `blob`/`blobmsg` encoding, message framing, and an async [`Client`]
-//! over any `AsyncRead + AsyncWrite + Unpin + Send + 'static` stream.
-
-pub mod blob;
+//! knowledge, so this module implements the async [`Client`] over any
+//! `AsyncRead + AsyncWrite + Unpin + Send + 'static` stream, reusing the
+//! `blob`/`blobmsg` codec and wire constants from `headwire-proto`.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex as StdMutex};
@@ -16,94 +14,22 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, Mutex as AsyncMutex};
 use tokio::task::JoinHandle;
 
-pub use blob::{decode_msg, encode_msg};
+pub use headwire_proto::ubus::blob;
+pub use headwire_proto::ubus::{
+    decode_msg, encode_msg, Object, StatusError, STATUS_CONNECTION_FAILED, STATUS_INVALID_ARGUMENT,
+    STATUS_INVALID_COMMAND, STATUS_METHOD_NOT_FOUND, STATUS_NOT_FOUND, STATUS_NOT_SUPPORTED,
+    STATUS_NO_DATA, STATUS_OK, STATUS_PERMISSION_DENIED, STATUS_TIMEOUT, STATUS_UNKNOWN_ERROR,
+};
 
-use blob::{parse_attrs, put_attr, put_attr_string, put_attr_u32, Attr, BLOB_LEN_MASK};
-
-// Message types from ubusmsg.h.
-const MSG_HELLO: u8 = 0;
-const MSG_STATUS: u8 = 1;
-const MSG_DATA: u8 = 2;
-#[allow(dead_code)]
-const MSG_PING: u8 = 3;
-const MSG_LOOKUP: u8 = 4;
-const MSG_INVOKE: u8 = 5;
-#[allow(dead_code)]
-const MSG_ADD_OBJECT: u8 = 6;
-#[allow(dead_code)]
-const MSG_REMOVE_OBJ: u8 = 7;
-#[allow(dead_code)]
-const MSG_SUBSCRIBE: u8 = 8;
-#[allow(dead_code)]
-const MSG_UNSUBSCRIBE: u8 = 9;
-#[allow(dead_code)]
-const MSG_NOTIFY: u8 = 10;
-#[allow(dead_code)]
-const MSG_MONITOR: u8 = 11;
-
-// Top-level ubus attribute tags from ubusmsg.h.
-const ATTR_STATUS: u8 = 1;
-const ATTR_OBJ_PATH: u8 = 2;
-const ATTR_OBJ_ID: u8 = 3;
-const ATTR_METHOD: u8 = 4;
-#[allow(dead_code)]
-const ATTR_OBJ_TYPE: u8 = 5;
-#[allow(dead_code)]
-const ATTR_SIGNATURE: u8 = 6;
-const ATTR_DATA: u8 = 7;
-#[allow(dead_code)]
-const ATTR_ACTIVE: u8 = 9;
-#[allow(dead_code)]
-const ATTR_NO_REPLY: u8 = 10;
-#[allow(dead_code)]
-const ATTR_USER: u8 = 12;
-#[allow(dead_code)]
-const ATTR_GROUP: u8 = 13;
-
-/// Maximum accepted ubus container length (1 MiB).
-const MAX_CONTAINER_LEN: usize = 1 << 20;
-
-// Status codes (ubus.h). Zero is success; the rest matter mostly for telling
-// "no such object" from "the object said no".
-pub const STATUS_OK: i32 = 0;
-pub const STATUS_INVALID_COMMAND: i32 = 1;
-pub const STATUS_INVALID_ARGUMENT: i32 = 2;
-pub const STATUS_METHOD_NOT_FOUND: i32 = 3;
-pub const STATUS_NOT_FOUND: i32 = 4;
-pub const STATUS_NO_DATA: i32 = 5;
-pub const STATUS_PERMISSION_DENIED: i32 = 6;
-pub const STATUS_TIMEOUT: i32 = 7;
-pub const STATUS_NOT_SUPPORTED: i32 = 8;
-pub const STATUS_UNKNOWN_ERROR: i32 = 9;
-pub const STATUS_CONNECTION_FAILED: i32 = 10;
-
-/// Non-zero ubus status: the bus worked, the call did not.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[error("{}", status_message(*.code))]
-pub struct StatusError {
-    pub code: i32,
-}
-
-fn status_message(code: i32) -> String {
-    match code {
-        STATUS_INVALID_COMMAND => "ubus: invalid command".to_string(),
-        STATUS_INVALID_ARGUMENT => "ubus: invalid argument".to_string(),
-        STATUS_METHOD_NOT_FOUND => "ubus: method not found".to_string(),
-        STATUS_NOT_FOUND => "ubus: not found".to_string(),
-        STATUS_NO_DATA => "ubus: no data".to_string(),
-        STATUS_PERMISSION_DENIED => "ubus: permission denied".to_string(),
-        STATUS_TIMEOUT => "ubus: timeout".to_string(),
-        STATUS_NOT_SUPPORTED => "ubus: not supported".to_string(),
-        other => format!("ubus: status {other}"),
-    }
-}
-
-/// One lookup result.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Object {
-    pub path: String,
-    pub id: u32,
-}
+use headwire_proto::ubus::blob::{
+    parse_attrs, put_attr, put_attr_string, put_attr_u32, Attr, BLOB_LEN_MASK,
+};
+use headwire_proto::ubus::{
+    MAX_CONTAINER_LEN, UBUS_ATTR_DATA as ATTR_DATA, UBUS_ATTR_METHOD as ATTR_METHOD,
+    UBUS_ATTR_OBJID as ATTR_OBJ_ID, UBUS_ATTR_OBJPATH as ATTR_OBJ_PATH,
+    UBUS_ATTR_STATUS as ATTR_STATUS, UBUS_MSG_DATA as MSG_DATA, UBUS_MSG_HELLO as MSG_HELLO,
+    UBUS_MSG_INVOKE as MSG_INVOKE, UBUS_MSG_LOOKUP as MSG_LOOKUP, UBUS_MSG_STATUS as MSG_STATUS,
+};
 
 struct Message {
     typ: u8,

@@ -1,0 +1,30 @@
+[package]
+name = "headwire-agent"
+version = "0.1.0"
+edition = "2021"
+description = "Headwires device management agent"
+
+[[bin]]
+name = "headwire-agent"
+path = "src/main.rs"
+
+[[bin]]
+name = "hwnoise-test-dial"
+path = "src/bin/test_dial.rs"
+
+[[bin]]
+name = "hwtest-provider"
+path = "src/bin/test_provider.rs"
+
+[dependencies]
+anyhow = "1"
+headwire-proto = { path = "../../proto" }
+hex = "0.4"
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+snow = "0.9"
+zeroize = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+tempfile = "3"

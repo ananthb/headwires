@@ -660,6 +660,7 @@ dependencies = [
  "clap",
  "ed25519-dalek",
  "flate2",
+ "headwire-proto",
  "hex",
  "mdns-sd",
  "rand 0.8.8",
@@ -675,8 +676,50 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "headwire-agent"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "headwire-proto",
+ "hex",
+ "libc",
+ "serde",
+ "serde_json",
+ "snow",
+ "tempfile",
+ "zeroize",
+]
+
+[[package]]
+name = "headwire-proto"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "blake2",
+ "hex",
+ "rand 0.8.8",
+ "serde",
+ "serde_json",
+ "snow",
+ "tempfile",
+ "thiserror",
  "x25519-dalek",
  "zeroize",
+]
+
+[[package]]
+name = "headwire-safety"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "headwire-proto",
+ "libc",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]

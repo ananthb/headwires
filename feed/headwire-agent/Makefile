@@ -12,18 +12,7 @@ PKG_MAINTAINER:=Headwires
 
 PKG_BUILD_DIR:=$(BUILD_DIR)/$(PKG_NAME)
 
-MONOCYPHER_VERSION:=4.0.3
-MONOCYPHER_FILE:=monocypher-$(MONOCYPHER_VERSION).tar.gz
-
 include $(INCLUDE_DIR)/package.mk
-include $(INCLUDE_DIR)/cmake.mk
-
-define Download/monocypher
-  URL:=https://monocypher.org/download
-  FILE:=$(MONOCYPHER_FILE)
-  HASH:=8cc9bc341a66249016db9bd70e9142d8d0aef9945973744b1ac05dbc55d8ee66
-endef
-$(eval $(call Download,monocypher))
 
 define Package/headwire-agent
   SECTION:=net
@@ -35,7 +24,7 @@ define Package/headwire-agent
   # or be pulled in by it (invariant 2). The confirm is a ubus call the HEAD
   # makes through this relay; the agent holds no confirmation logic.
   #
-  DEPENDS:=+libubox +libubus +libblobmsg-json +umdns
+  DEPENDS:=+umdns
 endef
 
 define Package/headwire-agent/description
@@ -48,17 +37,18 @@ endef
 
 define Build/Prepare
 	mkdir -p $(PKG_BUILD_DIR)
-	$(CP) ./src/* $(PKG_BUILD_DIR)/
-	# Vendor Monocypher's two files into the build (hash-pinned above); the
-	# CMakeLists builds them when present.
-	$(TAR) -xzf $(DL_DIR)/$(MONOCYPHER_FILE) -C $(PKG_BUILD_DIR) --strip-components=2 \
-		monocypher-$(MONOCYPHER_VERSION)/src/monocypher.c \
-		monocypher-$(MONOCYPHER_VERSION)/src/monocypher.h
+endef
+
+define Build/Compile
+	test -x "$(HW_RUST_BIN_DIR)/headwire-agent" || { \
+		echo "ERROR: missing prebuilt binary $(HW_RUST_BIN_DIR)/headwire-agent (set HW_RUST_BIN_DIR or build via feed/sdk-build.sh)" >&2; \
+		exit 1; \
+	}
 endef
 
 define Package/headwire-agent/install
 	$(INSTALL_DIR) $(1)/sbin
-	$(INSTALL_BIN) $(PKG_BUILD_DIR)/headwire-agent $(1)/sbin/
+	$(INSTALL_BIN) $(HW_RUST_BIN_DIR)/headwire-agent $(1)/sbin/
 
 	$(INSTALL_DIR) $(1)/etc/init.d
 	$(INSTALL_BIN) ./files/headwire-agent.init $(1)/etc/init.d/headwire-agent

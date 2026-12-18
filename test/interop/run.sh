@@ -24,13 +24,19 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-echo "== building C dialler"
-cmake -S "$root/feed/headwire-agent/src" -B "$work/build" -Wno-dev >/dev/null
-cmake --build "$work/build" >/dev/null
+target_dir=${CARGO_TARGET_DIR:-$root/target}
+
+echo "== building Rust agent and test helpers"
+cargo build --manifest-path "$root/Cargo.toml" -p headwire-agent >/dev/null
+mkdir -p "$work/build"
+cp "$target_dir/debug/hwnoise-test-dial" \
+	"$target_dir/debug/headwire-agent" \
+	"$target_dir/debug/hwtest-provider" \
+	"$work/build/"
 
 echo "== building Rust gateway"
-cargo build --manifest-path "$root/head/Cargo.toml" --bin interop >/dev/null
-cp "${CARGO_TARGET_DIR:-$root/head/target}/debug/interop" "$work/interop"
+cargo build --manifest-path "$root/Cargo.toml" -p head --bin interop >/dev/null
+cp "$target_dir/debug/interop" "$work/interop"
 
 echo "== starting gateway"
 "$work/interop" -env-out "$work/env" &

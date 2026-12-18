@@ -12,25 +12,6 @@
     {
       devShells = forAllSystems (pkgs:
         let
-          # Monocypher's makefile hardcodes GNU ld's -soname, so the nixpkgs
-          # package is linux-only for real. The static library is all the
-          # compile-check needs and it is portable C — build just that from
-          # the same pinned source.
-          monocypher-static = pkgs.stdenv.mkDerivation {
-            pname = "monocypher-static";
-            inherit (pkgs.monocypher) version src;
-            dontConfigure = true;
-            buildPhase = ''
-              $CC -O2 -I src -c src/monocypher.c -o monocypher.o
-              $AR cr libmonocypher.a monocypher.o
-            '';
-            installPhase = ''
-              mkdir -p $out/lib $out/include
-              cp libmonocypher.a $out/lib/
-              cp src/monocypher.h $out/include/
-            '';
-          };
-
           # On a WIRE every ubus client that matters runs as root, and ubusd
           # skips its ACL for uid 0. A host test runs as a user, so on Linux
           # (SO_PEERCRED) ubusd would refuse its add_object and calls unless a
@@ -62,30 +43,26 @@
           '';
         };
 
-        # feed/ — C against libubox/libubus (design §4, CLAUDE.md).
+        # feed/ — pure-Rust device daemons sharing headwire-proto (design §3, §4).
         #
-        # These are host builds of libubox and ubus, for compiling the daemons
-        # natively so the API usage and the uloop/ubus call shapes get checked
-        # without a full cross-compile round trip.
-        #
-        # They are NOT a substitute for the buildroot. Real packages are
-        # cross-compiled by OpenWrt's ImageBuilder against the target's own
-        # libubox, and binary size is a live constraint (§2) that a host build
-        # says nothing about. A clean compile here means the code is correct
-        # C against the right API, and nothing more.
+        # Carries the Rust toolchain plus a host ubusd (ubus-as-root) and
+        # shellcheck for the host integration suites (test/safety, test/interop,
+        # test/serve). Release device binaries are cross-compiled as static musl
+        # binaries (`--profile release-device`) and packaged by the OpenWrt SDK.
         device = pkgs.mkShell {
           name = "headwires-device";
           packages = with pkgs; [
-            cmake
-            pkg-config
-            libubox
+            rustc
+            cargo
+            rustfmt
+            clippy
             ubus-as-root
-            monocypher-static
             shellcheck
+            jq
           ];
           shellHook = ''
-            echo "headwires/feed — $(cmake --version | head -1)"
-            echo "  host libubox/ubus for compile-checking only; not the buildroot"
+            echo "headwires/feed — $(rustc --version)"
+            echo "  pure-Rust device daemons + host ubusd for integration tests"
           '';
         };
 
@@ -95,7 +72,7 @@
           shellHook = ''
             echo "headwires dev shell"
             echo "  nix develop .#head    Rust toolchain only"
-            echo "  nix develop .#device  C toolchain, libubox/ubus, shellcheck"
+            echo "  nix develop .#device  Rust toolchain, host ubusd, shellcheck"
             echo "  nix run .#sdk         OpenWrt SDK environment (x86_64 Linux)"
           '';
         };

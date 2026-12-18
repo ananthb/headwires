@@ -41,16 +41,15 @@ EOF
 printf '#!/bin/sh\necho reboot >> "%s/rebooted"\n' "$P" > "$P/sbin/reboot"
 chmod +x "$P/sbin/headwire-apply" "$P/sbin/reboot"
 
-echo "== building headwire-safety with HW_PREFIX=$P"
-cmake -S "$repo/feed/headwire-safety/src" -B "$P/build" \
-	-DCMAKE_C_FLAGS="-DHW_PREFIX=\\\"$P\\\"" >/dev/null
-make -C "$P/build" >/dev/null
+echo "== building headwire-safety"
+cargo build --manifest-path "$repo/Cargo.toml" -p headwire-safety >/dev/null
+bin="${CARGO_TARGET_DIR:-$repo/target}/debug/headwire-safety"
 
 ubusd -s "$sock" >/dev/null 2>&1 &
 ubusd_pid=$!
 
 start() {
-	"$P/build/headwire-safety" &
+	HW_PREFIX="$P" "$bin" &
 	daemon_pid=$!
 	i=0
 	until ubus -s "$sock" list headwire.safety >/dev/null 2>&1; do

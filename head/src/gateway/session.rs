@@ -7,28 +7,12 @@ use anyhow::{bail, Result};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch};
 
-use crate::gateway::noise::{read_frame, write_frame, MAX_NOISE_MSG, TAG_LEN};
+use crate::gateway::noise::{read_frame, write_frame, MAX_NOISE_MSG};
 
-/// In-session frame types (§6.1). Every encrypted payload starts with one type
-/// byte. Data frames carry the multiplexed ubus stream (§6.2); the rest is
-/// session plumbing and deliberately nothing more — no custom RPC.
-pub const FRAME_DATA: u8 = 0x00;
-pub const FRAME_PING: u8 = 0x01;
-pub const FRAME_PONG: u8 = 0x02;
-pub const FRAME_REKEY: u8 = 0x03;
-
-/// Default keepalive interval (§6.1).
-pub const DEFAULT_KEEPALIVE: Duration = Duration::from_secs(25);
-
-/// Session is considered dead after this many silent keepalive intervals.
-pub const MISSED_LIMIT: u32 = 3;
-
-/// Interval between independent per-direction key rotations (§6.1).
-pub const REKEY_EVERY: Duration = Duration::from_secs(3600);
-
-/// Maximum plaintext payload bytes in a single data frame
-/// (`65535 - 1 (frame type) - 16 (AEAD tag)`).
-pub const MAX_FRAME_PAYLOAD: usize = MAX_NOISE_MSG - 1 - TAG_LEN;
+pub use headwire_proto::noise::{
+    DEFAULT_KEEPALIVE, FRAME_DATA, FRAME_PING, FRAME_PONG, FRAME_REKEY, MAX_FRAME_PAYLOAD,
+    MISSED_LIMIT, REKEY_EVERY,
+};
 
 /// Callback invoked for every decrypted `FRAME_DATA` payload.
 pub type OnDataFn = Arc<dyn Fn(&Arc<Session>, &[u8]) + Send + Sync>;

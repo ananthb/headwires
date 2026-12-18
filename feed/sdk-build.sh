@@ -4,8 +4,11 @@
 #   nix run .#sdk -- feed/sdk-build.sh [target] [package...]
 #
 # target defaults to mediatek/filogic; packages default to every package in
-# the feed. The SDK is unpacked once into .sdk/ and reused; the feed is
-# src-linked, so edits here show up without a commit. Built packages land in
+# the feed. Set HW_RUST_BIN_DIR to use prebuilt Rust binaries for the target;
+# otherwise cargo cross-compiles headwire-safety and headwire-agent with
+# --profile release-device before invoking the OpenWrt SDK to package .apks.
+# The SDK is unpacked once into .sdk/ and reused; the feed is src-linked, so
+# edits here show up without a commit. Built packages land in
 # build/feed/<target>/.
 set -eu
 
@@ -19,6 +22,17 @@ if [ -z "$tarball" ]; then
 	echo "no SDK pinned for $target (run inside nix run .#sdk)" >&2
 	exit 1
 fi
+
+if [ -z "${HW_RUST_BIN_DIR:-}" ]; then
+	rust_target=${HW_RUST_TARGET:-aarch64-unknown-linux-musl}
+	cargo build --manifest-path "$repo/Cargo.toml" \
+		--profile release-device \
+		--target "$rust_target" \
+		-p headwire-safety --bin headwire-safety \
+		-p headwire-agent --bin headwire-agent
+	HW_RUST_BIN_DIR="${CARGO_TARGET_DIR:-$repo/target}/$rust_target/release-device"
+fi
+export HW_RUST_BIN_DIR
 
 sdk="$repo/.sdk/$HW_OPENWRT_RELEASE-$(echo "$target" | tr / -)"
 if [ ! -f "$sdk/.unpacked" ]; then
@@ -36,7 +50,12 @@ fi
 ./scripts/feeds update -a >/dev/null
 ./scripts/feeds install -a -p headwires >/dev/null
 
-all=$(ls -d "$repo"/feed/headwire-*/ | xargs -n1 basename)
+all=""
+for d in "$repo"/feed/headwire-*/; do
+	[ -d "$d" ] || continue
+	all="$all $(basename "$d")"
+done
+# shellcheck disable=SC2086
 [ $# -eq 0 ] && set -- $all
 
 # The SDK defaults to building every package it knows. Start from nothing but
@@ -51,7 +70,7 @@ all=$(ls -d "$repo"/feed/headwire-*/ | xargs -n1 basename)
 make defconfig >/dev/null 2>&1
 
 for p in "$@"; do
-	make "package/$p/compile" -j"$(nproc)" V=s > "logs-$p.txt" 2>&1 || {
+	make "package/$p/compile" HW_RUST_BIN_DIR="$HW_RUST_BIN_DIR" -j"$(nproc)" V=s > "logs-$p.txt" 2>&1 || {
 		tail -40 "logs-$p.txt" >&2
 		echo "$p failed; full log: $sdk/logs-$p.txt" >&2
 		exit 1

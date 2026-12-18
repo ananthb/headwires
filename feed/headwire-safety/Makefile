@@ -13,13 +13,11 @@ PKG_MAINTAINER:=Headwires
 PKG_BUILD_DIR:=$(BUILD_DIR)/$(PKG_NAME)
 
 include $(INCLUDE_DIR)/package.mk
-include $(INCLUDE_DIR)/cmake.mk
 
 define Package/headwire-safety
   SECTION:=net
   CATEGORY:=Network
   TITLE:=Headwires commit-confirm watchdog
-  DEPENDS:=+libubox +libubus
 endef
 
 define Package/headwire-safety/description
@@ -34,7 +32,13 @@ endef
 
 define Build/Prepare
 	mkdir -p $(PKG_BUILD_DIR)
-	$(CP) ./src/* $(PKG_BUILD_DIR)/
+endef
+
+define Build/Compile
+	test -x "$(HW_RUST_BIN_DIR)/headwire-safety" || { \
+		echo "ERROR: missing prebuilt binary $(HW_RUST_BIN_DIR)/headwire-safety (set HW_RUST_BIN_DIR or build via feed/sdk-build.sh)" >&2; \
+		exit 1; \
+	}
 endef
 
 define Package/headwire-safety/conffiles
@@ -43,7 +47,7 @@ endef
 
 define Package/headwire-safety/install
 	$(INSTALL_DIR) $(1)/sbin
-	$(INSTALL_BIN) $(PKG_BUILD_DIR)/headwire-safety $(1)/sbin/
+	$(INSTALL_BIN) $(HW_RUST_BIN_DIR)/headwire-safety $(1)/sbin/
 	$(INSTALL_BIN) ./files/headwire-apply $(1)/sbin/headwire-apply
 
 	$(INSTALL_DIR) $(1)/etc/init.d

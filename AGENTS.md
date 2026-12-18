@@ -1,8 +1,8 @@
-# CLAUDE.md — Headwires
+# AGENTS.md — Headwires
 
 Read `doc/design.md` before writing code. It is the spec; this file is the
-working agreement. Where they disagree, the design doc wins — and say so rather
-than silently reconciling.
+working agreement for agents working in this repo. Where they disagree,
+`doc/design.md` wins — flag the discrepancy rather than silently reconciling.
 
 ## What this is
 
@@ -40,27 +40,36 @@ shim between two things in this tree, you have misread the layout.
 
 ```
 headwires/
+  Cargo.toml                Rust workspace (`proto`, `head`, `feed/headwire-safety`, `feed/headwire-agent`)
   doc/design.md             the spec, section-numbered; cite §N in commits
-  flake.nix                 every toolchain; `nix develop .#head` / `.#device`
+  flake.nix                 dev shells (`nix develop .#head` / `.#device`) and OpenWrt SDK (`nix run .#sdk`)
+  proto/                    Rust — shared `headwire-proto` crate (identity, Noise, pure-Rust ubus wire codec/client/provider)
   feed/                     OpenWrt package feed — the on-device half
-    headwire-safety/        C + sh — commit-confirm watchdog, boot counter
-    headwire-fabric/        C — announcements, port roles, uplink election, DPP glue
-    headwire-agent/         C — Noise transport, ubus proxy
-    headwire-wifi/          C — hostapd/wpa_supplicant glue, backhaul vifs
+    headwire-safety/        Rust + sh — commit-confirm watchdog, boot counter
+    headwire-fabric/        Rust — announcements, port roles, uplink election, DPP glue
+    headwire-agent/         Rust — Noise transport, ubus proxy
+    headwire-wifi/          Rust — hostapd/wpa_supplicant glue, backhaul vifs
     headwire-base/          meta-package, uci-defaults, sysupgrade.conf
   head/                     Rust — the controller
-    src/bin/
+    src/bin/                `head` CLI/daemon and `interop` test binary
     src/{gateway,intent,render,rf,upgrade,asu,registry,controller,ubus,discovery,hcl,raft}
     ui/
   test/
+    bench/                  manual hardware bench driver (`hw-bench`)
     harness/                PDU + managed-switch control for hardware CI
-    scenarios/              failure injection, see design §10
+    interop/                Noise + agent relay + ubus host integration suite
+    safety/                 watchdog + bootcount + 90 s rollback host suite
+    serve/                  full Phase 2 E2E suite (`head serve` ↔ `headwire-agent` ↔ `ubusd` ↔ `headwire-safety`)
+    scenarios/              failure injection fixtures, see design §10
   deploy/                   container images, service units, release automation
 ```
 
-On-device code is C against libubox/libubus/libuci. Do not introduce Go or Rust
-on the device side without raising it first — §2 supports arbitrarily small
-hardware and binary size is a live constraint.
+The entire monorepo (`proto/`, `head/`, `feed/`) is **pure Rust**
+(`headwire-proto`, `head`, `headwire-safety`, `headwire-agent`). On-device
+daemons communicate with OpenWrt `ubusd` directly over `/var/run/ubus/ubus.sock`
+with zero C FFI, and are built as stripped static musl binaries
+(`--profile release-device`) targeting Tier-2 musl architectures
+(`aarch64`/`armv7`/`x86_64`). Binary size remains a live constraint (§2).
 
 The HEAD is Rust, single static binary, embedded UI, SQLite in WAL mode (via
 `rusqlite`). It may run on external hardware or on a capable WIRE, alone or as
@@ -68,6 +77,18 @@ a Raft cluster (§7.3, §7.4). Its ASU client sends only the stateless subset of
 the build API (§3): release, target, profile, packages. No `defaults`, no site
 input, no device input — and no builder implementation here, ever; that is
 upstream ASU's job.
+
+## Build & test commands
+
+| Check | Command |
+|---|---|
+| All unit tests | `cargo test --workspace` |
+| Device release binaries | `cargo build --profile release-device -p headwire-safety -p headwire-agent --bin headwire-agent` |
+| Watchdog & rollback suite | `nix develop .#device --command sh test/safety/run.sh` |
+| Noise & ubus relay suite | `nix develop --command sh test/interop/run.sh` |
+| Full Phase 2 E2E suite | `nix develop --command sh test/serve/run.sh` |
+| OpenWrt `.apk` packaging | `nix run .#sdk -- feed/sdk-build.sh` |
+| Shell lint | `shellcheck test/safety/run.sh test/interop/run.sh test/serve/run.sh feed/sdk-build.sh` |
 
 ## Hard invariants
 
@@ -131,73 +152,36 @@ hot-standby session survival. Several later sections depend on these.
 If code needs one of these answered, say so and stop. Do not implement around an
 assumption and leave it unmarked.
 
-## Where things stand
+## Current status
 
-Phase 1 (`headwire-safety`) is written: config store with the atomic symlink
-swap, 90 s commit-confirm, persistent boot counter, one-way ubus confirm, and
-both failure-injection fixtures.
-`nix develop .#device --command sh test/safety/run.sh` runs the real daemon
-against a real ubusd under a scratch root, through first apply, confirm,
-prune, failed reload, the boot-6 path and a real 90 s expiry. The whole feed
-builds with the OpenWrt 25.12.5 SDK for mediatek/filogic (`feed/sdk-build.sh`);
-**nothing has run on hardware yet**. The bench is three GL.iNet Beryl AX
-(GL-MT3000), driven by hand with `test/bench/hw-bench`.
+- **Workspace (`proto/`, `head/`, `feed/headwire-safety`, `feed/headwire-agent`):**
+  Pure Rust, zero warnings, `cargo test --workspace` green (62 tests).
+  `headwire-proto` is the single source of truth for device/site IDs (`wire_id`,
+  `site_id8`, `fingerprint`), `Noise_XX_25519_ChaChaPoly_BLAKE2s` over `snow`,
+  and the pure-Rust OpenWrt `ubus` codec, sync client, and object provider.
+- **Phase 0 (Feed & ASU):** `headwire-base` complete, `head/src/asu` and
+  `head/src/hcl` working; `head build` builds and SHA-256-verifies GL-MT3000
+  images via public ASU.
+- **Phase 1 (`headwire-safety`):** Atomic symlink store, 90 s commit-confirm,
+  persistent boot counter + 300 s `CLOCK_BOOTTIME` clear, inline `tarball_b64`
+  apply, `generation` in `status`, runtime `HW_PREFIX` support. Verified by
+  `test/safety/run.sh`.
+- **Phase 2 (`headwire-agent` + `head`):** Noise XX transport with multi-pin
+  and dial-all (1 s→60 s backoff), `umdns` browse, byte-for-byte `ubusd` relay,
+  DNS-SD `_headwire._tcp` discovery, SQLite WAL key registry (`wires.signed` /
+  `heads.signed`), SQLite WAL intent store, deterministic UCI renderer, and the
+  `head serve` controller reconciler (`apply` → `confirm`). Verified by
+  `test/interop/run.sh` and `test/serve/run.sh`.
+- **Hardware:** OpenWrt 25.12.5 SDK `.apk` packaging (`feed/sdk-build.sh`)
+  targets `mediatek/filogic`; **nothing has run on hardware yet** (bench is
+  three GL-MT3000 units with `test/bench/hw-bench`).
+- **Not started:** `deploy/`, `test/harness/`, `head/ui/`, `rf/`, `upgrade/`,
+  `raft/`, and §5 (`headwire-fabric` and `headwire-wifi` are declared skeletons).
 
-Phase 0 is written: feed skeleton with `headwire-base` complete and the other
-packages as declared skeletons, plus `head/src/asu` and `head/src/hcl`.
-`head build` has built a GL-MT3000 image on the public ASU
-(sysupgrade.openwrt.org) and verifies downloads against the result's sha256.
+Phase 1 before Phase 2 was deliberate and still applies to everything next:
+every later phase pushes configs that can sever access to a device, and the
+watchdog is what makes each mistake cost 90 seconds instead of a drive.
 
-`headwire-agent` is written and end-to-end tested on the host:
-`feed/headwire-agent/src/` — hwnoise (XX both roles over Monocypher plus
-vendored BLAKE2s, §6.1's implementation choice), first-boot identity,
-seed parsing, umdns browse (§6.5), dial-all with 1 s→60 s backoff, and the
-§6.2 relay: each session is one ubusd client connection, byte-for-byte, no
-RPC vocabulary of its own — the §6.4 confirm is a ubus call the HEAD makes
-through it. `nix develop --command sh test/interop/run.sh` proves the core
-against the Rust gateway *and* runs the full daemon against a second gateway
-with a mock ubusd (RELAY_OK), and phase 3 calls a real C ubus object
-through a real ubusd over the full tunnel with the Rust ubus client
-(UBUS_OK). Builds in the SDK (77 KB installed); umdns browse still unverified.
-
-Discovery is written and tested live: `head/src/discovery` — DNS-SD per
-§6.5, `_headwire._tcp` announce/browse with site filtering. The device side
-(umdns query via ubus) lands with `headwire-agent`.
-
-The gateway transport is written and tested: `head/src/gateway` — Noise XX
-responder per §6.1 over `snow` (port, prologue, framing, frame types now pinned
-in the doc), registry-backed authorisation, session table with reconnect
-replacement, keepalive, bidirectional rekey. The `Dial` side is the reference
-the C agent must match. `head/src/ubus` is the ubus wire protocol client
-(blob/blobmsg, hello/lookup/invoke) running over `gateway::StreamConn` or a
-unix socket — proven against a real ubusd both ways.
-
-The key registry is written and tested: `head/src/registry` — pending/approve/
-revoke per §5.11, `wires.signed` and `heads.signed` issuance in the §5.10
-binary format (signature over literal bytes, site-bound, monotonic), with
-device-side verification helpers the C implementation must match byte for
-byte.
-
-The intent store, renderer, and controller loop are written and tested:
-`head/src/intent` (SQLite WAL via `rusqlite`, append-only generations,
-rollback-as-new-generation), `head/src/render` (deterministic UCI file sets per
-§6.3's tarball layout, runtime state never rendered), and `head/src/controller`
-(`head serve` — watches enrolled WIRE sessions, renders per-WIRE tarballs,
-pushes them via `headwire.safety apply` using inline `tarball_b64`, and
-confirms via `headwire.safety confirm` per §6.4). `head render` exercises the
-path from a JSON intent file. `nix develop --command sh test/serve/run.sh`
-exercises the full Phase 2 management loop end to end (Rust `head serve` ↔ C
-`headwire-agent` ↔ `ubusd` ↔ C `headwire-safety` across generations 1 and 2).
-Rendered output has never been applied to a real device.
-
-Not started: `deploy/`, `test/harness/`, and everything in §5
-(`headwire-fabric` and `headwire-wifi` are declared skeletons).
-
-Phase 1 before Phase 2 was deliberate and the reason still applies to whatever
-comes next: every later phase pushes configs that can sever access to a device,
-and the watchdog is what makes each mistake cost 90 seconds instead of a drive.
-
-Two things must be right from Phase 2 even though clustering lands at Phase 7
-(§11): the bootstrap blob carries `head_endpoints` and `head_statics` as lists,
-and the agent dials every endpoint it has rather than the first that answers.
-Both are free now and expensive once there is a fleet.
+Two things must stay right even though clustering lands at Phase 7 (§11): the
+bootstrap blob carries `head_endpoints` and `head_statics` as lists, and the
+agent dials every endpoint it has rather than the first that answers.

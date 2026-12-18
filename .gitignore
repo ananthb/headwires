@@ -10,4 +10,5 @@ result-*
 /.sdk/
 
 # Rust build artifacts
+/target/
 /head/target/

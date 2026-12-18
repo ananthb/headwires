@@ -1,71 +1,19 @@
-//! Noise_XX_25519_ChaChaPoly_BLAKE2s transport framing and handshake (§6.1).
+//! Noise_XX_25519_ChaChaPoly_BLAKE2s async transport framing and handshake (§6.1).
 //!
-//! Wire format is byte-for-byte compatible with the C agent (`hwnoise.c`, `session.c`):
+//! Protocol constants, keypair helpers, and prologue derivation are shared with
+//! `headwire-agent` via `headwire-proto`:
 //! - Pattern: `Noise_XX_25519_ChaChaPoly_BLAKE2s`
 //! - Prologue: `"headwire-mgmt-1:" || BLAKE2s256("hw-site:" || site_id)[0..8]` (24 bytes)
 //! - Framing: `[u16 big-endian length][Noise message]` for both handshake and transport.
 
 use anyhow::{anyhow, bail, Context, Result};
-use rand::RngCore;
-use std::fmt;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use zeroize::{Zeroize, ZeroizeOnDrop};
 
-/// Management listener port on the HEAD (§6.1).
-pub const MGMT_PORT: u16 = 7788;
-
-/// Noise protocol pattern string matching `hwnoise.c` and `noise.go`.
-pub const NOISE_PATTERN: &str = "Noise_XX_25519_ChaChaPoly_BLAKE2s";
-
-/// Maximum Noise message length (65535 bytes, u16 max).
-pub const MAX_NOISE_MSG: usize = 65535;
-
-/// Poly1305 AEAD tag length.
-pub const TAG_LEN: usize = 16;
-
-/// X25519 static keypair with automatic zeroization on drop.
-#[derive(Clone, Zeroize, ZeroizeOnDrop)]
-pub struct Keypair {
-    pub public: [u8; 32],
-    pub private: [u8; 32],
-}
-
-impl fmt::Debug for Keypair {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Keypair")
-            .field("public", &hex::encode(self.public))
-            .field("private", &"<redacted>")
-            .finish()
-    }
-}
-
-/// Generate a fresh random X25519 static keypair using OS entropy.
-pub fn generate_keypair() -> Keypair {
-    let mut private = [0u8; 32];
-    rand::rngs::OsRng.fill_bytes(&mut private);
-    keypair_from_private(private)
-}
-
-/// Derive an X25519 keypair from an existing 32-byte private key.
-pub fn keypair_from_private(private: [u8; 32]) -> Keypair {
-    let secret = x25519_dalek::StaticSecret::from(private);
-    let public = x25519_dalek::PublicKey::from(&secret);
-    Keypair {
-        public: *public.as_bytes(),
-        private,
-    }
-}
-
-/// Compute the 24-byte Noise prologue binding the handshake to the protocol
-/// revision and the site (§6.1):
-/// `"headwire-mgmt-1:" || BLAKE2s256("hw-site:" || site_id)[0..8]`
-pub(crate) fn prologue(site_id: &str) -> [u8; 24] {
-    let site = crate::registry::site_id8(site_id);
-    let mut out = [0u8; 24];
-    out[..16].copy_from_slice(b"headwire-mgmt-1:");
-    out[16..24].copy_from_slice(&site);
-    out
-}
+pub use headwire_proto::noise::{
+    generate_keypair, keypair_from_private, Keypair, MAX_NOISE_MSG, MGMT_PORT, NOISE_PATTERN,
+    TAG_LEN,
+};
+pub(crate) use headwire_proto::noise::{bytes_equal_32, prologue};
 
 /// Write a length-prefixed Noise frame: `[u16 BE length][msg]`.
 pub(crate) async fn write_frame<W: AsyncWrite + Unpin>(w: &mut W, msg: &[u8]) -> Result<()> {
@@ -204,15 +152,4 @@ pub async fn dial<S: AsyncRead + AsyncWrite + Unpin>(
         .context("enter Noise transport mode")?;
 
     Ok(transport)
-}
-
-fn bytes_equal_32(a: &[u8], b: &[u8; 32]) -> bool {
-    if a.len() != 32 {
-        return false;
-    }
-    let mut diff = 0u8;
-    for i in 0..32 {
-        diff |= a[i] ^ b[i];
-    }
-    diff == 0
 }

@@ -3,17 +3,19 @@
 An OpenWrt package feed. No fork — this builds against upstream release
 branches, per design §3.
 
-## Compile-checking without a buildroot
+## Building and testing on the host
 
 ```bash
-nix develop .#device --command cmake -S feed/headwire-safety/src -B build && cmake --build build
+nix develop --command cargo test --workspace
+nix develop --command cargo build --profile release-device -p headwire-safety -p headwire-agent --bin headwire-agent
 ```
 
-The dev shell carries host builds of libubox and ubus, so the daemons compile
-natively and the API usage gets checked without a cross-compile round trip.
-This is not the buildroot: it says nothing about binary size (§2) or about the
-target's own libubox, and it links with Apple's `ld` rather than GNU's. A clean
-compile here means correct C against the right API, and nothing more.
+The on-device daemons (`headwire-safety`, `headwire-agent`) are pure Rust
+binaries sharing `headwire-proto` with `head/`, speaking the OpenWrt `ubus`
+wire protocol directly over `/var/run/ubus/ubus.sock` with zero C FFI. The
+dev shell also carries a host `ubusd` (`ubus-as-root`) for the end-to-end
+integration suites (`test/safety/run.sh`, `test/interop/run.sh`,
+`test/serve/run.sh`).
 
 ## Building for a target
 
@@ -22,11 +24,13 @@ nix run .#sdk -- feed/sdk-build.sh mediatek/filogic   # all packages
 nix run .#sdk -- feed/sdk-build.sh mediatek/filogic headwire-agent
 ```
 
-The upstream OpenWrt SDK for the target, pinned in `flake.nix`, run in an FHS
-environment (x86_64 Linux hosts only). Packages land in
-`build/feed/<target>/`. The first run compiles the feed's upstream
-dependencies and repackages the SDK's kmods, which takes a while; later runs
-rebuild only what changed. Add a target by pinning its SDK in `flake.nix`.
+If `HW_RUST_BIN_DIR` is set, `feed/sdk-build.sh` packages the prebuilt Rust
+binaries from that directory; otherwise it cross-compiles them with
+`cargo build --profile release-device --target aarch64-unknown-linux-musl`
+(override the triple with `HW_RUST_TARGET`). The upstream OpenWrt SDK for the
+target, pinned in `flake.nix`, then wraps the binaries and init scripts into
+`.apk` packages in `build/feed/<target>/` (x86_64 Linux hosts only). Add a
+target by pinning its SDK in `flake.nix`.
 
 ## Wiring it into a full buildroot
 
@@ -45,7 +49,7 @@ builds use `src-git` pinned to a tag.
 |---|---|---|
 | `headwire-safety` | Commit-confirm watchdog, boot counter (§6.4) | 1 — implemented |
 | `headwire-base` | Meta-package, uci-defaults, upgrade-preserved paths | 0 — implemented |
-| `headwire-agent` | Noise transport, ubus proxy (§6.1, §6.2) | 2 — skeleton |
+| `headwire-agent` | Noise transport, ubus proxy (§6.1, §6.2) | 2 — implemented |
 | `headwire-fabric` | Announcements, port roles, uplink election (§5) | 3 — skeleton |
 | `headwire-wifi` | hostapd/wpa_supplicant glue, backhaul vifs (§5.4, §5.10) | 3 — skeleton |
 

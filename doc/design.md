@@ -179,7 +179,9 @@ independently of the others.
 
 ```
 headwires/
+  Cargo.toml      Rust workspace (`proto`, `head`, `feed/headwire-*`)
   doc/design.md   this document
+  proto/          Rust — shared `headwire-proto` crate (identity, Noise, ubus wire)
   feed/           OpenWrt package feed — the on-device half
   head/           Rust — the controller
   test/           harness and failure-injection scenarios
@@ -189,19 +191,20 @@ headwires/
 
 The reasoning is the same one that makes the design coherent at all: a change
 that spans the WIRE and the HEAD is one change. §5.10's link authentication is
-a C daemon and a Rust key registry agreeing on a wire format; §6.4's watchdog is a
-C daemon and a Rust push path agreeing on when a config is confirmed. Splitting
-those across repositories turns every such change into a version negotiation
-between two things that ship together anyway, and the compatibility matrix that
-follows is pure cost — nobody runs a mixed pair on purpose.
+a WIRE daemon and a HEAD key registry sharing a wire format via `headwire-proto`;
+§6.4's watchdog is a WIRE daemon and a HEAD push path agreeing on when a config
+is confirmed. Splitting those across repositories turns every such change into a
+version negotiation between two things that ship together anyway, and the
+compatibility matrix that follows is pure cost — nobody runs a mixed pair on
+purpose.
 
 ```
 feed/
   headwire-base/      meta-package, uci-defaults, sysupgrade.conf
-  headwire-safety/    commit-confirm watchdog, boot counter — its own package
-  headwire-agent/     C, libubox/libubus — Noise transport, ubus proxy
-  headwire-fabric/    fabric daemon, hotplug scripts, announcement protocol
-  headwire-wifi/      hostapd/wpa_supplicant glue, backhaul vif management
+  headwire-safety/    Rust + sh — commit-confirm watchdog, boot counter — its own package
+  headwire-agent/     Rust — Noise transport, ubus proxy
+  headwire-fabric/    Rust — fabric daemon, hotplug scripts, announcement protocol
+  headwire-wifi/      Rust — hostapd/wpa_supplicant glue, backhaul vif management
 ```
 
 `headwire-safety` is its own package and shares nothing with the agent. §6.4
@@ -364,6 +367,13 @@ tunnel runs over the fabric the WIRE is responsible for forming.
 - 802.11r key distribution
 - Upgrade sequencing
 - Everything policy-shaped
+
+**On-device implementation.** All on-device daemons (`headwire-safety`,
+`headwire-agent`, and the fabric/wifi daemons) are pure Rust, sharing
+`headwire-proto` with the HEAD. They speak the OpenWrt `ubus` binary wire
+protocol directly over `/var/run/ubus/ubus.sock` with zero C FFI, and are
+cross-compiled as stripped static musl binaries (`--profile release-device`)
+targeting Tier-2 musl architectures (`aarch64`, `armv7`, `x86_64`).
 
 ---
 
@@ -1004,20 +1014,19 @@ alongside the one fabric links already need. Why not X.509 mTLS: it is a layer
 *up* from WireGuard, not down — more userspace parser surface, plus the RTC
 problem described in §3.
 
-The device-side implementation is **Monocypher plus a hand-written XX state
-machine** (`feed/headwire-agent/src/hwnoise.c`), with BLAKE2s vendored per
-RFC 7693 — Monocypher ships only BLAKE2b, and everything identity-shaped
-here is BLAKE2s. `noise-c` was rejected on maintenance and on shape: it is
-effectively unmaintained, allocates, and carries a pattern-negotiation
-surface this design needs exactly none of. One pattern, one suite, zero
-allocation, ~6 KB of our own object code at `-Os` before Monocypher's
-contribution. Both roles live in the same core: the agent initiates (§6.1),
-the fabric daemon responds (§5.10).
+Both ends share one implementation in **`headwire-proto`** (`proto/src/noise.rs`,
+built on `snow`): protocol constants, X25519 keypairs, BLAKE2s `wire_id`/
+`site_id8`/prologue derivation, framing, and `Noise_XX_25519_ChaChaPoly_BLAKE2s`.
+`headwire-agent` uses the synchronous initiator directly; `head` wraps the same
+constants and `snow` state machine in its async responder. Both roles live in
+the same protocol crate: the agent initiates (§6.1), and the fabric daemon
+responds (§5.10).
 
-The two implementations are interop-tested against each other on every
-`test/interop/run.sh` run — C dialler against the Rust gateway (`snow`), covering the
-handshake, the pin check, data frames, ping/pong and rekey. Byte agreement
-is a test result, not an aspiration.
+The two binaries are tested end-to-end against each other on every
+`test/interop/run.sh` run — `headwire-agent` against the HEAD gateway, covering
+the handshake, the pin check, data frames, ping/pong, rekey, byte relay, and
+real `ubusd` object invocation. Byte agreement is guaranteed by the shared
+crate and verified by the suite.
 
 ### 6.2 Control protocol
 
@@ -1631,12 +1640,11 @@ a cluster that did not exist when its image was built.
   max message size and the HEAD-side Rust ubus client agree on limits; a §6.3
   config tarball rides inside a ubus call and is the largest thing the channel
   carries.
-- **hwnoise footprint in the built image.** The implementation choice is
-  made and interop-proven (§6.1); what remains is measuring the linked
-  contribution — hwnoise plus the used subset of Monocypher under
-  `--gc-sections` — in an actual image on the smallest target. Host `-Os`
-  numbers (~6 KB own code) say it will be fine; the buildroot says whether
-  it is.
+- **On-device static binary footprint in the built image.** `headwire-safety`
+  and `headwire-agent` are stripped static musl Rust binaries
+  (`--profile release-device`); measure their combined flash and RSS footprint
+  in an actual image on the smallest Tier-2 musl target (`aarch64`/`armv7`/
+  `x86_64`) against §2's flash budget.
 - **Write volume of a co-hosted HEAD on eMMC.** §7.3 puts SQLite in WAL mode
   and a Raft log on router storage. Intent changes are rare and telemetry is not
   replicated, so the rate *should* be low — measure it over a week of normal

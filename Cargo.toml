@@ -1,0 +1,16 @@
+[workspace]
+resolver = "2"
+members = [
+    "proto",
+    "head",
+    "feed/headwire-safety",
+    "feed/headwire-agent",
+]
+
+[profile.release-device]
+inherits = "release"
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
