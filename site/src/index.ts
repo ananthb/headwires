@@ -40,6 +40,7 @@ const FEATURE_PACKAGES: Record<string, readonly string[]> = {
     "mwan3",
     "modemmanager",
     "kmod-usb-net-cdc-mbim",
+    "kmod-usb-net-qmi-wwan",
     "kmod-usb-serial-option",
     "sqm-scripts",
   ],

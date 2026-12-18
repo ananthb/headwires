@@ -984,7 +984,8 @@ and device:
   `psk2`, `sae`, `sae-mixed`, or open `none` (passphrase omitted/empty), plus
   an optional `bssid` MAC pin (`XX:XX:XX:XX:XX:XX`).
 - **`cellular`** — a ModemManager dual-stack interface (`iptype 'ipv4v6'`) on a
-  sysfs USB path (`/sys/devices/...`), defaulting to MTU `1280`.
+  sysfs USB path (`/sys/devices/...`), with optional `apn` and defaulting to MTU
+  `1280`.
 
 Metrics default to `20, 30, 40, ...` in list order unless overridden. When more
 than one uplink is declared, the renderer pre-stages `gateway/mwan3` with
@@ -1024,16 +1025,25 @@ When enabled, the renderer emits:
 - **`config/network`** — an unmanaged `tailscale` interface bound to
   `tailscale0` (omitted from the bootstrap config).
 - **`gateway/tailscale.json`** — deterministic gateway parameters advertising
-  the site's derived ULA `/48` and every LAN IPv4 subnet, `advertise_exit_node`,
+  the site's derived ULA `/48` and every LAN IPv4 subnet, optional `auth_key`
+  for unattended first-boot `tailscale up` (never logged), `advertise_exit_node`,
   `ssh`, `accept_routes` (defaulting `true`), `policy_rule_pref: 500`, and
-  `bypass_fwmark: "0x80000/0xff0000"`.
+  `bypass_fwmark: "0x80000/0xff0000"`. When `tailscale.json` exists and
+  `tailscaled` is not ready at boot, `headwire` retries reconciliation every
+  5 s up to 12 times (60 s) in the background, and exposes `headwire.tailscale`
+  `status` on ubus (`backend_state`, `auth_url`, `tailscale_ips`, `hostname`,
+  or `backend_state: "Unavailable"`).
 - **`gateway/firewall`** — a `tailscale` zone (`masq`, `masq6`, `mtu_fix`),
   bidirectional forwardings with each peer's `allowed_zones` (all LAN zones when
   empty), and `Reject-LAN-to-sites-via-upstream` rules (IPv4 and IPv6) blocking
   every peered site's CIDRs on `wan` so inter-site traffic never leaks to an
   upstream if the tunnel drops.
 - **`gateway/mwan3`** — when multi-uplink failover is active, `ts_bypass_udp`
-  and `ts_bypass_tcp` rules routing `100.64.0.0/10` via the `default` policy.
+  and `ts_bypass_tcp` (`family 'ipv4'`, `100.64.0.0/10`) plus
+  `ts_bypass_v6_udp` and `ts_bypass_v6_tcp` (`family 'ipv6'`,
+  `fd7a:115c:a1e0::/48`) route Tailscale traffic via the `default` policy;
+  `headwire-apply` flushes stale `ip`/`ip6` `mangle` nftables tables before
+  `reload_config` when updating `/etc/config/mwan3`.
 - **`gateway/dhcp`** — split-DNS `server` entries forwarding `tailnet_domain` to
   `100.100.100.100` and each peer's `dns_domains` to its `dns_servers`.
 

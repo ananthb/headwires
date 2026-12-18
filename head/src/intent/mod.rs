@@ -204,6 +204,8 @@ pub struct Uplink {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub password: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub apn: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sqm: Option<SqmConfig>,
 }
 
@@ -212,6 +214,8 @@ pub struct Uplink {
 pub struct TailscaleConfig {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub tailnet_domain: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_key: Option<String>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub advertise_exit_node: bool,
     #[serde(default, skip_serializing_if = "is_false")]
@@ -230,6 +234,7 @@ impl Default for TailscaleConfig {
     fn default() -> Self {
         Self {
             tailnet_domain: String::new(),
+            auth_key: None,
             advertise_exit_node: false,
             ssh: false,
             accept_routes: true,
@@ -783,6 +788,27 @@ impl Intent {
                         }
                     }
                 }
+                if let Some(apn) = &u.apn {
+                    if u.kind != UplinkKind::Cellular {
+                        bail!(
+                            "wire {}: uplink {:?}: apn is only valid on cellular uplinks",
+                            w.wire_id,
+                            u.name
+                        );
+                    }
+                    if apn.is_empty()
+                        || apn
+                            .chars()
+                            .any(|c| c.is_whitespace() || c.is_control() || c == '\'' || c == '"')
+                    {
+                        bail!(
+                            "wire {}: uplink {:?}: apn {:?} must be non-empty with no whitespace, control, or quote characters",
+                            w.wire_id,
+                            u.name,
+                            apn
+                        );
+                    }
+                }
                 if let Some(sqm) = &u.sqm {
                     if sqm.download_kbps == 0 || sqm.upload_kbps == 0 {
                         bail!(
@@ -839,6 +865,17 @@ impl Intent {
                     "tailscale: tailnet_domain {:?} is not a valid domain name",
                     ts.tailnet_domain
                 );
+            }
+            if let Some(auth_key) = &ts.auth_key {
+                if auth_key.is_empty()
+                    || auth_key
+                        .chars()
+                        .any(|c| c.is_whitespace() || c.is_control())
+                {
+                    bail!(
+                        "tailscale: auth_key must be non-empty with no whitespace or control characters"
+                    );
+                }
             }
             let known_zones: HashSet<&str> = if !self.zones.is_empty() {
                 self.zones.iter().map(|z| z.name.as_str()).collect()
@@ -1020,5 +1057,80 @@ mod tests {
             ..Default::default()
         }];
         assert!(eth_bssid.validate().is_err());
+    }
+
+    #[test]
+    fn test_tailscale_auth_key_validation_and_serde() {
+        let mut it = base_wifi_intent();
+        it.tailscale = Some(TailscaleConfig {
+            auth_key: None,
+            ..Default::default()
+        });
+        it.validate().unwrap();
+        let json_none = serde_json::to_string(&it).unwrap();
+        assert!(!json_none.contains("auth_key"));
+
+        it.tailscale = Some(TailscaleConfig {
+            auth_key: Some("tskey-auth-abc123-xyz".to_string()),
+            ..Default::default()
+        });
+        it.validate().unwrap();
+        let json_some = serde_json::to_string(&it).unwrap();
+        assert!(json_some.contains("\"auth_key\":\"tskey-auth-abc123-xyz\""));
+        let back: Intent = serde_json::from_str(&json_some).unwrap();
+        assert_eq!(back, it);
+
+        for bad in ["", "has space", "has\ttab", "has\nnewline", "bad\x00ctrl"] {
+            it.tailscale = Some(TailscaleConfig {
+                auth_key: Some(bad.to_string()),
+                ..Default::default()
+            });
+            let err = it.validate().unwrap_err().to_string();
+            if !bad.is_empty() {
+                assert!(!err.contains(bad), "error message leaked auth_key");
+            }
+        }
+    }
+
+    #[test]
+    fn test_cellular_apn_validation_and_serde() {
+        let mut it = base_wifi_intent();
+        it.wires[0].uplinks = vec![Uplink {
+            name: "cell0".to_string(),
+            kind: UplinkKind::Cellular,
+            device: "/sys/devices/platform/usb0/1-1".to_string(),
+            apn: Some("internet.carrier.example".to_string()),
+            ..Default::default()
+        }];
+        it.validate().unwrap();
+        let json = serde_json::to_string(&it).unwrap();
+        let back: Intent = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, it);
+        assert_eq!(
+            back.wires[0].uplinks[0].apn.as_deref(),
+            Some("internet.carrier.example")
+        );
+
+        // Omitted when None
+        it.wires[0].uplinks[0].apn = None;
+        it.validate().unwrap();
+        let json_none = serde_json::to_string(&it).unwrap();
+        assert!(!json_none.contains("apn"));
+
+        // Invalid APN values
+        for bad in ["", "my apn", "apn\t1", "apn\n", "apn'quote", "apn\"quote"] {
+            it.wires[0].uplinks[0].apn = Some(bad.to_string());
+            assert!(it.validate().is_err(), "accepted invalid apn {bad:?}");
+        }
+
+        // APN rejected on non-cellular uplinks
+        it.wires[0].uplinks = vec![Uplink {
+            name: "wan".to_string(),
+            kind: UplinkKind::Ethernet,
+            device: "eth0".to_string(),
+            apn: Some("internet".to_string()),
+            ..Default::default()
+        }];
+        assert!(it.validate().is_err());
     }
 }

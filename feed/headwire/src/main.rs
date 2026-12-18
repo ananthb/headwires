@@ -27,6 +27,7 @@ use crate::agent::AgentOpts;
 use crate::safety::{
     arm_stable, boot_sequence, bootcount_clear, store_init, Paths, SafetyState, SAFETY_METHODS,
 };
+use crate::tailscale::TAILSCALE_METHODS;
 use crate::upgrade::UPGRADE_METHODS;
 use crate::wifi::WIFI_METHODS;
 
@@ -136,6 +137,7 @@ struct RegisteredConn {
     safety_id: u32,
     upgrade_id: u32,
     wifi_id: u32,
+    tailscale_id: u32,
 }
 
 fn connect_and_register(sock_path: &std::path::Path) -> anyhow::Result<RegisteredConn> {
@@ -143,11 +145,13 @@ fn connect_and_register(sock_path: &std::path::Path) -> anyhow::Result<Registere
     let safety_id = conn.add_object("headwire.safety", SAFETY_METHODS)?;
     let upgrade_id = conn.add_object("headwire.upgrade", UPGRADE_METHODS)?;
     let wifi_id = conn.add_object("headwire.wifi", WIFI_METHODS)?;
+    let tailscale_id = conn.add_object("headwire.tailscale", TAILSCALE_METHODS)?;
     Ok(RegisteredConn {
         conn,
         safety_id,
         upgrade_id,
         wifi_id,
+        tailscale_id,
     })
 }
 
@@ -219,8 +223,25 @@ fn main() -> ExitCode {
     // In unified mode, spawn the management transport supervisor thread after
     // safety boot_sequence() has completed.
     if opts.mode == Mode::Unified {
-        if let Err(e) = tailscale::reconcile(&paths) {
-            eprintln!("headwire: tailscale reconcile: {e}");
+        if paths.root.join("gateway/tailscale.json").exists() {
+            if let Err(e) = tailscale::reconcile(&paths) {
+                eprintln!("headwire: tailscale reconcile: {e}; retrying in background");
+                let retry_paths = paths.clone();
+                thread::spawn(move || {
+                    for attempt in 1..=12 {
+                        thread::sleep(Duration::from_secs(5));
+                        if STOP_REQUESTED.load(Ordering::SeqCst) {
+                            return;
+                        }
+                        match tailscale::reconcile(&retry_paths) {
+                            Ok(_) => return,
+                            Err(e) => {
+                                eprintln!("headwire: tailscale reconcile retry {attempt}/12: {e}");
+                            }
+                        }
+                    }
+                });
+            }
         }
         let allow_missing_seed = opts.seed_path.is_none();
         let agent_opts = AgentOpts {
@@ -307,6 +328,8 @@ fn main() -> ExitCode {
                             )
                         } else if req.obj_id == r.wifi_id {
                             wifi::handle_invoke(&mut r.conn, &req)
+                        } else if req.obj_id == r.tailscale_id {
+                            tailscale::handle_invoke(&state.paths, &mut r.conn, &req)
                         } else {
                             Ok(())
                         };
@@ -336,6 +359,7 @@ fn main() -> ExitCode {
     }
 
     if let Some(mut r) = reg {
+        let _ = r.conn.remove_object(r.tailscale_id);
         let _ = r.conn.remove_object(r.wifi_id);
         let _ = r.conn.remove_object(r.upgrade_id);
         let _ = r.conn.remove_object(r.safety_id);

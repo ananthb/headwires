@@ -58,6 +58,10 @@ if [ -d "$RUNNING/gateway" ]; then
 				echo "headwire-apply: copy of $RUNNING/gateway/$gw_uci failed" >&2
 				exit 1
 			}
+			if [ "$gw_uci" = "mwan3" ] && [ "$TARGET" = "/etc/config" ] && command -v nft >/dev/null 2>&1; then
+				nft delete table ip mangle 2>/dev/null || true
+				nft delete table ip6 mangle 2>/dev/null || true
+			fi
 		fi
 	done
 fi

@@ -440,6 +440,9 @@ fn render_network(it: &Intent, w: &Wire, mgmt: Ipv6Addr, s: &Scope) -> Vec<u8> {
                     f.section("interface", &u.name);
                     f.option("proto", "modemmanager");
                     f.option("device", &u.device);
+                    if let Some(apn) = &u.apn {
+                        f.option("apn", apn);
+                    }
                     f.option("iptype", "ipv4v6");
                     f.option("mtu", &u.mtu.unwrap_or(1280).to_string());
                     f.option("metric", &metric);
@@ -908,12 +911,26 @@ fn render_mwan3(it: &Intent, w: &Wire) -> Vec<u8> {
 
     if it.tailscale.is_some() {
         f.section("rule", "ts_bypass_udp");
+        f.option("family", "ipv4");
         f.option("dest_ip", "100.64.0.0/10");
         f.option("proto", "udp");
         f.option("use_policy", "default");
 
         f.section("rule", "ts_bypass_tcp");
+        f.option("family", "ipv4");
         f.option("dest_ip", "100.64.0.0/10");
+        f.option("proto", "tcp");
+        f.option("use_policy", "default");
+
+        f.section("rule", "ts_bypass_v6_udp");
+        f.option("family", "ipv6");
+        f.option("dest_ip", "fd7a:115c:a1e0::/48");
+        f.option("proto", "udp");
+        f.option("use_policy", "default");
+
+        f.section("rule", "ts_bypass_v6_tcp");
+        f.option("family", "ipv6");
+        f.option("dest_ip", "fd7a:115c:a1e0::/48");
         f.option("proto", "tcp");
         f.option("use_policy", "default");
     }
@@ -956,6 +973,8 @@ fn render_sqm(w: &Wire) -> Vec<u8> {
 #[derive(Serialize)]
 struct TailscaleGatewayConfig {
     advertise_routes: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    auth_key: Option<String>,
     advertise_exit_node: bool,
     ssh: bool,
     accept_routes: bool,
@@ -976,6 +995,7 @@ fn render_tailscale_json(it: &Intent, ts: &TailscaleConfig, s: &Scope) -> Result
 
     let cfg = TailscaleGatewayConfig {
         advertise_routes,
+        auth_key: ts.auth_key.clone(),
         advertise_exit_node: ts.advertise_exit_node,
         ssh: ts.ssh,
         accept_routes: ts.accept_routes,
@@ -1614,6 +1634,7 @@ mod tests {
             }],
             tailscale: Some(TailscaleConfig {
                 tailnet_domain: "example.ts.net".to_string(),
+                auth_key: None,
                 advertise_exit_node: false,
                 ssh: true,
                 accept_routes: true,
@@ -1686,6 +1707,49 @@ mod tests {
         assert!(mwan3.contains("config rule 'ts_bypass_udp'"));
         assert!(mwan3.contains("config rule 'ts_bypass_tcp'"));
         assert!(mwan3.contains("option dest_ip '100.64.0.0/10'"));
+        assert!(mwan3.contains("config rule 'ts_bypass_v6_udp'"));
+        assert!(mwan3.contains("config rule 'ts_bypass_v6_tcp'"));
+        assert!(mwan3.contains("option dest_ip 'fd7a:115c:a1e0::/48'"));
+        let udp_v4_block = mwan3
+            .split("config rule 'ts_bypass_udp'")
+            .nth(1)
+            .unwrap()
+            .split("config rule ")
+            .next()
+            .unwrap();
+        assert!(udp_v4_block.contains("option family 'ipv4'"));
+        assert!(udp_v4_block.contains("option use_policy 'default'"));
+        let tcp_v4_block = mwan3
+            .split("config rule 'ts_bypass_tcp'")
+            .nth(1)
+            .unwrap()
+            .split("config rule ")
+            .next()
+            .unwrap();
+        assert!(tcp_v4_block.contains("option family 'ipv4'"));
+        assert!(tcp_v4_block.contains("option use_policy 'default'"));
+        let udp_v6_block = mwan3
+            .split("config rule 'ts_bypass_v6_udp'")
+            .nth(1)
+            .unwrap()
+            .split("config rule ")
+            .next()
+            .unwrap();
+        assert!(udp_v6_block.contains("option family 'ipv6'"));
+        assert!(udp_v6_block.contains("option dest_ip 'fd7a:115c:a1e0::/48'"));
+        assert!(udp_v6_block.contains("option proto 'udp'"));
+        assert!(udp_v6_block.contains("option use_policy 'default'"));
+        let tcp_v6_block = mwan3
+            .split("config rule 'ts_bypass_v6_tcp'")
+            .nth(1)
+            .unwrap()
+            .split("config rule ")
+            .next()
+            .unwrap();
+        assert!(tcp_v6_block.contains("option family 'ipv6'"));
+        assert!(tcp_v6_block.contains("option dest_ip 'fd7a:115c:a1e0::/48'"));
+        assert!(tcp_v6_block.contains("option proto 'tcp'"));
+        assert!(tcp_v6_block.contains("option use_policy 'default'"));
 
         // gateway/sqm: CAKE on wwan0
         let sqm = as_str(&files_a, "gateway/sqm");
@@ -1737,6 +1801,7 @@ mod tests {
         assert_eq!(ts_json["accept_routes"], true);
         assert_eq!(ts_json["policy_rule_pref"], 500);
         assert_eq!(ts_json["bypass_fwmark"], "0x80000/0xff0000");
+        assert!(ts_json.get("auth_key").is_none());
 
         // gateway/dhcp: split-DNS + DoH forwarding
         let dhcp = as_str(&files_a, "gateway/dhcp");
@@ -1861,5 +1926,61 @@ mod tests {
             "captive_portal must omit noresolv '1'"
         );
         assert!(dhcp_on.contains("list server '127.0.0.1#5053'"));
+    }
+
+    #[test]
+    fn test_tailscale_auth_key_render() {
+        let mut it = test_intent();
+        it.tailscale = Some(TailscaleConfig {
+            auth_key: None,
+            ..Default::default()
+        });
+        let files_none = render(&it, &it.wires[0], &test_device(), 1).unwrap();
+        let ts_none: serde_json::Value =
+            serde_json::from_slice(files_none.get("gateway/tailscale.json").unwrap()).unwrap();
+        assert!(ts_none.get("auth_key").is_none());
+
+        it.tailscale = Some(TailscaleConfig {
+            auth_key: Some("tskey-auth-render-123".to_string()),
+            ..Default::default()
+        });
+        let files_some = render(&it, &it.wires[0], &test_device(), 2).unwrap();
+        let ts_some: serde_json::Value =
+            serde_json::from_slice(files_some.get("gateway/tailscale.json").unwrap()).unwrap();
+        assert_eq!(
+            ts_some.get("auth_key").and_then(serde_json::Value::as_str),
+            Some("tskey-auth-render-123")
+        );
+    }
+
+    #[test]
+    fn test_cellular_apn_and_mtu_render() {
+        let mut it = test_intent();
+        it.wires[0].wan_port.clear();
+        it.wires[0].uplinks = vec![Uplink {
+            name: "usbwan".to_string(),
+            kind: UplinkKind::Cellular,
+            device: "/sys/devices/platform/usb0/1-1".to_string(),
+            ..Default::default()
+        }];
+        let files_default = render(&it, &it.wires[0], &test_device(), 1).unwrap();
+        let net_default = as_str(&files_default, "config/network");
+        let cell_default = net_default
+            .split("config interface 'usbwan'")
+            .nth(1)
+            .unwrap();
+        assert!(!cell_default.contains("option apn"));
+        assert!(cell_default.contains("option mtu '1280'"));
+
+        it.wires[0].uplinks[0].apn = Some("internet.carrier.example".to_string());
+        it.wires[0].uplinks[0].mtu = Some(1420);
+        let files_custom = render(&it, &it.wires[0], &test_device(), 2).unwrap();
+        let net_custom = as_str(&files_custom, "config/network");
+        let cell_custom = net_custom
+            .split("config interface 'usbwan'")
+            .nth(1)
+            .unwrap();
+        assert!(cell_custom.contains("option apn 'internet.carrier.example'"));
+        assert!(cell_custom.contains("option mtu '1420'"));
     }
 }
