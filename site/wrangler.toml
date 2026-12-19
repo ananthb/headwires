@@ -4,6 +4,7 @@ compatibility_date = "2026-01-01"
 
 [vars]
 ASU_BASE = "https://asu.headwires.net"
+TURNSTILE_SITE_KEY = "0x4AAAAAAG310Ua5GtOpjpkt"
 
 [build]
 command = "./scripts/build-frontend.sh"
@@ -25,3 +26,27 @@ secret_name = "headwires-feed-upload-token"
 binding = "COSIGN_SIGN_TOKEN"
 store_id = "b05909cc85d54c9ca0b124bd2f557444"
 secret_name = "headwires-cosign-sign-token"
+
+[[secrets_store_secrets]]
+binding = "TURNSTILE_SECRET_KEY"
+store_id = "b05909cc85d54c9ca0b124bd2f557444"
+secret_name = "headwires-turnstile-secret"
+
+[[secrets_store_secrets]]
+binding = "DOWNLOAD_SIGNING_SECRET"
+store_id = "b05909cc85d54c9ca0b124bd2f557444"
+secret_name = "headwires-download-signing-secret"
+
+[[ratelimits]]
+name = "BUILD_LIMITER"
+namespace_id = "1001"
+[ratelimits.simple]
+limit = 6
+period = 60
+
+[[ratelimits]]
+name = "DOWNLOAD_LIMITER"
+namespace_id = "1002"
+[ratelimits.simple]
+limit = 20
+period = 60

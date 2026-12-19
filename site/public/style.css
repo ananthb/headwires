@@ -449,6 +449,50 @@ a {
   border-bottom-color: var(--fg);
 }
 
+.link-btn {
+  padding: 0;
+  background: transparent;
+  border: 0;
+  border-radius: 0;
+  cursor: pointer;
+  text-align: left;
+}
+
+.link-btn:disabled {
+  opacity: 0.65;
+  cursor: wait;
+}
+
+.download-btn {
+  font-size: 0.9375rem;
+  font-weight: 500;
+  color: var(--accent);
+  text-decoration: none;
+  border-bottom: 1px solid var(--accent);
+  padding-bottom: 0.1rem;
+  word-break: break-all;
+  transition: color 120ms ease, border-color 120ms ease, opacity 120ms ease;
+}
+
+.download-btn:hover:not(:disabled) {
+  color: var(--fg);
+  border-bottom-color: var(--fg);
+}
+
+.turnstile-slot {
+  min-height: 0;
+  line-height: 0;
+}
+
+.turnstile-slot:not(:empty) {
+  margin-top: 0.25rem;
+}
+
+.download-error {
+  margin-top: 0.35rem;
+  font-size: 0.8125rem;
+}
+
 .download-meta {
   font-size: 0.75rem;
   color: var(--muted);

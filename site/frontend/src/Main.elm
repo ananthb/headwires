@@ -5,7 +5,7 @@ import Browser.Dom as Dom
 import Browser.Navigation as Nav
 import Dict exposing (Dict)
 import Html exposing (Html, a, button, code, div, h1, h2, h3, header, input, li, main_, nav, ol, p, section, span, strong, text)
-import Html.Attributes exposing (attribute, class, classList, download, href, placeholder, rel, target, type_, value)
+import Html.Attributes exposing (attribute, class, classList, disabled, download, href, placeholder, rel, target, type_, value)
 import Html.Events exposing (on, onClick, onInput)
 import Http
 import Json.Decode as Decode exposing (Decoder)
@@ -23,6 +23,27 @@ port copyText : String -> Cmd msg
 
 
 port scrollDeviceIntoView : String -> Cmd msg
+
+
+port mountTurnstile : String -> Cmd msg
+
+
+port resetTurnstile : () -> Cmd msg
+
+
+port unmountTurnstile : () -> Cmd msg
+
+
+port triggerDownload : String -> Cmd msg
+
+
+port turnstileToken : (String -> msg) -> Sub msg
+
+
+port turnstileExpired : (() -> msg) -> Sub msg
+
+
+port turnstileError : (String -> msg) -> Sub msg
 
 
 main : Program () Model Msg
@@ -112,6 +133,7 @@ type alias Catalog =
     { release : String
     , count : Int
     , feedArches : List String
+    , turnstileSiteKey : Maybe String
     , devices : List Device
     }
 
@@ -174,6 +196,11 @@ type alias Model =
     , features : Set String
     , buildState : BuildState
     , copied : Maybe CopiedTarget
+    , turnstileToken : Maybe String
+    , turnstileFailed : Bool
+    , downloadPending : Bool
+    , downloadError : Maybe String
+    , autoDownloadUrl : Maybe String
     }
 
 
@@ -194,6 +221,11 @@ init _ url key =
       , features = parsed.features
       , buildState = Idle
       , copied = Nothing
+      , turnstileToken = Nothing
+      , turnstileFailed = False
+      , downloadPending = False
+      , downloadError = Nothing
+      , autoDownloadUrl = Nothing
       }
     , fetchCatalog
     )
@@ -222,6 +254,11 @@ type Msg
     | SelectCachedVariant (List String)
     | StartBuild
     | GotBuildResponse DeviceKey (List String) (Result String BuildResponse)
+    | RequestDownload String
+    | GotDownloadToken String (Result String String)
+    | TurnstileToken String
+    | TurnstileExpired
+    | TurnstileError String
     | PollBuild Time.Posix
     | TickElapsed Time.Posix
     | CopyValue CopiedTarget String
@@ -489,6 +526,17 @@ onListScroll =
     on "scroll" (Decode.map ListScrolled scrollMetricsDecoder)
 
 
+clearDownloadState : Model -> Model
+clearDownloadState model =
+    { model
+        | turnstileToken = Nothing
+        , turnstileFailed = False
+        , downloadPending = False
+        , downloadError = Nothing
+        , autoDownloadUrl = Nothing
+    }
+
+
 clearSelectionState : Model -> Model
 clearSelectionState model =
     { model
@@ -498,6 +546,7 @@ clearSelectionState model =
         , buildState = Idle
         , copied = Nothing
     }
+        |> clearDownloadState
 
 
 resetHomeState : Model -> Model
@@ -530,6 +579,47 @@ selectDeviceState device model =
         , buildState = Idle
         , copied = Nothing
     }
+        |> clearDownloadState
+
+
+getTurnstileSiteKey : Model -> Maybe String
+getTurnstileSiteKey model =
+    case model.catalog of
+        Success catalog ->
+            catalog.turnstileSiteKey
+
+        _ ->
+            Nothing
+
+
+syncTurnstileCmd : Model -> Model -> Cmd Msg
+syncTurnstileCmd oldModel newModel =
+    case getTurnstileSiteKey newModel of
+        Nothing ->
+            Cmd.none
+
+        Just siteKey ->
+            let
+                wasReady =
+                    activeReadyResult oldModel /= Nothing
+
+                isReady =
+                    activeReadyResult newModel /= Nothing
+
+                selectionOrFeaturesChanged =
+                    selectedDeviceKey oldModel
+                        /= selectedDeviceKey newModel
+                        || oldModel.features
+                        /= newModel.features
+            in
+            if not isReady && wasReady then
+                unmountTurnstile ()
+
+            else if isReady && (not wasReady || selectionOrFeaturesChanged) then
+                mountTurnstile siteKey
+
+            else
+                Cmd.none
 
 
 cachedBuildToResult : CachedBuild -> BuildResult
@@ -625,6 +715,17 @@ activeReadyResult model =
 
 update : Msg -> Model -> ( Model, Cmd Msg )
 update msg model =
+    let
+        ( nextModel, cmd ) =
+            updateCore msg model
+    in
+    ( nextModel
+    , Cmd.batch [ cmd, syncTurnstileCmd model nextModel ]
+    )
+
+
+updateCore : Msg -> Model -> ( Model, Cmd Msg )
+updateCore msg model =
     case msg of
         GotCatalog (Success catalog) ->
             case model.pendingDevice of
@@ -769,6 +870,7 @@ update msg model =
                         , buildState = Idle
                         , copied = Nothing
                     }
+                        |> clearDownloadState
             in
             ( nextModel
             , Nav.replaceUrl model.key (toUrl nextModel)
@@ -787,6 +889,7 @@ update msg model =
                         , buildState = Idle
                         , copied = Nothing
                     }
+                        |> clearDownloadState
             in
             ( nextModel
             , Nav.replaceUrl model.key (toUrl nextModel)
@@ -853,6 +956,113 @@ update msg model =
 
                             Err err ->
                                 ( { model | buildState = BuildFailed err }, Cmd.none )
+
+        RequestDownload downloadUrl ->
+            case getTurnstileSiteKey model of
+                Nothing ->
+                    ( { model | downloadError = Nothing }
+                    , triggerDownload downloadUrl
+                    )
+
+                Just siteKey ->
+                    if model.downloadPending then
+                        ( model, Cmd.none )
+
+                    else
+                        case model.turnstileToken of
+                            Just token ->
+                                ( { model
+                                    | downloadPending = True
+                                    , downloadError = Nothing
+                                    , autoDownloadUrl = Nothing
+                                  }
+                                , requestDownloadToken downloadUrl token
+                                )
+
+                            Nothing ->
+                                ( { model
+                                    | downloadPending = True
+                                    , downloadError = Nothing
+                                    , autoDownloadUrl = Just downloadUrl
+                                    , turnstileFailed = False
+                                  }
+                                , if model.turnstileFailed then
+                                    mountTurnstile siteKey
+
+                                  else
+                                    Cmd.none
+                                )
+
+        GotDownloadToken reqUrl result ->
+            let
+                isCurrentDownload =
+                    (activeReadyResult model |> Maybe.map .downloadUrl) == Just reqUrl
+            in
+            if not isCurrentDownload then
+                ( model, Cmd.none )
+
+            else
+                case result of
+                    Ok signedUrl ->
+                        ( { model
+                            | turnstileToken = Nothing
+                            , turnstileFailed = False
+                            , downloadPending = False
+                            , downloadError = Nothing
+                            , autoDownloadUrl = Nothing
+                          }
+                        , Cmd.batch
+                            [ triggerDownload signedUrl
+                            , resetTurnstile ()
+                            ]
+                        )
+
+                    Err errMsg ->
+                        ( { model
+                            | turnstileToken = Nothing
+                            , turnstileFailed = False
+                            , downloadPending = False
+                            , downloadError = Just errMsg
+                            , autoDownloadUrl = Nothing
+                          }
+                        , resetTurnstile ()
+                        )
+
+        TurnstileToken token ->
+            case model.autoDownloadUrl of
+                Just pendingUrl ->
+                    ( { model
+                        | turnstileToken = Just token
+                        , turnstileFailed = False
+                        , downloadPending = True
+                        , downloadError = Nothing
+                        , autoDownloadUrl = Nothing
+                      }
+                    , requestDownloadToken pendingUrl token
+                    )
+
+                Nothing ->
+                    ( { model
+                        | turnstileToken = Just token
+                        , turnstileFailed = False
+                        , downloadError = Nothing
+                      }
+                    , Cmd.none
+                    )
+
+        TurnstileExpired ->
+            ( { model | turnstileToken = Nothing }, Cmd.none )
+
+        TurnstileError errMsg ->
+            ( { model
+                | turnstileToken = Nothing
+                , turnstileFailed = True
+                , downloadPending = False
+                , autoDownloadUrl = Nothing
+                , downloadError = Just errMsg
+              }
+            , Cmd.none
+            )
 
         PollBuild _ ->
             case ( model.selected, model.buildState ) of
@@ -955,15 +1165,22 @@ update msg model =
 
                             else
                                 model.copied
+
+                        nextModel =
+                            { model
+                                | query = parsed.query
+                                , archFilter = parsed.archFilter
+                                , features = parsed.features
+                                , visibleCount = nextVisible
+                                , buildState = nextBuildState
+                                , copied = nextCopied
+                            }
                     in
-                    ( { model
-                        | query = parsed.query
-                        , archFilter = parsed.archFilter
-                        , features = parsed.features
-                        , visibleCount = nextVisible
-                        , buildState = nextBuildState
-                        , copied = nextCopied
-                      }
+                    ( if featuresChanged then
+                        clearDownloadState nextModel
+
+                      else
+                        nextModel
                     , Cmd.none
                     )
 
@@ -1061,8 +1278,15 @@ subscriptions model =
 
             else
                 Sub.none
+
+        turnstileSubs =
+            Sub.batch
+                [ turnstileToken TurnstileToken
+                , turnstileExpired (\_ -> TurnstileExpired)
+                , turnstileError TurnstileError
+                ]
     in
-    Sub.batch [ pollSub, elapsedSub, copiedSub ]
+    Sub.batch [ pollSub, elapsedSub, copiedSub, turnstileSubs ]
 
 
 
@@ -1108,6 +1332,24 @@ startBuild device features =
                     ]
                 )
         , expect = expectJsonWithError (GotBuildResponse (deviceKey device) features) buildResponseDecoder
+        }
+
+
+requestDownloadToken : String -> String -> Cmd Msg
+requestDownloadToken downloadUrl token =
+    Http.post
+        { url = "/api/download-token"
+        , body =
+            Http.jsonBody
+                (Encode.object
+                    [ ( "download_url", Encode.string downloadUrl )
+                    , ( "turnstile_token", Encode.string token )
+                    ]
+                )
+        , expect =
+            expectJsonWithError
+                (GotDownloadToken downloadUrl)
+                (Decode.field "url" Decode.string)
         }
 
 
@@ -1191,12 +1433,36 @@ errorMessageDecoder =
     Decode.field "error" Decode.string
 
 
+nonEmptyMaybe : Maybe String -> Maybe String
+nonEmptyMaybe maybeStr =
+    case maybeStr of
+        Just s ->
+            let
+                trimmed =
+                    String.trim s
+            in
+            if String.isEmpty trimmed then
+                Nothing
+
+            else
+                Just trimmed
+
+        Nothing ->
+            Nothing
+
+
 catalogDecoder : Decoder Catalog
 catalogDecoder =
-    Decode.map4 Catalog
+    Decode.map5 Catalog
         (Decode.field "release" Decode.string)
         (Decode.field "count" Decode.int)
         (Decode.field "feed_arches" (Decode.list Decode.string))
+        (Decode.oneOf
+            [ Decode.field "turnstile_site_key" (Decode.nullable Decode.string)
+                |> Decode.map nonEmptyMaybe
+            , Decode.succeed Nothing
+            ]
+        )
         (Decode.field "devices" (Decode.list deviceDecoder))
 
 
@@ -1672,12 +1938,20 @@ viewBuildRows model maybeReady =
             in
             [ viewDetailRow "Image"
                 [ div [ class "download-row" ]
-                    [ a
-                        [ class "download-link"
-                        , href res.downloadUrl
-                        , download res.filename
+                    [ button
+                        [ type_ "button"
+                        , class "link-btn download-btn"
+                        , disabled model.downloadPending
+                        , onClick (RequestDownload res.downloadUrl)
                         ]
-                        [ text ("Download " ++ res.filename) ]
+                        [ text
+                            (if model.downloadPending then
+                                "Preparing download…"
+
+                             else
+                                "Download " ++ res.filename
+                            )
+                        ]
                     , span [ class "download-meta mono" ]
                         [ text (String.join " · " metaParts)
                         , if res.cached then
@@ -1708,6 +1982,18 @@ viewBuildRows model maybeReady =
                         Nothing ->
                             text ""
                     ]
+                , case getTurnstileSiteKey model of
+                    Just _ ->
+                        div [ Html.Attributes.id "turnstile-slot", class "turnstile-slot" ] []
+
+                    Nothing ->
+                        text ""
+                , case model.downloadError of
+                    Just err ->
+                        p [ class "error-text download-error", attribute "role" "alert" ] [ text err ]
+
+                    Nothing ->
+                        text ""
                 ]
             , viewDetailRow "SHA-256"
                 [ div [ class "sha-stack" ]

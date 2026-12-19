@@ -1,8 +1,17 @@
+interface RateLimitBinding {
+  limit(options: { key: string }): Promise<{ success: boolean }>;
+}
+
 export interface Env {
   IMAGES: R2Bucket;
   ASSETS: Fetcher;
   FEED_UPLOAD_TOKEN?: { get(): Promise<string> };
   COSIGN_SIGN_TOKEN?: { get(): Promise<string> };
+  TURNSTILE_SITE_KEY?: string;
+  TURNSTILE_SECRET_KEY?: { get(): Promise<string> };
+  DOWNLOAD_SIGNING_SECRET?: { get(): Promise<string> };
+  BUILD_LIMITER?: RateLimitBinding;
+  DOWNLOAD_LIMITER?: RateLimitBinding;
   ASU_BASE?: string;
 }
 
@@ -15,6 +24,9 @@ const CATALOG_CACHE_KEY = `cache/devices-${OPENWRT_RELEASE}.json`;
 const CATALOG_TTL_MS = 6 * 60 * 60 * 1000;
 const COSIGN_PUB_CACHE_KEY = "cache/cosign.pub";
 const COSIGN_PUB_TTL_MS = 6 * 60 * 60 * 1000;
+const TURNSTILE_VERIFY_URL = "https://challenges.cloudflare.com/turnstile/v0/siteverify";
+const TURNSTILE_EXPECTED_HOSTNAME = "headwires.net";
+const DOWNLOAD_TOKEN_TTL_SEC = 300;
 
 const FEED_ARCHES = ["aarch64", "armv7", "x86_64"] as const;
 type FeedArch = (typeof FEED_ARCHES)[number];
@@ -182,6 +194,131 @@ function timingSafeEqual(a: string, b: string): boolean {
   return diff === 0;
 }
 
+function clientIp(request: Request): string {
+  return request.headers.get("CF-Connecting-IP")?.trim() || "unknown";
+}
+
+async function checkRateLimit(
+  limiter: RateLimitBinding | undefined,
+  key: string,
+): Promise<boolean> {
+  if (!limiter) return true;
+  const { success } = await limiter.limit({ key });
+  return success;
+}
+
+function base64UrlEncode(bytes: Uint8Array): string {
+  let binary = "";
+  for (let i = 0; i < bytes.length; i++) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+async function computeDownloadHmac(secret: string, message: string): Promise<string> {
+  const enc = new TextEncoder();
+  const key = await crypto.subtle.importKey(
+    "raw",
+    enc.encode(secret),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"],
+  );
+  const sig = await crypto.subtle.sign("HMAC", key, enc.encode(message));
+  return base64UrlEncode(new Uint8Array(sig));
+}
+
+async function signDownloadToken(
+  secret: string,
+  pathname: string,
+  expSec: number,
+): Promise<string> {
+  const sig = await computeDownloadHmac(secret, `${pathname}:${expSec}`);
+  return `${expSec}.${sig}`;
+}
+
+async function verifyDownloadToken(
+  secret: string,
+  pathname: string,
+  rawToken: string,
+): Promise<boolean> {
+  const dot = rawToken.indexOf(".");
+  if (dot <= 0 || dot === rawToken.length - 1) return false;
+  const expStr = rawToken.slice(0, dot);
+  const sig = rawToken.slice(dot + 1);
+  if (!/^\d+$/.test(expStr)) return false;
+  const expSec = Number(expStr);
+  if (!Number.isSafeInteger(expSec)) return false;
+  if (expSec < Math.floor(Date.now() / 1000)) return false;
+  const expectedSig = await computeDownloadHmac(secret, `${pathname}:${expSec}`);
+  return timingSafeEqual(sig, expectedSig);
+}
+
+interface TurnstileVerifyResponse {
+  success?: boolean;
+  hostname?: string;
+}
+
+async function verifyTurnstile(
+  env: Env,
+  token: string,
+  remoteIp: string,
+): Promise<{ ok: boolean; error?: string }> {
+  if (!env.TURNSTILE_SECRET_KEY) {
+    return { ok: true };
+  }
+  if (!token) {
+    return { ok: false, error: "Missing verification token" };
+  }
+
+  let secret: string;
+  try {
+    secret = (await env.TURNSTILE_SECRET_KEY.get()).trim();
+  } catch {
+    return { ok: false, error: "Failed to read verification secret" };
+  }
+  if (!secret) {
+    return { ok: false, error: "Verification secret is empty" };
+  }
+
+  let resp: Response;
+  try {
+    resp = await fetch(TURNSTILE_VERIFY_URL, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json",
+      },
+      body: JSON.stringify({
+        secret,
+        response: token,
+        ...(remoteIp && remoteIp !== "unknown" ? { remoteip: remoteIp } : {}),
+      }),
+    });
+  } catch {
+    return { ok: false, error: "Failed to reach verification service" };
+  }
+
+  if (!resp.ok) {
+    return { ok: false, error: `Verification service error (HTTP ${resp.status})` };
+  }
+
+  let data: TurnstileVerifyResponse;
+  try {
+    data = (await resp.json()) as TurnstileVerifyResponse;
+  } catch {
+    return { ok: false, error: "Invalid verification service response" };
+  }
+
+  if (data.success !== true) {
+    return { ok: false, error: "Turnstile verification failed" };
+  }
+  if (data.hostname && data.hostname !== TURNSTILE_EXPECTED_HOSTNAME) {
+    return { ok: false, error: "Turnstile hostname mismatch" };
+  }
+  return { ok: true };
+}
+
 function normalizeTitle(profile: OverviewProfile): {
   vendor: string;
   model: string;
@@ -319,6 +456,7 @@ async function handleDevices(request: Request, env: Env): Promise<Response> {
       release: OPENWRT_RELEASE,
       count: catalog.devices.length,
       feed_arches: feedArches,
+      turnstile_site_key: env.TURNSTILE_SITE_KEY || null,
       devices: catalog.devices,
     };
 
@@ -817,6 +955,15 @@ async function handleBuildStart(request: Request, env: Env): Promise<Response> {
     });
   }
 
+  const allowed = await checkRateLimit(env.BUILD_LIMITER, `build:${clientIp(request)}`);
+  if (!allowed) {
+    return jsonResponse(
+      { error: "Too many build requests. Please wait a minute and try again." },
+      429,
+      { "Retry-After": "60" },
+    );
+  }
+
   let body: { target?: unknown; profile?: unknown; features?: unknown };
   try {
     body = (await request.json()) as {
@@ -1253,14 +1400,122 @@ function downloadHeaders(
   size: number,
   httpEtag: string,
   contentType = "application/octet-stream",
+  cacheControl = "public, max-age=31536000, immutable",
 ): Headers {
   return new Headers({
     "Content-Type": contentType,
     "Content-Disposition": `attachment; filename="${filename}"`,
     "Content-Length": String(size),
-    "Cache-Control": "public, max-age=31536000, immutable",
+    "Cache-Control": cacheControl,
     ETag: httpEtag,
     "X-Content-Type-Options": "nosniff",
+  });
+}
+
+async function handleDownloadToken(request: Request, env: Env): Promise<Response> {
+  if (request.method !== "POST") {
+    return new Response("Method Not Allowed", {
+      status: 405,
+      headers: { Allow: "POST" },
+    });
+  }
+
+  const allowed = await checkRateLimit(
+    env.DOWNLOAD_LIMITER,
+    `dl-tok:${clientIp(request)}`,
+  );
+  if (!allowed) {
+    return jsonResponse(
+      { error: "Too many download requests. Please wait a minute and try again." },
+      429,
+      { "Retry-After": "60", "Cache-Control": "no-store" },
+    );
+  }
+
+  let body: { download_url?: unknown; turnstile_token?: unknown };
+  try {
+    body = (await request.json()) as {
+      download_url?: unknown;
+      turnstile_token?: unknown;
+    };
+  } catch {
+    return jsonResponse({ error: "Invalid JSON request body" }, 400, {
+      "Cache-Control": "no-store",
+    });
+  }
+
+  const rawDownloadUrl =
+    typeof body.download_url === "string" ? body.download_url.trim() : "";
+  const turnstileToken =
+    typeof body.turnstile_token === "string" ? body.turnstile_token.trim() : "";
+
+  if (!rawDownloadUrl) {
+    return jsonResponse({ error: "download_url is required" }, 400, {
+      "Cache-Control": "no-store",
+    });
+  }
+
+  let parsedUrl: URL;
+  try {
+    parsedUrl = new URL(rawDownloadUrl, "https://headwires.net");
+  } catch {
+    return jsonResponse({ error: "Invalid download_url" }, 400, {
+      "Cache-Control": "no-store",
+    });
+  }
+
+  if (
+    parsedUrl.origin !== "https://headwires.net" ||
+    parsedUrl.pathname.includes("..") ||
+    parsedUrl.pathname.includes("\\") ||
+    !DOWNLOAD_PATH_RE.test(parsedUrl.pathname) ||
+    parsedUrl.pathname.endsWith(".sigstore.json")
+  ) {
+    return jsonResponse({ error: "Invalid download_url" }, 400, {
+      "Cache-Control": "no-store",
+    });
+  }
+
+  const verification = await verifyTurnstile(env, turnstileToken, clientIp(request));
+  if (!verification.ok) {
+    return jsonResponse(
+      { error: "Verification failed. Please complete the challenge and try again." },
+      403,
+      { "Cache-Control": "no-store" },
+    );
+  }
+
+  if (!env.DOWNLOAD_SIGNING_SECRET) {
+    return jsonResponse({ url: rawDownloadUrl }, 200, {
+      "Cache-Control": "no-store",
+    });
+  }
+
+  let secret: string;
+  try {
+    secret = (await env.DOWNLOAD_SIGNING_SECRET.get()).trim();
+  } catch {
+    return jsonResponse(
+      { error: "Failed to read download signing secret" },
+      503,
+      { "Cache-Control": "no-store" },
+    );
+  }
+  if (!secret) {
+    return jsonResponse(
+      { error: "Download signing secret is empty" },
+      503,
+      { "Cache-Control": "no-store" },
+    );
+  }
+
+  const expSec = Math.floor(Date.now() / 1000) + DOWNLOAD_TOKEN_TTL_SEC;
+  const token = await signDownloadToken(secret, parsedUrl.pathname, expSec);
+  parsedUrl.searchParams.set("dl", token);
+  const signedUrl = `${parsedUrl.pathname}${parsedUrl.search}`;
+
+  return jsonResponse({ url: signedUrl }, 200, {
+    "Cache-Control": "no-store",
   });
 }
 
@@ -1268,12 +1523,32 @@ async function handleDownload(
   request: Request,
   env: Env,
   pathname: string,
+  url: URL,
 ): Promise<Response> {
   if (request.method !== "GET" && request.method !== "HEAD") {
     return new Response("Method Not Allowed", {
       status: 405,
       headers: { Allow: "GET, HEAD" },
     });
+  }
+
+  const allowed = await checkRateLimit(
+    env.DOWNLOAD_LIMITER,
+    `dl:${clientIp(request)}`,
+  );
+  if (!allowed) {
+    return new Response(
+      "Too many download requests. Please wait a minute and try again.",
+      {
+        status: 429,
+        headers: {
+          "Content-Type": "text/plain; charset=utf-8",
+          "Retry-After": "60",
+          "Cache-Control": "no-store",
+          "X-Content-Type-Options": "nosniff",
+        },
+      },
+    );
   }
 
   if (pathname.includes("..") || pathname.includes("\\")) {
@@ -1297,12 +1572,58 @@ async function handleDownload(
   }
 
   const isBundle = filename.endsWith(".sigstore.json");
+  const isGated = !isBundle && Boolean(env.DOWNLOAD_SIGNING_SECRET);
+
+  if (isGated && env.DOWNLOAD_SIGNING_SECRET) {
+    let secret: string;
+    try {
+      secret = (await env.DOWNLOAD_SIGNING_SECRET.get()).trim();
+    } catch {
+      return new Response("Download service temporarily unavailable.", {
+        status: 503,
+        headers: {
+          "Content-Type": "text/plain; charset=utf-8",
+          "Cache-Control": "no-store",
+          "X-Content-Type-Options": "nosniff",
+        },
+      });
+    }
+    if (!secret) {
+      return new Response("Download service temporarily unavailable.", {
+        status: 503,
+        headers: {
+          "Content-Type": "text/plain; charset=utf-8",
+          "Cache-Control": "no-store",
+          "X-Content-Type-Options": "nosniff",
+        },
+      });
+    }
+    const dlToken = url.searchParams.get("dl") ?? "";
+    const valid = await verifyDownloadToken(secret, pathname, dlToken);
+    if (!valid) {
+      return new Response(
+        "Download verification required or expired. Please download from https://headwires.net.",
+        {
+          status: 403,
+          headers: {
+            "Content-Type": "text/plain; charset=utf-8",
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+          },
+        },
+      );
+    }
+  }
+
   const key = isBundle
     ? `images/${release}/${target}/${subtarget}/${profile}/sysupgrade.sigstore.json`
     : `images/${release}/${target}/${subtarget}/${profile}/sysupgrade.bin`;
   const contentType = isBundle
     ? "application/json; charset=utf-8"
     : "application/octet-stream";
+  const cacheControl = isGated
+    ? "private, no-store"
+    : "public, max-age=31536000, immutable";
 
   if (request.method === "HEAD") {
     const head = await env.IMAGES.head(key);
@@ -1311,7 +1632,13 @@ async function handleDownload(
     }
     return new Response(null, {
       status: 200,
-      headers: downloadHeaders(filename, head.size, head.httpEtag, contentType),
+      headers: downloadHeaders(
+        filename,
+        head.size,
+        head.httpEtag,
+        contentType,
+        cacheControl,
+      ),
     });
   }
 
@@ -1322,7 +1649,13 @@ async function handleDownload(
 
   return new Response(object.body, {
     status: 200,
-    headers: downloadHeaders(filename, object.size, object.httpEtag, contentType),
+    headers: downloadHeaders(
+      filename,
+      object.size,
+      object.httpEtag,
+      contentType,
+      cacheControl,
+    ),
   });
 }
 
@@ -1347,6 +1680,10 @@ export default {
       return handleBuildStart(request, env);
     }
 
+    if (pathname === "/api/download-token") {
+      return handleDownloadToken(request, env);
+    }
+
     const pollMatch = BUILD_POLL_RE.exec(pathname);
     if (pollMatch) {
       return handleBuildPoll(request, env, pollMatch[1], url);
@@ -1357,7 +1694,7 @@ export default {
     }
 
     if (pathname.startsWith("/downloads/")) {
-      return handleDownload(request, env, pathname);
+      return handleDownload(request, env, pathname, url);
     }
 
     if (
