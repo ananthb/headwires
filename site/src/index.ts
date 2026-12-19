@@ -604,7 +604,7 @@ async function ingestAsuBuild(
 
   const { profileSegment, binKey, metaKey } = buildCacheKeys(target, profile, features);
   const meta: CachedBuildMeta = {
-    download_url: `/downloads/${OPENWRT_RELEASE}/${target}/${profileSegment}/${img.name}`,
+    download_url: `/downloads/${OPENWRT_RELEASE}/${target}/${profileSegment}/${img.name}?v=${actualSha256.slice(0, 12)}`,
     filename: img.name,
     sha256: actualSha256,
     size: buf.byteLength,
