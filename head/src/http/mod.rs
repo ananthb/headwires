@@ -1,5 +1,6 @@
-//! Local HTTP API and minimal embedded UI for offline Wi-Fi STA joining and
-//! captive-portal toggling (design §5.13, §7.3).
+//! Local HTTP API and minimal embedded UI for zero-SSH first-boot setup,
+//! offline Wi-Fi STA joining, captive-portal toggling, Tailscale management,
+//! and cellular uplink configuration (design §5.13, §5.14, §7.3).
 
 use std::sync::Arc;
 
@@ -15,10 +16,17 @@ use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tracing::info;
 
-use crate::controller::{Controller, NoConnectedWireError, WifiStaUpdate};
+use crate::controller::{
+    CellularUpdate, Controller, InitialSetupRequest, IntentAlreadyInitializedError,
+    NoConnectedWireError, TailscaleUpdate, WifiStaUpdate,
+};
 use crate::intent::NoGenerationsError;
 
 const INDEX_HTML: &str = include_str!("index.html");
+
+fn default_true() -> bool {
+    true
+}
 
 struct ApiError(StatusCode, String);
 
@@ -26,7 +34,10 @@ impl ApiError {
     fn from_anyhow(err: anyhow::Error, default_status: StatusCode) -> Self {
         let status = if err.chain().any(|e| e.is::<NoConnectedWireError>()) {
             StatusCode::SERVICE_UNAVAILABLE
-        } else if err.chain().any(|e| e.is::<NoGenerationsError>()) {
+        } else if err
+            .chain()
+            .any(|e| e.is::<NoGenerationsError>() || e.is::<IntentAlreadyInitializedError>())
+        {
             StatusCode::CONFLICT
         } else {
             default_status
@@ -45,6 +56,39 @@ impl IntoResponse for ApiError {
 struct ScanQuery {
     wire: Option<String>,
     device: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct TailscaleQuery {
+    wire: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SetupRequest {
+    wire_id: Option<String>,
+    site_name: Option<String>,
+    router_name: Option<String>,
+    country: Option<String>,
+    domain: Option<String>,
+    mgmt_vlan: Option<i32>,
+    lan_cidr: Option<String>,
+    wan_port: Option<String>,
+    ap_ssid: String,
+    ap_passphrase: String,
+    ap_security: Option<String>,
+    cellular_device: Option<String>,
+    cellular_apn: Option<String>,
+    cellular_mtu: Option<u16>,
+    cellular_metric: Option<u32>,
+    #[serde(default)]
+    tailscale_enabled: bool,
+    tailscale_auth_key: Option<String>,
+    #[serde(default)]
+    tailscale_exit_node: bool,
+    tailscale_accept_routes: Option<bool>,
+    #[serde(default)]
+    tailscale_ssh: bool,
+    tailscale_domain: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -69,14 +113,46 @@ struct CaptivePortalRequest {
     enabled: bool,
 }
 
+#[derive(Debug, Deserialize)]
+struct TailscaleUpdateRequest {
+    enabled: bool,
+    auth_key: Option<String>,
+    #[serde(default)]
+    clear_auth_key: bool,
+    #[serde(default)]
+    advertise_exit_node: bool,
+    #[serde(default = "default_true")]
+    accept_routes: bool,
+    #[serde(default)]
+    ssh: bool,
+    tailnet_domain: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CellularUpdateRequest {
+    wire_id: Option<String>,
+    enabled: bool,
+    name: Option<String>,
+    device: Option<String>,
+    apn: Option<String>,
+    mtu: Option<u16>,
+    metric: Option<u32>,
+}
+
 /// Builds the axum [`Router`] for the local HEAD HTTP UI/API.
 pub fn router(ctrl: Arc<Controller>) -> Router {
     Router::new()
         .route("/", get(index))
         .route("/api/status", get(status))
+        .route("/api/setup", post(setup))
         .route("/api/wifi/scan", get(wifi_scan))
         .route("/api/wifi/join", post(wifi_join))
         .route("/api/wifi/captive-portal", post(wifi_captive_portal))
+        .route(
+            "/api/tailscale",
+            get(tailscale_status).post(tailscale_update),
+        )
+        .route("/api/uplinks/cellular", post(cellular_update))
         .with_state(ctrl)
 }
 
@@ -125,6 +201,39 @@ async fn status(State(ctrl): State<Arc<Controller>>) -> Result<impl IntoResponse
     Ok(Json(snap))
 }
 
+async fn setup(
+    State(ctrl): State<Arc<Controller>>,
+    Json(req): Json<SetupRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let gen = ctrl
+        .initial_setup(InitialSetupRequest {
+            wire_id: req.wire_id,
+            site_name: req.site_name,
+            router_name: req.router_name,
+            country: req.country,
+            domain: req.domain,
+            mgmt_vlan: req.mgmt_vlan,
+            lan_cidr: req.lan_cidr,
+            wan_port: req.wan_port,
+            ap_ssid: req.ap_ssid,
+            ap_passphrase: req.ap_passphrase,
+            ap_security: req.ap_security,
+            cellular_device: req.cellular_device,
+            cellular_apn: req.cellular_apn,
+            cellular_mtu: req.cellular_mtu,
+            cellular_metric: req.cellular_metric,
+            tailscale_enabled: req.tailscale_enabled,
+            tailscale_auth_key: req.tailscale_auth_key,
+            tailscale_exit_node: req.tailscale_exit_node,
+            tailscale_accept_routes: req.tailscale_accept_routes,
+            tailscale_ssh: req.tailscale_ssh,
+            tailscale_domain: req.tailscale_domain,
+        })
+        .await
+        .map_err(|e| ApiError::from_anyhow(e, StatusCode::BAD_REQUEST))?;
+    Ok(Json(json!({ "generation": gen, "status": "ok" })))
+}
+
 async fn wifi_scan(
     State(ctrl): State<Arc<Controller>>,
     Query(q): Query<ScanQuery>,
@@ -168,15 +277,88 @@ async fn wifi_captive_portal(
     Ok(Json(json!({ "generation": gen, "enabled": req.enabled })))
 }
 
+async fn tailscale_status(
+    State(ctrl): State<Arc<Controller>>,
+    Query(q): Query<TailscaleQuery>,
+) -> Result<impl IntoResponse, ApiError> {
+    let result = ctrl
+        .tailscale_status(q.wire.as_deref())
+        .await
+        .map_err(|e| ApiError::from_anyhow(e, StatusCode::BAD_GATEWAY))?;
+    Ok(Json(result))
+}
+
+async fn tailscale_update(
+    State(ctrl): State<Arc<Controller>>,
+    Json(req): Json<TailscaleUpdateRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let gen = ctrl
+        .update_tailscale(TailscaleUpdate {
+            enabled: req.enabled,
+            auth_key: req.auth_key,
+            clear_auth_key: req.clear_auth_key,
+            advertise_exit_node: req.advertise_exit_node,
+            accept_routes: req.accept_routes,
+            ssh: req.ssh,
+            tailnet_domain: req.tailnet_domain,
+        })
+        .await
+        .map_err(|e| ApiError::from_anyhow(e, StatusCode::BAD_REQUEST))?;
+    Ok(Json(json!({ "generation": gen, "enabled": req.enabled })))
+}
+
+async fn cellular_update(
+    State(ctrl): State<Arc<Controller>>,
+    Json(req): Json<CellularUpdateRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let gen = ctrl
+        .update_cellular(CellularUpdate {
+            wire_id: req.wire_id,
+            enabled: req.enabled,
+            name: req.name,
+            device: req.device,
+            apn: req.apn,
+            mtu: req.mtu,
+            metric: req.metric,
+        })
+        .await
+        .map_err(|e| ApiError::from_anyhow(e, StatusCode::BAD_REQUEST))?;
+    Ok(Json(json!({ "generation": gen, "enabled": req.enabled })))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    use serde_json::Value;
-    use tempfile::TempDir;
+    use std::sync::Mutex as StdMutex;
+    use std::time::Duration;
 
+    use serde_json::{Map, Value};
+    use tempfile::TempDir;
+    use tokio::sync::mpsc;
+
+    use crate::controller::tests::MockWire;
     use crate::controller::Config;
-    use crate::intent::{Intent, Site, Wire};
+    use crate::gateway;
+    use crate::intent::{Intent, Site, UplinkKind, Wire};
+
+    async fn spawn_http(
+        ctrl: Arc<Controller>,
+    ) -> (String, watch::Sender<bool>, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let app = router(ctrl);
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app)
+                .with_graceful_shutdown(async move {
+                    let _ = shutdown_rx.changed().await;
+                })
+                .await
+                .unwrap();
+        });
+        (format!("http://{addr}"), shutdown_tx, server)
+    }
 
     #[tokio::test]
     async fn http_routes_status_join_captive_portal_and_scan_503() {
@@ -212,21 +394,8 @@ mod tests {
         };
         let gen1 = ctrl.intent.propose(&it, "tester", "initial").unwrap();
 
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
-        let app = router(Arc::clone(&ctrl));
-        let server = tokio::spawn(async move {
-            axum::serve(listener, app)
-                .with_graceful_shutdown(async move {
-                    let _ = shutdown_rx.changed().await;
-                })
-                .await
-                .unwrap();
-        });
-
+        let (base, shutdown_tx, server) = spawn_http(Arc::clone(&ctrl)).await;
         let client = reqwest::Client::new();
-        let base = format!("http://{addr}");
 
         // GET /
         let html = client.get(format!("{base}/")).send().await.unwrap();
@@ -240,6 +409,14 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(scan.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        // GET /api/tailscale returns 503 when no WIRE is connected.
+        let ts = client
+            .get(format!("{base}/api/tailscale"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ts.status(), StatusCode::SERVICE_UNAVAILABLE);
 
         // POST /api/wifi/join (WPA2, then verify passphrase redacted in /api/status).
         let join = client
@@ -276,6 +453,9 @@ mod tests {
         let st: Value = serde_json::from_str(&st_raw).unwrap();
         assert_eq!(st["generation"], gen2);
         assert_eq!(st["connected_wires"], json!([]));
+        assert_eq!(st["sites"][0]["wires"][0]["wan_port"], "eth1");
+        assert!(st["sites"][0]["tailscale_config"].is_null());
+        assert!(st["sites"][0]["wires"][0]["cellular"].is_null());
         assert_eq!(
             st["sites"][0]["wires"][0]["wifi_sta"][0]["ssid"],
             "Hotel WiFi"
@@ -327,6 +507,483 @@ mod tests {
         assert_eq!(cur3.wires[0].uplinks[1].security, "none");
         assert!(cur3.wires[0].uplinks[1].passphrase.is_empty());
         assert!(cur3.wires[0].uplinks[1].captive_portal);
+
+        let _ = shutdown_tx.send(true);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn http_setup_tailscale_status_and_duplicate_409() {
+        const SITE_ID: &str = "setup-site";
+        let dir = TempDir::new().unwrap();
+        let ctrl = Arc::new(
+            Controller::open(Config {
+                state_dir: dir.path().to_path_buf(),
+                site_id: SITE_ID.to_string(),
+                device: None,
+                device_for: None,
+                disable_discovery: true,
+            })
+            .unwrap(),
+        );
+
+        let (base, http_shutdown, http_server) = spawn_http(Arc::clone(&ctrl)).await;
+        let client = reqwest::Client::new();
+
+        // Before setup: generation is null, setup returns 503 without connected WIRE,
+        // and POST /api/tailscale returns 409 Conflict.
+        let pre_st: Value = client
+            .get(format!("{base}/api/status"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(pre_st["generation"].is_null());
+
+        let no_wire = client
+            .post(format!("{base}/api/setup"))
+            .json(&json!({
+                "ap_ssid": "RoadNet",
+                "ap_passphrase": "road-secret-password"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(no_wire.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        let ts_pre = client
+            .post(format!("{base}/api/tailscale"))
+            .json(&json!({ "enabled": true }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ts_pre.status(), StatusCode::CONFLICT);
+
+        // Register and connect a mock WIRE exposing device.info, safety, and tailscale.status.
+        let dev_key = gateway::generate_keypair();
+        let p = ctrl
+            .registry
+            .report_pending(&dev_key.public, "self", "lan1")
+            .unwrap()
+            .unwrap();
+        ctrl.registry.approve(&p.wire_id, "tester").unwrap();
+
+        let gw_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gw_addr = gw_listener.local_addr().unwrap();
+        let (gw_shutdown, gw_rx) = watch::channel(false);
+        let gw = Arc::clone(&ctrl.gateway);
+        tokio::spawn(async move {
+            let _ = gw.serve(gw_listener, gw_rx).await;
+        });
+
+        let applied = Arc::new(StdMutex::new(0usize));
+        let applied_cb = Arc::clone(&applied);
+        let (confirmed_tx, mut confirmed_rx) = mpsc::channel::<()>(4);
+        let mut running_gen = 0i64;
+        let mut confirm_pending = false;
+
+        let mw = MockWire::dial(gw_addr, &dev_key, &ctrl.static_key.public, SITE_ID).await;
+        let mw_close = mw.close_tx.clone();
+        tokio::spawn(async move {
+            mw.serve_mock_ubus_with_obj(move |obj, method, _args| match (obj, method) {
+                ("headwire.device", "info") => {
+                    let mut m = Map::new();
+                    m.insert("board".to_string(), json!("glinet,gl-mt3000"));
+                    m.insert(
+                        "ports".to_string(),
+                        json!([
+                            { "name": "eth1", "role": "wan" },
+                            { "name": "lan1", "role": "lan" }
+                        ]),
+                    );
+                    m.insert(
+                        "radios".to_string(),
+                        json!([
+                            { "name": "radio0", "path": "platform/soc/w0", "band": "2g" },
+                            { "name": "radio1", "path": "platform/soc/w1", "band": "5g" }
+                        ]),
+                    );
+                    (Some(m), false)
+                }
+                ("headwire.tailscale", "status") => {
+                    let mut m = Map::new();
+                    m.insert("backend_state".to_string(), json!("NeedsLogin"));
+                    m.insert(
+                        "auth_url".to_string(),
+                        json!("https://login.tailscale.com/a/example"),
+                    );
+                    m.insert("tailscale_ips".to_string(), json!([]));
+                    m.insert("hostname".to_string(), json!("pocket-gw"));
+                    (Some(m), false)
+                }
+                ("headwire.safety", "status") => {
+                    let mut m = Map::new();
+                    m.insert("generation".to_string(), json!(running_gen));
+                    m.insert("confirm_pending".to_string(), json!(confirm_pending));
+                    (Some(m), false)
+                }
+                ("headwire.safety", "apply") => {
+                    *applied_cb.lock().unwrap() += 1;
+                    running_gen += 1;
+                    confirm_pending = true;
+                    let mut m = Map::new();
+                    m.insert("ok".to_string(), json!(true));
+                    (Some(m), false)
+                }
+                ("headwire.safety", "confirm") => {
+                    confirm_pending = false;
+                    let _ = confirmed_tx.try_send(());
+                    let mut m = Map::new();
+                    m.insert("ok".to_string(), json!(true));
+                    (Some(m), false)
+                }
+                _ => (None, false),
+            })
+            .await;
+        });
+
+        // Wait until the controller registers the session.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while ctrl.connected_wires().is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("wire did not connect");
+
+        // GET /api/tailscale succeeds while connected.
+        let ts_status = client
+            .get(format!("{base}/api/tailscale"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ts_status.status(), StatusCode::OK);
+        let ts_body: Value = ts_status.json().await.unwrap();
+        assert_eq!(ts_body["backend_state"], "NeedsLogin");
+        assert_eq!(ts_body["auth_url"], "https://login.tailscale.com/a/example");
+        assert_eq!(ts_body["hostname"], "pocket-gw");
+
+        // POST /api/setup creates generation 1, auto-discovers WAN port eth1,
+        // includes cellular + redacted tailscale auth key, and reconciles.
+        let setup_resp = client
+            .post(format!("{base}/api/setup"))
+            .json(&json!({
+                "router_name": "pocket-gw",
+                "site_name": "Road",
+                "country": "us",
+                "lan_cidr": "192.168.42.0/24",
+                "ap_ssid": "RoadNet",
+                "ap_passphrase": "road-secret-password",
+                "cellular_device": "/sys/devices/platform/usb0/1-1",
+                "cellular_apn": "internet",
+                "tailscale_enabled": true,
+                "tailscale_auth_key": "tskey-auth-initial-secret",
+                "tailscale_exit_node": true,
+                "tailscale_accept_routes": false,
+                "tailscale_domain": "example.ts.net"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(setup_resp.status(), StatusCode::OK);
+        let setup_body: Value = setup_resp.json().await.unwrap();
+        let gen1 = setup_body["generation"].as_i64().unwrap();
+        assert_eq!(gen1, 1);
+
+        tokio::time::timeout(Duration::from_secs(5), confirmed_rx.recv())
+            .await
+            .expect("setup reconcile confirm timed out")
+            .unwrap();
+        assert_eq!(*applied.lock().unwrap(), 1);
+
+        let st_raw = client
+            .get(format!("{base}/api/status"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(
+            !st_raw.contains("tskey-auth-initial-secret"),
+            "status leaked tailscale auth_key: {st_raw}"
+        );
+        assert!(
+            !st_raw.contains("road-secret-password"),
+            "status leaked ap_passphrase: {st_raw}"
+        );
+        let st: Value = serde_json::from_str(&st_raw).unwrap();
+        assert_eq!(st["generation"], 1);
+        assert_eq!(st["sites"][0]["lan_cidr"], "192.168.42.0/24");
+        assert_eq!(st["sites"][0]["ap_ssid"], "RoadNet");
+        assert_eq!(st["sites"][0]["wires"][0]["wan_port"], "eth1");
+        assert_eq!(st["sites"][0]["wires"][0]["board"], "glinet,gl-mt3000");
+        assert_eq!(
+            st["sites"][0]["wires"][0]["cellular"]["device"],
+            "/sys/devices/platform/usb0/1-1"
+        );
+        assert_eq!(st["sites"][0]["wires"][0]["cellular"]["apn"], "internet");
+        assert_eq!(st["sites"][0]["wires"][0]["cellular"]["metric"], 30);
+        let ts_cfg = &st["sites"][0]["tailscale_config"];
+        assert_eq!(ts_cfg["enabled"], true);
+        assert_eq!(ts_cfg["has_auth_key"], true);
+        assert_eq!(ts_cfg["advertise_exit_node"], true);
+        assert_eq!(ts_cfg["accept_routes"], false);
+        assert_eq!(ts_cfg["tailnet_domain"], "example.ts.net");
+        assert!(ts_cfg["advertise_routes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "192.168.42.0/24"));
+
+        // Duplicate POST /api/setup returns 409 Conflict without clobbering gen 1.
+        let dup = client
+            .post(format!("{base}/api/setup"))
+            .json(&json!({
+                "ap_ssid": "OtherNet",
+                "ap_passphrase": "other-secret-password"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(dup.status(), StatusCode::CONFLICT);
+        let (cur, cur_gen) = ctrl.intent.current().unwrap();
+        assert_eq!(cur_gen, 1);
+        assert_eq!(cur.ssids[0].name, "RoadNet");
+
+        let _ = mw_close.send(true);
+        let _ = gw_shutdown.send(true);
+        let _ = http_shutdown.send(true);
+        http_server.await.unwrap();
+        ctrl.close();
+    }
+
+    #[tokio::test]
+    async fn http_tailscale_update_preserves_and_redacts_auth_key_and_cellular_crud() {
+        let dir = TempDir::new().unwrap();
+        let ctrl = Arc::new(
+            Controller::open(Config {
+                state_dir: dir.path().to_path_buf(),
+                site_id: "ops-site".to_string(),
+                device: None,
+                device_for: None,
+                disable_discovery: true,
+            })
+            .unwrap(),
+        );
+
+        let it = Intent {
+            site: Site {
+                site_id: "ops-site".to_string(),
+                name: "Travel".to_string(),
+                domain: "lan".to_string(),
+                country: "US".to_string(),
+                mgmt_vlan: 4094,
+                ..Default::default()
+            },
+            wires: vec![Wire {
+                wire_id: "a1b2c3d4e5f6".to_string(),
+                pubkey: "k1".to_string(),
+                name: "gw".to_string(),
+                wan_port: "eth0".to_string(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        ctrl.intent.propose(&it, "tester", "initial").unwrap();
+
+        let (base, shutdown_tx, server) = spawn_http(Arc::clone(&ctrl)).await;
+        let client = reqwest::Client::new();
+
+        // 1. Enable Tailscale with an auth key.
+        let r1 = client
+            .post(format!("{base}/api/tailscale"))
+            .json(&json!({
+                "enabled": true,
+                "auth_key": "tskey-auth-first-secret",
+                "advertise_exit_node": false,
+                "accept_routes": true,
+                "ssh": true,
+                "tailnet_domain": "example.ts.net"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r1.status(), StatusCode::OK);
+
+        let st1_raw = client
+            .get(format!("{base}/api/status"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(!st1_raw.contains("tskey-auth-first-secret"));
+        let st1: Value = serde_json::from_str(&st1_raw).unwrap();
+        assert_eq!(st1["sites"][0]["tailscale_config"]["has_auth_key"], true);
+        assert_eq!(st1["sites"][0]["tailscale_config"]["ssh"], true);
+
+        // 2. Update flags without retyping auth_key — existing key is preserved.
+        let r2 = client
+            .post(format!("{base}/api/tailscale"))
+            .json(&json!({
+                "enabled": true,
+                "advertise_exit_node": true,
+                "accept_routes": false,
+                "ssh": false
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r2.status(), StatusCode::OK);
+        let (cur, _) = ctrl.intent.current().unwrap();
+        let ts = cur.tailscale.unwrap();
+        assert_eq!(ts.auth_key.as_deref(), Some("tskey-auth-first-secret"));
+        assert!(ts.advertise_exit_node);
+        assert!(!ts.accept_routes);
+        assert!(!ts.ssh);
+        assert_eq!(ts.tailnet_domain, "example.ts.net");
+
+        // 3. Clear auth key explicitly.
+        let r3 = client
+            .post(format!("{base}/api/tailscale"))
+            .json(&json!({
+                "enabled": true,
+                "clear_auth_key": true,
+                "advertise_exit_node": true,
+                "accept_routes": true
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r3.status(), StatusCode::OK);
+        let (cur, _) = ctrl.intent.current().unwrap();
+        assert_eq!(cur.tailscale.unwrap().auth_key, None);
+        let st3: Value = client
+            .get(format!("{base}/api/status"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(st3["sites"][0]["tailscale_config"]["has_auth_key"], false);
+
+        // 4. Disable Tailscale.
+        let r4 = client
+            .post(format!("{base}/api/tailscale"))
+            .json(&json!({ "enabled": false }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r4.status(), StatusCode::OK);
+        let (cur, _) = ctrl.intent.current().unwrap();
+        assert!(cur.tailscale.is_none());
+
+        // 5. Cellular add.
+        let c1 = client
+            .post(format!("{base}/api/uplinks/cellular"))
+            .json(&json!({
+                "enabled": true,
+                "device": "/sys/devices/platform/usb0/1-1",
+                "apn": "carrier.example",
+                "mtu": 1420,
+                "metric": 35
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(c1.status(), StatusCode::OK);
+        let st_c1: Value = client
+            .get(format!("{base}/api/status"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(st_c1["sites"][0]["wires"][0]["cellular"]["name"], "usbwan");
+        assert_eq!(
+            st_c1["sites"][0]["wires"][0]["cellular"]["apn"],
+            "carrier.example"
+        );
+        assert_eq!(st_c1["sites"][0]["wires"][0]["cellular"]["mtu"], 1420);
+        assert_eq!(st_c1["sites"][0]["wires"][0]["cellular"]["metric"], 35);
+
+        // 6. Cellular update in place (no duplicate).
+        let c2 = client
+            .post(format!("{base}/api/uplinks/cellular"))
+            .json(&json!({
+                "enabled": true,
+                "device": "/sys/devices/platform/usb0/1-2",
+                "apn": "fast.carrier",
+                "metric": 40
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(c2.status(), StatusCode::OK);
+        let (cur, _) = ctrl.intent.current().unwrap();
+        let cell_count = cur.wires[0]
+            .uplinks
+            .iter()
+            .filter(|u| u.kind == UplinkKind::Cellular)
+            .count();
+        assert_eq!(cell_count, 1);
+        assert_eq!(
+            cur.wires[0].uplinks[1].device,
+            "/sys/devices/platform/usb0/1-2"
+        );
+        assert_eq!(cur.wires[0].uplinks[1].apn.as_deref(), Some("fast.carrier"));
+        assert_eq!(cur.wires[0].uplinks[1].mtu, None);
+        assert_eq!(cur.wires[0].uplinks[1].metric, Some(40));
+
+        // 7. Reject invalid sysfs path and non-cellular uplink collision.
+        let c_bad = client
+            .post(format!("{base}/api/uplinks/cellular"))
+            .json(&json!({ "enabled": true, "device": "wwan0" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(c_bad.status(), StatusCode::BAD_REQUEST);
+
+        let c_col = client
+            .post(format!("{base}/api/uplinks/cellular"))
+            .json(&json!({
+                "enabled": true,
+                "name": "wan",
+                "device": "/sys/devices/platform/usb0/1-2"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(c_col.status(), StatusCode::BAD_REQUEST);
+
+        // 8. Cellular remove.
+        let c_rm = client
+            .post(format!("{base}/api/uplinks/cellular"))
+            .json(&json!({ "enabled": false }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(c_rm.status(), StatusCode::OK);
+        let (cur, _) = ctrl.intent.current().unwrap();
+        assert!(cur.wires[0]
+            .uplinks
+            .iter()
+            .all(|u| u.kind != UplinkKind::Cellular));
+        let st_rm: Value = client
+            .get(format!("{base}/api/status"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(st_rm["sites"][0]["wires"][0]["cellular"].is_null());
 
         let _ = shutdown_tx.send(true);
         server.await.unwrap();

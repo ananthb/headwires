@@ -173,7 +173,7 @@ pub fn render(it: &Intent, w: &Wire, dev: &Device, gen: i64) -> Result<BTreeMap<
     if let Some(ts) = &it.tailscale {
         files.insert(
             "gateway/tailscale.json".to_string(),
-            render_tailscale_json(it, ts, &full)?,
+            render_tailscale_json(it, ts)?,
         );
     }
     if let Some(dns) = &it.site.dns {
@@ -1027,16 +1027,24 @@ struct TailscaleGatewayConfig {
     bypass_fwmark: &'static str,
 }
 
-fn render_tailscale_json(it: &Intent, ts: &TailscaleConfig, s: &Scope) -> Result<Vec<u8>> {
-    let mut advertise_routes = Vec::with_capacity(1 + s.vlans.len());
-    advertise_routes.push(ula_prefix(&it.site.site_id).to_string());
-    for v in &s.vlans {
+/// Returns the subnet routes advertised by the site's Tailscale gateway (§5.14):
+/// the derived ULA `/48` followed by each effective VLAN's IPv4 CIDR.
+pub fn tailscale_advertise_routes(it: &Intent) -> Vec<String> {
+    let vlans = effective_vlans(it);
+    let mut routes = Vec::with_capacity(1 + vlans.len());
+    routes.push(ula_prefix(&it.site.site_id).to_string());
+    for v in &vlans {
         if !v.ipv4_subnet.is_empty() {
-            advertise_routes.push(v.ipv4_subnet.clone());
+            routes.push(v.ipv4_subnet.clone());
         } else {
-            advertise_routes.push(ipv4_subnet(&it.site.site_id, v.id));
+            routes.push(ipv4_subnet(&it.site.site_id, v.id));
         }
     }
+    routes
+}
+
+fn render_tailscale_json(it: &Intent, ts: &TailscaleConfig) -> Result<Vec<u8>> {
+    let advertise_routes = tailscale_advertise_routes(it);
 
     let cfg = TailscaleGatewayConfig {
         advertise_routes,

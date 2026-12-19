@@ -1417,14 +1417,17 @@ Two consequences worth stating rather than discovering:
   order, below `headwire` and below the fabric daemon. A device that
   OOM-kills its own fabric to keep a management UI alive has the priorities
   exactly backwards.
-- **First-boot and offline Wi-Fi join.** In unified mode without an explicit
+- **First-boot and offline local UI.** In unified mode without an explicit
   seed path, `headwire` waits for `bootstrap.json` (checking every 5 s) so a
   co-hosted HEAD can bootstrap the local agent without a restart. The daemon
   also exposes `headwire.wifi.scan` over ubus (wrapping `iwinfo` with
-  `(ssid, band)` deduplication). Running `head serve --http <addr>` serves an
-  embedded local UI and JSON API (`/`, `/api/status`, `/api/wifi/scan`,
-  `/api/wifi/join`, `/api/wifi/captive-portal`) for joining upstream Wi-Fi STA
-  networks and toggling captive-portal mode while offline.
+  `(ssid, band)` deduplication) and `headwire.tailscale.status` (§5.14).
+  Running `head serve --http <addr>` serves an embedded local UI and JSON API
+  (`/`, `/api/status`, `/api/setup`, `/api/wifi/scan`, `/api/wifi/join`,
+  `/api/wifi/captive-portal`, `/api/tailscale`, `/api/uplinks/cellular`) so a
+  single-router deployment can be initialized (generation 1) and operated —
+  upstream Wi-Fi STA joining, captive-portal toggling, Tailscale enrollment and
+  status, and cellular uplink management — with zero SSH or CLI steps.
 
 ### 7.4 More than one HEAD
 

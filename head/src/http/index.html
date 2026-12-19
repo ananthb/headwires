@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>headwires — upstream wi-fi</title>
+<title>headwires</title>
 <style>
 :root {
   --bg: #0b0b0a;
@@ -19,6 +19,10 @@
 
 *, *::before, *::after {
   box-sizing: border-box;
+}
+
+[hidden] {
+  display: none !important;
 }
 
 html {
@@ -40,6 +44,18 @@ body {
 button, input, select {
   font: inherit;
   color: inherit;
+}
+
+a.auth-link {
+  color: var(--accent);
+  text-decoration: none;
+  border-bottom: 1px solid var(--accent);
+  word-break: break-all;
+}
+
+a.auth-link:hover {
+  color: var(--fg);
+  border-bottom-color: var(--fg);
 }
 
 .mono {
@@ -96,6 +112,21 @@ button, input, select {
   letter-spacing: 0.05em;
 }
 
+.subsection-title {
+  margin: 1.25rem 0 0;
+  padding-bottom: 0.4rem;
+  border-bottom: 1px solid var(--line);
+  font-size: 0.75rem;
+  font-weight: 500;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 1rem;
+}
+
 .feedback {
   min-height: 1.4rem;
   margin-top: 0.75rem;
@@ -118,10 +149,6 @@ button, input, select {
   background: var(--line);
   overflow: hidden;
   margin-top: 0.5rem;
-}
-
-.loading-line[hidden] {
-  display: none;
 }
 
 .loading-line::after {
@@ -295,15 +322,11 @@ button, input, select {
 
 .detail-row {
   display: grid;
-  grid-template-columns: 6.5rem minmax(0, 1fr);
+  grid-template-columns: 7.5rem minmax(0, 1fr);
   gap: 0.4rem 1.25rem;
   align-items: baseline;
   padding: 0.65rem 0;
   border-bottom: 1px solid var(--line);
-}
-
-.detail-row[hidden] {
-  display: none;
 }
 
 .detail-key {
@@ -311,6 +334,20 @@ button, input, select {
   color: var(--muted);
   text-transform: uppercase;
   letter-spacing: 0.04em;
+}
+
+.detail-val {
+  font-size: 0.9375rem;
+  color: var(--fg);
+  word-break: break-word;
+}
+
+.detail-val.muted {
+  color: var(--muted);
+}
+
+.detail-val.err {
+  color: var(--danger);
 }
 
 .line-input, .line-select {
@@ -357,10 +394,6 @@ button, input, select {
   gap: 0.75rem;
 }
 
-.wire-select-wrap[hidden] {
-  display: none;
-}
-
 .wire-select {
   padding: 0.1rem 0;
   background: var(--bg);
@@ -401,90 +434,309 @@ button, input, select {
   <div id="loading-line" class="loading-line" hidden></div>
   <div id="feedback" class="feedback" role="status" aria-live="polite"></div>
 
-  <section class="section" aria-label="Active uplinks">
-    <div class="section-head">
-      <h2 class="section-title">Active Wi-Fi Uplinks</h2>
-      <div id="wire-select-wrap" class="wire-select-wrap" hidden>
-        <label for="wire-select" class="detail-key">Router</label>
-        <select id="wire-select" class="wire-select mono"></select>
+  <main id="setup-view" hidden>
+    <section class="section" aria-label="Initial setup">
+      <div class="section-head">
+        <h2 class="section-title">Initial Setup</h2>
       </div>
-    </div>
-    <div id="active-list"></div>
-  </section>
+      <form id="setup-form" class="form-grid" autocomplete="off">
+        <div class="detail-row">
+          <label class="detail-key" for="setup-router-name">Router Name</label>
+          <input id="setup-router-name" class="line-input" type="text" maxlength="32" placeholder="router">
+        </div>
+        <div class="detail-row">
+          <label class="detail-key" for="setup-site-name">Site Name</label>
+          <input id="setup-site-name" class="line-input" type="text" maxlength="32" placeholder="travel">
+        </div>
+        <div class="detail-row">
+          <label class="detail-key" for="setup-country">Country</label>
+          <input id="setup-country" class="line-input mono" type="text" maxlength="2" value="US" placeholder="US">
+        </div>
+        <div class="detail-row">
+          <label class="detail-key" for="setup-lan-cidr">LAN CIDR</label>
+          <input id="setup-lan-cidr" class="line-input mono" type="text" placeholder="Optional — derived 10.x.y.0/24 (default VLAN 1)">
+        </div>
+        <div class="detail-row">
+          <label class="detail-key" for="setup-wan-port">WAN Port</label>
+          <input id="setup-wan-port" class="line-input mono" type="text" maxlength="16" placeholder="Auto-detect (e.g. eth0)">
+        </div>
+        <div class="detail-row">
+          <label class="detail-key" for="setup-ap-ssid">Wi-Fi SSID</label>
+          <input id="setup-ap-ssid" class="line-input" type="text" maxlength="32" placeholder="Local network name" required>
+        </div>
+        <div class="detail-row">
+          <label class="detail-key" for="setup-ap-pass">Passphrase</label>
+          <input id="setup-ap-pass" class="line-input mono" type="password" minlength="8" maxlength="63" placeholder="8–63 characters" required>
+        </div>
+        <div class="detail-row">
+          <label class="detail-key" for="setup-ap-sec">Security</label>
+          <select id="setup-ap-sec" class="line-select mono">
+            <option value="sae-mixed">sae-mixed</option>
+            <option value="psk2">psk2</option>
+            <option value="sae">sae</option>
+          </select>
+        </div>
+        <div class="detail-row">
+          <label class="detail-key" for="setup-cell-dev">Cellular Path</label>
+          <input id="setup-cell-dev" class="line-input mono" type="text" placeholder="Optional (/sys/devices/...)">
+        </div>
+        <div class="detail-row">
+          <label class="detail-key" for="setup-cell-apn">Cellular APN</label>
+          <input id="setup-cell-apn" class="line-input mono" type="text" placeholder="Optional (e.g. internet)">
+        </div>
+        <div class="detail-row">
+          <span class="detail-key">Tailscale</span>
+          <div class="option-group">
+            <button id="setup-ts-toggle" class="toggle" type="button" aria-pressed="false">
+              <span class="toggle-mark">[ ]</span><span>Enable Tailscale</span>
+            </button>
+          </div>
+        </div>
+        <div id="setup-ts-key-row" class="detail-row" hidden>
+          <label class="detail-key" for="setup-ts-key">Auth Key</label>
+          <input id="setup-ts-key" class="line-input mono" type="password" placeholder="Optional (tskey-auth-...)">
+        </div>
+        <div id="setup-ts-domain-row" class="detail-row" hidden>
+          <label class="detail-key" for="setup-ts-domain">Tailnet Domain</label>
+          <input id="setup-ts-domain" class="line-input mono" type="text" placeholder="Optional (example.ts.net)">
+        </div>
+        <div id="setup-ts-opts-row" class="detail-row" hidden>
+          <span class="detail-key">Mesh Options</span>
+          <div class="option-group">
+            <button id="setup-ts-exit-toggle" class="toggle" type="button" aria-pressed="false">
+              <span class="toggle-mark">[ ]</span><span>Advertise exit node</span>
+            </button>
+            <button id="setup-ts-routes-toggle" class="toggle active" type="button" aria-pressed="true">
+              <span class="toggle-mark">[x]</span><span>Accept routes</span>
+            </button>
+            <button id="setup-ts-ssh-toggle" class="toggle" type="button" aria-pressed="false">
+              <span class="toggle-mark">[ ]</span><span>Tailscale SSH</span>
+            </button>
+          </div>
+        </div>
+        <div class="form-actions">
+          <span id="setup-hint" class="row-sub"></span>
+          <button id="setup-btn" class="action-btn" type="submit">Initialize Router</button>
+        </div>
+      </form>
+    </section>
+  </main>
 
-  <section class="section" aria-label="Nearby networks">
-    <div class="section-head">
-      <h2 class="section-title">Nearby Networks</h2>
-      <button id="scan-btn" class="text-link" type="button">Scan Wi-Fi</button>
-    </div>
-    <div id="network-list">
-      <div class="empty-line">Click Scan Wi-Fi to search nearby networks.</div>
-    </div>
-  </section>
-
-  <section class="section" aria-label="Join network">
-    <div class="section-head">
-      <h2 class="section-title">Join Wi-Fi Network</h2>
-      <button id="clear-btn" class="text-link" type="button">Clear</button>
-    </div>
-    <form id="join-form" class="form-grid" autocomplete="off">
-      <div class="detail-row">
-        <label class="detail-key" for="ssid">SSID</label>
-        <input id="ssid" class="line-input" type="text" maxlength="32" placeholder="Network name" required>
-      </div>
-      <div class="detail-row">
-        <label class="detail-key" for="band">Band</label>
-        <select id="band" class="line-select mono">
-          <option value="5g">5g</option>
-          <option value="2g">2g</option>
-          <option value="6g">6g</option>
-        </select>
-      </div>
-      <div class="detail-row">
-        <label class="detail-key" for="security">Security</label>
-        <select id="security" class="line-select mono">
-          <option value="sae-mixed">sae-mixed</option>
-          <option value="psk2">psk2</option>
-          <option value="sae">sae</option>
-          <option value="none">none (open)</option>
-        </select>
-      </div>
-      <div id="passphrase-row" class="detail-row">
-        <label class="detail-key" for="passphrase">Passphrase</label>
-        <input id="passphrase" class="line-input mono" type="password" minlength="8" maxlength="63" placeholder="8–63 characters">
-      </div>
-      <div class="detail-row">
-        <label class="detail-key" for="bssid">BSSID</label>
-        <input id="bssid" class="line-input mono" type="text" placeholder="Optional (AA:BB:CC:DD:EE:FF)">
-      </div>
-      <div class="detail-row">
-        <span class="detail-key">Options</span>
-        <div class="option-group">
-          <button id="untrusted-toggle" class="toggle active" type="button" aria-pressed="true">
-            <span class="toggle-mark">[x]</span><span>Untrusted upstream</span>
-          </button>
-          <button id="portal-toggle" class="toggle" type="button" aria-pressed="false">
-            <span class="toggle-mark">[ ]</span><span>Captive portal mode</span>
-          </button>
+  <main id="configured-view" hidden>
+    <section class="section" aria-label="Status">
+      <div class="section-head">
+        <h2 class="section-title">Status</h2>
+        <div id="wire-select-wrap" class="wire-select-wrap" hidden>
+          <label for="wire-select" class="detail-key">Router</label>
+          <select id="wire-select" class="wire-select mono"></select>
         </div>
       </div>
-      <div class="form-actions">
-        <span id="join-hint" class="row-sub"></span>
-        <button id="join-btn" class="action-btn" type="submit">Join &amp; apply</button>
+      <div class="detail-row">
+        <span class="detail-key">Site</span>
+        <span id="status-site" class="detail-val mono">—</span>
       </div>
-    </form>
-  </section>
+      <div class="detail-row">
+        <span class="detail-key">Generation</span>
+        <span id="status-gen" class="detail-val mono">—</span>
+      </div>
+      <div class="detail-row">
+        <span class="detail-key">Board</span>
+        <span id="status-board" class="detail-val mono muted">—</span>
+      </div>
+      <div class="detail-row">
+        <span class="detail-key">Config</span>
+        <span id="status-summary" class="detail-val mono muted">—</span>
+      </div>
+      <div id="status-wires"></div>
+    </section>
+
+    <section class="section" aria-label="Upstream Wi-Fi">
+      <div class="section-head">
+        <h2 class="section-title">Upstream Wi-Fi</h2>
+        <button id="scan-btn" class="text-link" type="button">Scan Wi-Fi</button>
+      </div>
+      <div id="active-list"></div>
+
+      <h3 class="subsection-title">
+        <span>Nearby Networks</span>
+      </h3>
+      <div id="network-list">
+        <div class="empty-line">Click Scan Wi-Fi to search nearby networks.</div>
+      </div>
+
+      <div class="subsection-title">
+        <span>Join Wi-Fi Network</span>
+        <button id="clear-btn" class="text-link" type="button">Clear</button>
+      </div>
+      <form id="join-form" class="form-grid" autocomplete="off">
+        <div class="detail-row">
+          <label class="detail-key" for="ssid">SSID</label>
+          <input id="ssid" class="line-input" type="text" maxlength="32" placeholder="Network name" required>
+        </div>
+        <div class="detail-row">
+          <label class="detail-key" for="band">Band</label>
+          <select id="band" class="line-select mono">
+            <option value="5g">5g</option>
+            <option value="2g">2g</option>
+            <option value="6g">6g</option>
+          </select>
+        </div>
+        <div class="detail-row">
+          <label class="detail-key" for="security">Security</label>
+          <select id="security" class="line-select mono">
+            <option value="sae-mixed">sae-mixed</option>
+            <option value="psk2">psk2</option>
+            <option value="sae">sae</option>
+            <option value="none">none (open)</option>
+          </select>
+        </div>
+        <div id="passphrase-row" class="detail-row">
+          <label class="detail-key" for="passphrase">Passphrase</label>
+          <input id="passphrase" class="line-input mono" type="password" minlength="8" maxlength="63" placeholder="8–63 characters">
+        </div>
+        <div class="detail-row">
+          <label class="detail-key" for="bssid">BSSID</label>
+          <input id="bssid" class="line-input mono" type="text" placeholder="Optional (AA:BB:CC:DD:EE:FF)">
+        </div>
+        <div class="detail-row">
+          <span class="detail-key">Options</span>
+          <div class="option-group">
+            <button id="untrusted-toggle" class="toggle active" type="button" aria-pressed="true">
+              <span class="toggle-mark">[x]</span><span>Untrusted upstream</span>
+            </button>
+            <button id="portal-toggle" class="toggle" type="button" aria-pressed="false">
+              <span class="toggle-mark">[ ]</span><span>Captive portal mode</span>
+            </button>
+          </div>
+        </div>
+        <div class="form-actions">
+          <span id="join-hint" class="row-sub"></span>
+          <button id="join-btn" class="action-btn" type="submit">Join &amp; apply</button>
+        </div>
+      </form>
+    </section>
+
+    <section class="section" aria-label="Tailscale">
+      <div class="section-head">
+        <h2 class="section-title">Tailscale</h2>
+        <button id="ts-refresh-btn" class="text-link" type="button">Refresh</button>
+      </div>
+      <div class="detail-row">
+        <span class="detail-key">State</span>
+        <span id="ts-state" class="detail-val mono muted">—</span>
+      </div>
+      <div id="ts-ips-row" class="detail-row" hidden>
+        <span class="detail-key">Addresses</span>
+        <span id="ts-ips" class="detail-val mono"></span>
+      </div>
+      <div id="ts-auth-row" class="detail-row" hidden>
+        <span class="detail-key">Login</span>
+        <span id="ts-auth-wrap" class="detail-val"></span>
+      </div>
+      <div id="ts-routes-row" class="detail-row" hidden>
+        <span class="detail-key">Routes</span>
+        <span id="ts-routes" class="detail-val mono muted"></span>
+      </div>
+      <form id="ts-form" class="form-grid" autocomplete="off">
+        <div class="detail-row">
+          <span class="detail-key">Mesh</span>
+          <div class="option-group">
+            <button id="ts-enabled-toggle" class="toggle" type="button" aria-pressed="false">
+              <span class="toggle-mark">[ ]</span><span>Enable Tailscale</span>
+            </button>
+          </div>
+        </div>
+        <div id="ts-key-row" class="detail-row" hidden>
+          <label class="detail-key" for="ts-auth-key">Auth Key</label>
+          <input id="ts-auth-key" class="line-input mono" type="password" placeholder="Optional (tskey-auth-...)">
+        </div>
+        <div id="ts-domain-row" class="detail-row" hidden>
+          <label class="detail-key" for="ts-domain">Tailnet Domain</label>
+          <input id="ts-domain" class="line-input mono" type="text" placeholder="Optional (example.ts.net)">
+        </div>
+        <div id="ts-opts-row" class="detail-row" hidden>
+          <span class="detail-key">Options</span>
+          <div class="option-group">
+            <button id="ts-exit-toggle" class="toggle" type="button" aria-pressed="false">
+              <span class="toggle-mark">[ ]</span><span>Advertise exit node</span>
+            </button>
+            <button id="ts-routes-toggle" class="toggle active" type="button" aria-pressed="true">
+              <span class="toggle-mark">[x]</span><span>Accept routes</span>
+            </button>
+            <button id="ts-ssh-toggle" class="toggle" type="button" aria-pressed="false">
+              <span class="toggle-mark">[ ]</span><span>Tailscale SSH</span>
+            </button>
+            <button id="ts-clear-key-toggle" class="toggle" type="button" aria-pressed="false" hidden>
+              <span class="toggle-mark">[ ]</span><span>Clear saved key</span>
+            </button>
+          </div>
+        </div>
+        <div class="form-actions">
+          <span id="ts-hint" class="row-sub"></span>
+          <button id="ts-apply-btn" class="action-btn" type="submit">Apply Tailscale</button>
+        </div>
+      </form>
+    </section>
+
+    <section class="section" aria-label="Cellular">
+      <div class="section-head">
+        <h2 class="section-title">Cellular / 5G</h2>
+      </div>
+      <form id="cell-form" class="form-grid" autocomplete="off">
+        <div class="detail-row">
+          <span class="detail-key">Uplink</span>
+          <div class="option-group">
+            <button id="cell-enabled-toggle" class="toggle" type="button" aria-pressed="false">
+              <span class="toggle-mark">[ ]</span><span>Enable cellular uplink</span>
+            </button>
+          </div>
+        </div>
+        <div id="cell-dev-row" class="detail-row" hidden>
+          <label class="detail-key" for="cell-device">Device Path</label>
+          <input id="cell-device" class="line-input mono" type="text" placeholder="/sys/devices/...">
+        </div>
+        <div id="cell-apn-row" class="detail-row" hidden>
+          <label class="detail-key" for="cell-apn">APN</label>
+          <input id="cell-apn" class="line-input mono" type="text" placeholder="Optional (e.g. internet)">
+        </div>
+        <div id="cell-mtu-row" class="detail-row" hidden>
+          <label class="detail-key" for="cell-mtu">MTU</label>
+          <input id="cell-mtu" class="line-input mono" type="number" min="576" max="9000" placeholder="1280">
+        </div>
+        <div id="cell-metric-row" class="detail-row" hidden>
+          <label class="detail-key" for="cell-metric">Metric</label>
+          <input id="cell-metric" class="line-input mono" type="number" min="1" placeholder="30">
+        </div>
+        <div class="form-actions">
+          <span id="cell-hint" class="row-sub"></span>
+          <button id="cell-apply-btn" class="action-btn" type="submit">Apply Cellular</button>
+        </div>
+      </form>
+    </section>
+  </main>
 </div>
 
 <script>
 (() => {
   const state = {
     status: null,
+    tailscaleLive: null,
     selectedWire: "",
     selectedKey: "",
     networks: [],
     untrusted: true,
     captivePortal: false,
+    setupTsEnabled: false,
+    setupTsExit: false,
+    setupTsRoutes: true,
+    setupTsSsh: false,
+    tsEnabled: false,
+    tsExit: false,
+    tsRoutes: true,
+    tsSsh: false,
+    tsClearKey: false,
+    cellEnabled: false,
+    formsInitialized: false,
     busy: false,
   };
 
@@ -492,8 +744,40 @@ button, input, select {
     headerMeta: document.getElementById("header-meta"),
     loading: document.getElementById("loading-line"),
     feedback: document.getElementById("feedback"),
+    setupView: document.getElementById("setup-view"),
+    configuredView: document.getElementById("configured-view"),
+
+    setupForm: document.getElementById("setup-form"),
+    setupRouterName: document.getElementById("setup-router-name"),
+    setupSiteName: document.getElementById("setup-site-name"),
+    setupCountry: document.getElementById("setup-country"),
+    setupLanCidr: document.getElementById("setup-lan-cidr"),
+    setupWanPort: document.getElementById("setup-wan-port"),
+    setupApSsid: document.getElementById("setup-ap-ssid"),
+    setupApPass: document.getElementById("setup-ap-pass"),
+    setupApSec: document.getElementById("setup-ap-sec"),
+    setupCellDev: document.getElementById("setup-cell-dev"),
+    setupCellApn: document.getElementById("setup-cell-apn"),
+    setupTsToggle: document.getElementById("setup-ts-toggle"),
+    setupTsKeyRow: document.getElementById("setup-ts-key-row"),
+    setupTsKey: document.getElementById("setup-ts-key"),
+    setupTsDomainRow: document.getElementById("setup-ts-domain-row"),
+    setupTsDomain: document.getElementById("setup-ts-domain"),
+    setupTsOptsRow: document.getElementById("setup-ts-opts-row"),
+    setupTsExitToggle: document.getElementById("setup-ts-exit-toggle"),
+    setupTsRoutesToggle: document.getElementById("setup-ts-routes-toggle"),
+    setupTsSshToggle: document.getElementById("setup-ts-ssh-toggle"),
+    setupHint: document.getElementById("setup-hint"),
+    setupBtn: document.getElementById("setup-btn"),
+
     wireSelectWrap: document.getElementById("wire-select-wrap"),
     wireSelect: document.getElementById("wire-select"),
+    statusSite: document.getElementById("status-site"),
+    statusGen: document.getElementById("status-gen"),
+    statusBoard: document.getElementById("status-board"),
+    statusSummary: document.getElementById("status-summary"),
+    statusWires: document.getElementById("status-wires"),
+
     activeList: document.getElementById("active-list"),
     networkList: document.getElementById("network-list"),
     scanBtn: document.getElementById("scan-btn"),
@@ -509,7 +793,46 @@ button, input, select {
     portalToggle: document.getElementById("portal-toggle"),
     joinBtn: document.getElementById("join-btn"),
     joinHint: document.getElementById("join-hint"),
+
+    tsRefreshBtn: document.getElementById("ts-refresh-btn"),
+    tsState: document.getElementById("ts-state"),
+    tsIpsRow: document.getElementById("ts-ips-row"),
+    tsIps: document.getElementById("ts-ips"),
+    tsAuthRow: document.getElementById("ts-auth-row"),
+    tsAuthWrap: document.getElementById("ts-auth-wrap"),
+    tsRoutesRow: document.getElementById("ts-routes-row"),
+    tsRoutes: document.getElementById("ts-routes"),
+    tsForm: document.getElementById("ts-form"),
+    tsEnabledToggle: document.getElementById("ts-enabled-toggle"),
+    tsKeyRow: document.getElementById("ts-key-row"),
+    tsAuthKey: document.getElementById("ts-auth-key"),
+    tsDomainRow: document.getElementById("ts-domain-row"),
+    tsDomain: document.getElementById("ts-domain"),
+    tsOptsRow: document.getElementById("ts-opts-row"),
+    tsExitToggle: document.getElementById("ts-exit-toggle"),
+    tsRoutesToggle: document.getElementById("ts-routes-toggle"),
+    tsSshToggle: document.getElementById("ts-ssh-toggle"),
+    tsClearKeyToggle: document.getElementById("ts-clear-key-toggle"),
+    tsHint: document.getElementById("ts-hint"),
+    tsApplyBtn: document.getElementById("ts-apply-btn"),
+
+    cellForm: document.getElementById("cell-form"),
+    cellEnabledToggle: document.getElementById("cell-enabled-toggle"),
+    cellDevRow: document.getElementById("cell-dev-row"),
+    cellDevice: document.getElementById("cell-device"),
+    cellApnRow: document.getElementById("cell-apn-row"),
+    cellApn: document.getElementById("cell-apn"),
+    cellMtuRow: document.getElementById("cell-mtu-row"),
+    cellMtu: document.getElementById("cell-mtu"),
+    cellMetricRow: document.getElementById("cell-metric-row"),
+    cellMetric: document.getElementById("cell-metric"),
+    cellHint: document.getElementById("cell-hint"),
+    cellApplyBtn: document.getElementById("cell-apply-btn"),
   };
+
+  function isSafeHttpUrl(url) {
+    return typeof url === "string" && /^https?:\/\//i.test(url);
+  }
 
   function setFeedback(text, kind) {
     el.feedback.textContent = text || "";
@@ -519,8 +842,12 @@ button, input, select {
   function setBusy(busy) {
     state.busy = busy;
     el.loading.hidden = !busy;
+    el.setupBtn.disabled = busy;
     el.scanBtn.disabled = busy;
     el.joinBtn.disabled = busy;
+    el.tsRefreshBtn.disabled = busy;
+    el.tsApplyBtn.disabled = busy;
+    el.cellApplyBtn.disabled = busy;
   }
 
   function setToggle(btn, active) {
@@ -540,6 +867,54 @@ button, input, select {
       : "";
   }
 
+  function syncSetupTsUI() {
+    const on = state.setupTsEnabled;
+    setToggle(el.setupTsToggle, on);
+    setToggle(el.setupTsExitToggle, state.setupTsExit);
+    setToggle(el.setupTsRoutesToggle, state.setupTsRoutes);
+    setToggle(el.setupTsSshToggle, state.setupTsSsh);
+    el.setupTsKeyRow.hidden = !on;
+    el.setupTsDomainRow.hidden = !on;
+    el.setupTsOptsRow.hidden = !on;
+  }
+
+  function syncTsFormUI() {
+    const on = state.tsEnabled;
+    const site = activeSite();
+    const hasKey = !!(site && site.tailscale_config && site.tailscale_config.has_auth_key);
+    setToggle(el.tsEnabledToggle, on);
+    setToggle(el.tsExitToggle, state.tsExit);
+    setToggle(el.tsRoutesToggle, state.tsRoutes);
+    setToggle(el.tsSshToggle, state.tsSsh);
+    setToggle(el.tsClearKeyToggle, state.tsClearKey);
+    el.tsKeyRow.hidden = !on;
+    el.tsDomainRow.hidden = !on;
+    el.tsOptsRow.hidden = !on;
+    el.tsClearKeyToggle.hidden = !hasKey;
+    el.tsAuthKey.placeholder = hasKey
+      ? "Key saved — leave blank to keep"
+      : "Optional (tskey-auth-...)";
+    el.tsHint.textContent = hasKey && on && !state.tsClearKey
+      ? "Auth key is stored and redacted."
+      : "";
+  }
+
+  function syncCellFormUI() {
+    const on = state.cellEnabled;
+    setToggle(el.cellEnabledToggle, on);
+    el.cellDevRow.hidden = !on;
+    el.cellApnRow.hidden = !on;
+    el.cellMtuRow.hidden = !on;
+    el.cellMetricRow.hidden = !on;
+    el.cellDevice.required = on;
+    el.cellHint.textContent = on ? "Sysfs USB/modem path under /sys/devices/." : "";
+  }
+
+  function activeSite() {
+    if (!state.status || !state.status.sites || state.status.sites.length === 0) return null;
+    return state.status.sites[0];
+  }
+
   function allWires() {
     if (!state.status || !state.status.sites) return [];
     const list = [];
@@ -549,7 +924,93 @@ button, input, select {
     return list;
   }
 
-  function renderStatus() {
+  function currentWire() {
+    const wires = allWires();
+    return wires.find((w) => w.wire_id === state.selectedWire) || wires[0] || null;
+  }
+
+  function hydrateTailscaleForm() {
+    const site = activeSite();
+    const cfg = site ? site.tailscale_config : null;
+    state.tsEnabled = !!cfg;
+    state.tsExit = !!(cfg && cfg.advertise_exit_node);
+    state.tsRoutes = cfg ? !!cfg.accept_routes : true;
+    state.tsSsh = !!(cfg && cfg.ssh);
+    state.tsClearKey = false;
+    el.tsAuthKey.value = "";
+    el.tsDomain.value = (cfg && cfg.tailnet_domain) || "";
+    syncTsFormUI();
+  }
+
+  function hydrateCellularForm() {
+    const w = currentWire();
+    const cell = w ? w.cellular : null;
+    state.cellEnabled = !!cell;
+    el.cellDevice.value = (cell && cell.device) || "";
+    el.cellApn.value = (cell && cell.apn) || "";
+    el.cellMtu.value = cell && cell.mtu != null ? String(cell.mtu) : "";
+    el.cellMetric.value = cell && cell.metric != null ? String(cell.metric) : "";
+    syncCellFormUI();
+  }
+
+  function renderTailscaleStatus() {
+    const site = activeSite();
+    const cfg = site ? site.tailscale_config : null;
+    const live = state.tailscaleLive;
+
+    if (cfg && Array.isArray(cfg.advertise_routes) && cfg.advertise_routes.length > 0) {
+      el.tsRoutesRow.hidden = false;
+      el.tsRoutes.textContent = cfg.advertise_routes.join(", ");
+    } else {
+      el.tsRoutesRow.hidden = true;
+      el.tsRoutes.textContent = "";
+    }
+
+    el.tsIpsRow.hidden = true;
+    el.tsIps.textContent = "";
+    el.tsAuthRow.hidden = true;
+    el.tsAuthWrap.textContent = "";
+
+    if (!cfg && (!live || live.error)) {
+      el.tsState.textContent = "Disabled";
+      el.tsState.className = "detail-val mono muted";
+      return;
+    }
+
+    if (!live) {
+      el.tsState.textContent = cfg ? "Checking…" : "Disabled";
+      el.tsState.className = "detail-val mono muted";
+      return;
+    }
+
+    if (live.error) {
+      el.tsState.textContent = live.error;
+      el.tsState.className = "detail-val mono err";
+      return;
+    }
+
+    const backend = live.backend_state || "Unknown";
+    el.tsState.textContent = backend + (live.hostname ? " · " + live.hostname : "");
+    el.tsState.className = backend === "Running" ? "detail-val mono" : "detail-val mono muted";
+
+    if (Array.isArray(live.tailscale_ips) && live.tailscale_ips.length > 0) {
+      el.tsIpsRow.hidden = false;
+      el.tsIps.textContent = live.tailscale_ips.join(", ");
+    }
+
+    if (backend === "NeedsLogin" && isSafeHttpUrl(live.auth_url)) {
+      el.tsAuthRow.hidden = false;
+      const a = document.createElement("a");
+      a.className = "auth-link";
+      a.href = live.auth_url;
+      a.target = "_blank";
+      a.rel = "noopener noreferrer";
+      a.textContent = live.auth_url;
+      el.tsAuthWrap.appendChild(a);
+    }
+  }
+
+  function renderStatus(forceSync) {
     const st = state.status;
     if (!st) {
       el.headerMeta.textContent = "unreachable";
@@ -557,7 +1018,7 @@ button, input, select {
     }
 
     const conn = st.connected_wires || [];
-    const genText = st.generation != null ? "gen " + st.generation : "no intent";
+    const genText = st.generation != null ? "gen " + st.generation : "setup required";
     if (conn.length === 0) {
       el.headerMeta.textContent = "no router connected · " + genText;
     } else if (conn.length === 1) {
@@ -565,6 +1026,21 @@ button, input, select {
     } else {
       el.headerMeta.textContent = conn.length + " routers · " + genText;
     }
+
+    if (st.generation == null) {
+      state.formsInitialized = false;
+      el.setupView.hidden = false;
+      el.configuredView.hidden = true;
+      el.setupHint.textContent = conn.length === 0
+        ? "Waiting for local router agent to connect…"
+        : "Connected: " + conn[0];
+      syncSetupTsUI();
+      return;
+    }
+
+    const enteringConfigured = !state.formsInitialized;
+    el.setupView.hidden = true;
+    el.configuredView.hidden = false;
 
     const wires = allWires();
     if (conn.length > 1 || wires.length > 1) {
@@ -585,58 +1061,120 @@ button, input, select {
       state.selectedWire = conn[0] || (wires[0] ? wires[0].wire_id : "");
     }
 
+    const site = activeSite();
+    const targetWire = currentWire();
+
+    el.statusSite.textContent = site
+      ? (site.name ? site.name + " (" + site.site_id + ")" : site.site_id)
+      : st.site_id;
+    el.statusGen.textContent = "gen " + st.generation;
+    const board = targetWire && targetWire.board;
+    el.statusBoard.textContent = board || "—";
+    el.statusBoard.className = board ? "detail-val mono" : "detail-val mono muted";
+
+    const summaryParts = [];
+    if (targetWire && targetWire.wan_port) summaryParts.push("wan " + targetWire.wan_port);
+    if (site && site.lan_cidr) summaryParts.push("lan " + site.lan_cidr);
+    if (site && site.ap_ssid) summaryParts.push("ap " + site.ap_ssid);
+    el.statusSummary.textContent = summaryParts.length > 0 ? summaryParts.join(" · ") : "—";
+    el.statusSummary.className = summaryParts.length > 0 ? "detail-val mono" : "detail-val mono muted";
+
+    el.statusWires.textContent = "";
+    for (const w of wires) {
+      const row = document.createElement("div");
+      row.className = "row";
+
+      const main = document.createElement("div");
+      main.className = "row-main";
+      const title = document.createElement("div");
+      title.className = "row-title mono";
+      title.textContent = w.name ? w.name + " · " + w.wire_id : w.wire_id;
+      main.appendChild(title);
+      if (w.board) {
+        const sub = document.createElement("div");
+        sub.className = "row-sub mono";
+        sub.textContent = w.board;
+        main.appendChild(sub);
+      }
+
+      const meta = document.createElement("div");
+      meta.className = "row-meta mono";
+      const connLabel = document.createElement(w.connected ? "strong" : "span");
+      connLabel.textContent = w.connected ? "connected" : "offline";
+      meta.appendChild(connLabel);
+
+      row.appendChild(main);
+      row.appendChild(meta);
+      el.statusWires.appendChild(row);
+    }
+
     el.activeList.textContent = "";
-    const targetWire = wires.find((w) => w.wire_id === state.selectedWire) || wires[0];
     const uplinks = targetWire ? targetWire.wifi_sta || [] : [];
     if (uplinks.length === 0) {
       const empty = document.createElement("div");
       empty.className = "empty-line";
       empty.textContent = "No Wi-Fi STA uplink configured.";
       el.activeList.appendChild(empty);
-      return;
+    } else {
+      for (const u of uplinks) {
+        const row = document.createElement("div");
+        row.className = "row";
+
+        const main = document.createElement("div");
+        main.className = "row-main";
+
+        const title = document.createElement("div");
+        title.className = "row-title";
+        title.textContent = u.ssid;
+
+        const sub = document.createElement("div");
+        sub.className = "row-sub mono";
+        const parts = [u.name, u.device, u.security];
+        if (u.bssid) parts.push(u.bssid);
+        if (u.untrusted) parts.push("untrusted");
+        sub.textContent = parts.join(" · ");
+
+        main.appendChild(title);
+        main.appendChild(sub);
+
+        const meta = document.createElement("div");
+        meta.className = "row-meta";
+
+        const toggle = document.createElement("button");
+        toggle.type = "button";
+        toggle.className = "toggle" + (u.captive_portal ? " active" : "");
+        toggle.setAttribute("aria-pressed", u.captive_portal ? "true" : "false");
+        const mark = document.createElement("span");
+        mark.className = "toggle-mark";
+        mark.textContent = u.captive_portal ? "[x]" : "[ ]";
+        const label = document.createElement("span");
+        label.textContent = "Captive portal mode";
+        toggle.appendChild(mark);
+        toggle.appendChild(label);
+        toggle.addEventListener("click", () => toggleCaptivePortal(targetWire.wire_id, u.name, !u.captive_portal));
+
+        meta.appendChild(toggle);
+        row.appendChild(main);
+        row.appendChild(meta);
+        el.activeList.appendChild(row);
+      }
     }
 
-    for (const u of uplinks) {
-      const row = document.createElement("div");
-      row.className = "row";
+    if (enteringConfigured || forceSync === "all") {
+      hydrateTailscaleForm();
+      hydrateCellularForm();
+      state.formsInitialized = true;
+    } else if (forceSync === "tailscale") {
+      hydrateTailscaleForm();
+    } else if (forceSync === "cellular") {
+      hydrateCellularForm();
+    } else {
+      syncTsFormUI();
+    }
 
-      const main = document.createElement("div");
-      main.className = "row-main";
-
-      const title = document.createElement("div");
-      title.className = "row-title";
-      title.textContent = u.ssid;
-
-      const sub = document.createElement("div");
-      sub.className = "row-sub mono";
-      const parts = [u.name, u.device, u.security];
-      if (u.bssid) parts.push(u.bssid);
-      if (u.untrusted) parts.push("untrusted");
-      sub.textContent = parts.join(" · ");
-
-      main.appendChild(title);
-      main.appendChild(sub);
-
-      const meta = document.createElement("div");
-      meta.className = "row-meta";
-
-      const toggle = document.createElement("button");
-      toggle.type = "button";
-      toggle.className = "toggle" + (u.captive_portal ? " active" : "");
-      toggle.setAttribute("aria-pressed", u.captive_portal ? "true" : "false");
-      const mark = document.createElement("span");
-      mark.className = "toggle-mark";
-      mark.textContent = u.captive_portal ? "[x]" : "[ ]";
-      const label = document.createElement("span");
-      label.textContent = "Captive portal mode";
-      toggle.appendChild(mark);
-      toggle.appendChild(label);
-      toggle.addEventListener("click", () => toggleCaptivePortal(targetWire.wire_id, u.name, !u.captive_portal));
-
-      meta.appendChild(toggle);
-      row.appendChild(main);
-      row.appendChild(meta);
-      el.activeList.appendChild(row);
+    renderTailscaleStatus();
+    if (enteringConfigured) {
+      loadTailscaleStatus();
     }
   }
 
@@ -706,15 +1244,74 @@ button, input, select {
     }
   }
 
-  async function loadStatus() {
+  async function loadStatus(forceSync) {
     try {
       const res = await fetch("/api/status");
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || "status failed");
       state.status = data;
-      renderStatus();
+      renderStatus(forceSync);
     } catch (err) {
       setFeedback(err.message, "err");
+    }
+  }
+
+  async function loadTailscaleStatus() {
+    if (!state.status || state.status.generation == null) return;
+    try {
+      const qs = state.selectedWire ? "?wire=" + encodeURIComponent(state.selectedWire) : "";
+      const res = await fetch("/api/tailscale" + qs);
+      const data = await res.json();
+      if (!res.ok) {
+        state.tailscaleLive = { error: data.error || "tailscale status unavailable" };
+      } else {
+        state.tailscaleLive = data;
+      }
+    } catch (err) {
+      state.tailscaleLive = { error: err.message };
+    }
+    renderTailscaleStatus();
+  }
+
+  async function submitSetup(ev) {
+    ev.preventDefault();
+    const payload = {
+      router_name: el.setupRouterName.value.trim() || null,
+      site_name: el.setupSiteName.value.trim() || null,
+      country: el.setupCountry.value.trim() || null,
+      lan_cidr: el.setupLanCidr.value.trim() || null,
+      wan_port: el.setupWanPort.value.trim() || null,
+      ap_ssid: el.setupApSsid.value.trim(),
+      ap_passphrase: el.setupApPass.value,
+      ap_security: el.setupApSec.value,
+      cellular_device: el.setupCellDev.value.trim() || null,
+      cellular_apn: el.setupCellApn.value.trim() || null,
+      tailscale_enabled: state.setupTsEnabled,
+      tailscale_auth_key: state.setupTsEnabled ? (el.setupTsKey.value.trim() || null) : null,
+      tailscale_exit_node: state.setupTsEnabled && state.setupTsExit,
+      tailscale_accept_routes: state.setupTsEnabled ? state.setupTsRoutes : null,
+      tailscale_ssh: state.setupTsEnabled && state.setupTsSsh,
+      tailscale_domain: state.setupTsEnabled ? (el.setupTsDomain.value.trim() || null) : null,
+    };
+
+    setBusy(true);
+    setFeedback("Initializing router…");
+    try {
+      const res = await fetch("/api/setup", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "setup failed");
+      el.setupApPass.value = "";
+      el.setupTsKey.value = "";
+      setFeedback("Initialized router (gen " + data.generation + ").", "ok");
+      await loadStatus("all");
+    } catch (err) {
+      setFeedback(err.message, "err");
+    } finally {
+      setBusy(false);
     }
   }
 
@@ -793,10 +1390,101 @@ button, input, select {
     }
   }
 
+  async function applyTailscale(ev) {
+    ev.preventDefault();
+    const payload = {
+      enabled: state.tsEnabled,
+      auth_key: state.tsEnabled && !state.tsClearKey ? (el.tsAuthKey.value.trim() || null) : null,
+      clear_auth_key: state.tsEnabled && state.tsClearKey,
+      advertise_exit_node: state.tsEnabled && state.tsExit,
+      accept_routes: state.tsEnabled ? state.tsRoutes : true,
+      ssh: state.tsEnabled && state.tsSsh,
+      tailnet_domain: state.tsEnabled ? el.tsDomain.value.trim() : null,
+    };
+
+    setBusy(true);
+    setFeedback(state.tsEnabled ? "Applying Tailscale settings…" : "Disabling Tailscale…");
+    try {
+      const res = await fetch("/api/tailscale", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "tailscale update failed");
+      el.tsAuthKey.value = "";
+      setFeedback(
+        "Tailscale " + (state.tsEnabled ? "updated" : "disabled") + " (gen " + data.generation + ").",
+        "ok"
+      );
+      await loadStatus("tailscale");
+      await loadTailscaleStatus();
+    } catch (err) {
+      setFeedback(err.message, "err");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function applyCellular(ev) {
+    ev.preventDefault();
+    const mtuRaw = el.cellMtu.value.trim();
+    const metricRaw = el.cellMetric.value.trim();
+    const payload = {
+      wire_id: state.selectedWire || null,
+      enabled: state.cellEnabled,
+      device: state.cellEnabled ? el.cellDevice.value.trim() : null,
+      apn: state.cellEnabled ? (el.cellApn.value.trim() || null) : null,
+      mtu: state.cellEnabled && mtuRaw ? Number(mtuRaw) : null,
+      metric: state.cellEnabled && metricRaw ? Number(metricRaw) : null,
+    };
+
+    setBusy(true);
+    setFeedback(state.cellEnabled ? "Applying cellular uplink…" : "Removing cellular uplink…");
+    try {
+      const res = await fetch("/api/uplinks/cellular", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "cellular update failed");
+      setFeedback(
+        "Cellular uplink " + (state.cellEnabled ? "updated" : "removed") + " (gen " + data.generation + ").",
+        "ok"
+      );
+      await loadStatus("cellular");
+    } catch (err) {
+      setFeedback(err.message, "err");
+    } finally {
+      setBusy(false);
+    }
+  }
+
   el.wireSelect.addEventListener("change", () => {
     state.selectedWire = el.wireSelect.value;
-    renderStatus();
+    state.tailscaleLive = null;
+    renderStatus("all");
+    loadTailscaleStatus();
   });
+
+  el.setupTsToggle.addEventListener("click", () => {
+    state.setupTsEnabled = !state.setupTsEnabled;
+    syncSetupTsUI();
+  });
+  el.setupTsExitToggle.addEventListener("click", () => {
+    state.setupTsExit = !state.setupTsExit;
+    syncSetupTsUI();
+  });
+  el.setupTsRoutesToggle.addEventListener("click", () => {
+    state.setupTsRoutes = !state.setupTsRoutes;
+    syncSetupTsUI();
+  });
+  el.setupTsSshToggle.addEventListener("click", () => {
+    state.setupTsSsh = !state.setupTsSsh;
+    syncSetupTsUI();
+  });
+  el.setupForm.addEventListener("submit", submitSetup);
 
   el.scanBtn.addEventListener("click", scanWifi);
   el.security.addEventListener("change", syncSecurityUI);
@@ -826,8 +1514,45 @@ button, input, select {
 
   el.form.addEventListener("submit", joinNetwork);
 
+  el.tsRefreshBtn.addEventListener("click", async () => {
+    setBusy(true);
+    await loadTailscaleStatus();
+    setBusy(false);
+  });
+  el.tsEnabledToggle.addEventListener("click", () => {
+    state.tsEnabled = !state.tsEnabled;
+    syncTsFormUI();
+  });
+  el.tsExitToggle.addEventListener("click", () => {
+    state.tsExit = !state.tsExit;
+    syncTsFormUI();
+  });
+  el.tsRoutesToggle.addEventListener("click", () => {
+    state.tsRoutes = !state.tsRoutes;
+    syncTsFormUI();
+  });
+  el.tsSshToggle.addEventListener("click", () => {
+    state.tsSsh = !state.tsSsh;
+    syncTsFormUI();
+  });
+  el.tsClearKeyToggle.addEventListener("click", () => {
+    state.tsClearKey = !state.tsClearKey;
+    if (state.tsClearKey) el.tsAuthKey.value = "";
+    syncTsFormUI();
+  });
+  el.tsForm.addEventListener("submit", applyTailscale);
+
+  el.cellEnabledToggle.addEventListener("click", () => {
+    state.cellEnabled = !state.cellEnabled;
+    syncCellFormUI();
+  });
+  el.cellForm.addEventListener("submit", applyCellular);
+
   syncSecurityUI();
-  loadStatus();
+  syncSetupTsUI();
+  syncTsFormUI();
+  syncCellFormUI();
+  loadStatus("all");
 })();
 </script>
 </body>

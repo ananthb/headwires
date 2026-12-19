@@ -29,6 +29,62 @@ use crate::{discovery, gateway, intent, registry, render, ubus};
 #[error("{0}")]
 pub struct NoConnectedWireError(pub String);
 
+/// Returned when initial setup is attempted after an intent generation already exists.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct IntentAlreadyInitializedError(pub String);
+
+/// Parameters for initializing generation 1 via [`Controller::initial_setup`].
+#[derive(Debug, Clone)]
+pub struct InitialSetupRequest {
+    pub wire_id: Option<String>,
+    pub site_name: Option<String>,
+    pub router_name: Option<String>,
+    pub country: Option<String>,
+    pub domain: Option<String>,
+    pub mgmt_vlan: Option<i32>,
+    pub lan_cidr: Option<String>,
+    pub wan_port: Option<String>,
+    pub ap_ssid: String,
+    pub ap_passphrase: String,
+    pub ap_security: Option<String>,
+    pub cellular_device: Option<String>,
+    pub cellular_apn: Option<String>,
+    pub cellular_mtu: Option<u16>,
+    pub cellular_metric: Option<u32>,
+    pub tailscale_enabled: bool,
+    pub tailscale_auth_key: Option<String>,
+    pub tailscale_exit_node: bool,
+    pub tailscale_accept_routes: Option<bool>,
+    pub tailscale_ssh: bool,
+    pub tailscale_domain: Option<String>,
+}
+
+/// Parameters for updating site Tailscale settings via [`Controller::update_tailscale`].
+#[derive(Debug, Clone)]
+pub struct TailscaleUpdate {
+    pub enabled: bool,
+    pub auth_key: Option<String>,
+    pub clear_auth_key: bool,
+    pub advertise_exit_node: bool,
+    pub accept_routes: bool,
+    pub ssh: bool,
+    pub tailnet_domain: Option<String>,
+}
+
+/// Parameters for adding, updating, or removing a cellular uplink via
+/// [`Controller::update_cellular`].
+#[derive(Debug, Clone)]
+pub struct CellularUpdate {
+    pub wire_id: Option<String>,
+    pub enabled: bool,
+    pub name: Option<String>,
+    pub device: Option<String>,
+    pub apn: Option<String>,
+    pub mtu: Option<u16>,
+    pub metric: Option<u32>,
+}
+
 /// Parameters for joining or updating a `wifi_sta` uplink via [`Controller::update_wifi_sta`].
 #[derive(Debug, Clone)]
 pub struct WifiStaUpdate {
@@ -58,6 +114,32 @@ pub struct WifiStaStatus {
     pub metric: Option<u32>,
 }
 
+/// Summary of a configured `cellular` uplink.
+#[derive(Debug, Clone, Serialize)]
+pub struct CellularStatus {
+    pub name: String,
+    pub device: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub apn: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mtu: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub metric: Option<u32>,
+}
+
+/// Redacted summary of the site's Tailscale configuration (omits `auth_key`).
+#[derive(Debug, Clone, Serialize)]
+pub struct TailscaleConfigSummary {
+    pub enabled: bool,
+    pub advertise_exit_node: bool,
+    pub accept_routes: bool,
+    pub ssh: bool,
+    pub has_auth_key: bool,
+    pub advertise_routes: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tailnet_domain: Option<String>,
+}
+
 /// Status of one adopted WIRE in the current intent.
 #[derive(Debug, Clone, Serialize)]
 pub struct WireStatus {
@@ -66,7 +148,11 @@ pub struct WireStatus {
     pub connected: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub board: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wan_port: Option<String>,
     pub wifi_sta: Vec<WifiStaStatus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cellular: Option<CellularStatus>,
 }
 
 /// Status of the active site and its WIREs.
@@ -74,6 +160,12 @@ pub struct WireStatus {
 pub struct SiteStatus {
     pub site_id: String,
     pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lan_cidr: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ap_ssid: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tailscale_config: Option<TailscaleConfigSummary>,
     pub wires: Vec<WireStatus>,
 }
 
@@ -279,20 +371,74 @@ impl Controller {
                             .get(&w.wire_id)
                             .map(|d| d.board.clone())
                             .filter(|b| !b.is_empty());
+                        let wan_port = if !w.wan_port.is_empty() {
+                            Some(w.wan_port.clone())
+                        } else {
+                            w.uplinks
+                                .iter()
+                                .find(|u| {
+                                    matches!(
+                                        u.kind,
+                                        intent::UplinkKind::Ethernet | intent::UplinkKind::Pppoe
+                                    )
+                                })
+                                .map(|u| u.device.clone())
+                        };
+                        let cellular = w
+                            .uplinks
+                            .iter()
+                            .find(|u| u.kind == intent::UplinkKind::Cellular)
+                            .map(|u| CellularStatus {
+                                name: u.name.clone(),
+                                device: u.device.clone(),
+                                apn: u.apn.clone(),
+                                mtu: u.mtu,
+                                metric: u.metric,
+                            });
                         WireStatus {
                             wire_id: w.wire_id.clone(),
                             name: w.name.clone(),
                             connected: connected.iter().any(|id| id == &w.wire_id),
                             board,
+                            wan_port,
                             wifi_sta,
+                            cellular,
                         }
                     })
                     .collect();
+                let lan_cidr = if !it.vlans.is_empty() {
+                    let v = it
+                        .vlans
+                        .iter()
+                        .find(|v| v.name == "lan")
+                        .unwrap_or(&it.vlans[0]);
+                    if !v.ipv4_subnet.is_empty() {
+                        Some(v.ipv4_subnet.clone())
+                    } else {
+                        Some(render::ipv4_subnet(&it.site.site_id, v.id))
+                    }
+                } else {
+                    Some(render::ipv4_subnet(&it.site.site_id, 1))
+                };
+                let ap_ssid = it.ssids.first().map(|s| s.name.clone());
+                let tailscale_config = it.tailscale.as_ref().map(|ts| TailscaleConfigSummary {
+                    enabled: true,
+                    advertise_exit_node: ts.advertise_exit_node,
+                    accept_routes: ts.accept_routes,
+                    ssh: ts.ssh,
+                    has_auth_key: ts.auth_key.as_deref().is_some_and(|k| !k.is_empty()),
+                    advertise_routes: render::tailscale_advertise_routes(&it),
+                    tailnet_domain: (!ts.tailnet_domain.is_empty())
+                        .then(|| ts.tailnet_domain.clone()),
+                });
                 (
                     Some(gen),
                     vec![SiteStatus {
                         site_id: it.site.site_id,
                         name: it.site.name,
+                        lan_cidr,
+                        ap_ssid,
+                        tailscale_config,
                         wires,
                     }],
                 )
@@ -508,6 +654,374 @@ impl Controller {
                 &format!("captive_portal {} = {}", name, enabled),
             )
             .context("propose captive_portal intent")?;
+        self.reconcile_all().await;
+        Ok(gen)
+    }
+
+    /// Initializes generation 1 from the connected WIRE's discovered hardware
+    /// and the supplied setup parameters, then reconciles all connected WIREs.
+    ///
+    /// Returns [`IntentAlreadyInitializedError`] if any generation already exists.
+    pub async fn initial_setup(&self, req: InitialSetupRequest) -> Result<i64> {
+        match self.intent.current() {
+            Ok((_, gen)) => {
+                return Err(IntentAlreadyInitializedError(format!(
+                    "intent is already initialized at generation {gen}"
+                ))
+                .into());
+            }
+            Err(err) if err.downcast_ref::<intent::NoGenerationsError>().is_some() => {}
+            Err(err) => return Err(err).context("intent current"),
+        }
+
+        let connected = self.connected_wires();
+        let wire_id = match req
+            .wire_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(id) => {
+                if !connected.iter().any(|c| c == id) {
+                    return Err(NoConnectedWireError(format!("wire {id} is not connected")).into());
+                }
+                id.to_string()
+            }
+            None => connected
+                .first()
+                .cloned()
+                .ok_or_else(|| NoConnectedWireError("no wire is connected".to_string()))?,
+        };
+
+        let pubkey = self
+            .registry
+            .approved_list()
+            .context("list approved wires")?
+            .into_iter()
+            .find(|a| a.wire_id == wire_id)
+            .map(|a| a.pubkey)
+            .ok_or_else(|| anyhow::anyhow!("wire {wire_id} is not approved in the registry"))?;
+
+        let dev = match self.device_info(Some(&wire_id)).await {
+            Ok(d) => d,
+            Err(err) if is_ubus_missing(&err) => render::Device::default(),
+            Err(err) => return Err(err).context("discover device"),
+        };
+
+        let site_name = req
+            .site_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("travel")
+            .to_string();
+        let router_name = req
+            .router_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("router")
+            .to_string();
+        let domain = req
+            .domain
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("lan")
+            .to_string();
+        let country = req
+            .country
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("US")
+            .to_ascii_uppercase();
+        let mgmt_vlan = req.mgmt_vlan.unwrap_or(4094);
+
+        let wan_port = req
+            .wan_port
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                dev.ports
+                    .iter()
+                    .find(|p| p.role == "wan")
+                    .map(|p| p.name.clone())
+            })
+            .unwrap_or_else(|| "eth0".to_string());
+
+        let (vlans, zones, ssid_vlan) = match req
+            .lan_cidr
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(cidr) => {
+                // intent::Vlan rejects VLAN 1; use VLAN 10 (or 2 if mgmt_vlan occupies 10).
+                let vlan_id = if mgmt_vlan == 10 { 2 } else { 10 };
+                (
+                    vec![intent::Vlan {
+                        id: vlan_id,
+                        name: "lan".to_string(),
+                        ipv4_subnet: cidr.to_string(),
+                        no_dhcp: false,
+                    }],
+                    vec![intent::Zone {
+                        name: "lan".to_string(),
+                        vlans: vec![vlan_id],
+                        internet: true,
+                    }],
+                    vlan_id,
+                )
+            }
+            None => (Vec::new(), Vec::new(), 0),
+        };
+
+        let ap_security = req
+            .ap_security
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("sae-mixed")
+            .to_string();
+
+        let mut uplinks = vec![intent::Uplink {
+            name: "wan".to_string(),
+            kind: intent::UplinkKind::Ethernet,
+            device: wan_port,
+            metric: Some(10),
+            ..Default::default()
+        }];
+
+        if let Some(cell_dev) = req
+            .cellular_device
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let apn = req
+                .cellular_apn
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            uplinks.push(intent::Uplink {
+                name: "usbwan".to_string(),
+                kind: intent::UplinkKind::Cellular,
+                device: cell_dev.to_string(),
+                apn,
+                mtu: req.cellular_mtu,
+                metric: Some(req.cellular_metric.unwrap_or(30)),
+                ..Default::default()
+            });
+        }
+
+        let tailscale = req.tailscale_enabled.then(|| intent::TailscaleConfig {
+            tailnet_domain: req
+                .tailscale_domain
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("")
+                .to_string(),
+            auth_key: req
+                .tailscale_auth_key
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            advertise_exit_node: req.tailscale_exit_node,
+            ssh: req.tailscale_ssh,
+            accept_routes: req.tailscale_accept_routes.unwrap_or(true),
+            peers: Vec::new(),
+        });
+
+        let it = intent::Intent {
+            site: intent::Site {
+                site_id: self.site_id.clone(),
+                name: site_name,
+                domain,
+                country,
+                mgmt_vlan,
+                ..Default::default()
+            },
+            vlans,
+            zones,
+            ssids: vec![intent::Ssid {
+                name: req.ap_ssid.trim().to_string(),
+                vlan: ssid_vlan,
+                passphrase: req.ap_passphrase,
+                security: ap_security,
+                bands: Vec::new(),
+                isolate: false,
+            }],
+            port_profiles: Vec::new(),
+            wires: vec![intent::Wire {
+                wire_id,
+                pubkey,
+                name: router_name,
+                wan_port: String::new(),
+                uplinks,
+                meshing: None,
+                ports: Default::default(),
+            }],
+            tailscale,
+        };
+
+        let gen = self
+            .intent
+            .propose(&it, "local-ui", "initial setup")
+            .context("propose initial setup intent")?;
+        self.reconcile_all().await;
+        Ok(gen)
+    }
+
+    /// Invokes `headwire.tailscale.status` over the active ubus session of the
+    /// specified (or first connected) WIRE.
+    pub async fn tailscale_status(&self, wire_id: Option<&str>) -> Result<Value> {
+        let (_ws, client) = self.wait_wire_client(wire_id).await?;
+        let reply = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            client.call("headwire.tailscale", "status", Map::new()),
+        )
+        .await
+        .context("tailscale status timed out")?
+        .context("headwire.tailscale status")?;
+        Ok(Value::Object(reply))
+    }
+
+    /// Updates site Tailscale settings in the current intent, proposes a new
+    /// generation, and reconciles all connected WIREs.
+    ///
+    /// Preserves any existing `auth_key` when `req.auth_key` is absent/empty
+    /// and `req.clear_auth_key` is `false`.
+    pub async fn update_tailscale(&self, req: TailscaleUpdate) -> Result<i64> {
+        let (mut it, _) = self
+            .intent
+            .current()
+            .context("no intent generation exists")?;
+
+        let comment = if !req.enabled {
+            it.tailscale = None;
+            "tailscale disabled"
+        } else {
+            let prev = it.tailscale.unwrap_or_default();
+            let auth_key = if req.clear_auth_key {
+                None
+            } else if let Some(key) = req
+                .auth_key
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(key.to_string())
+            } else {
+                prev.auth_key
+            };
+            let tailnet_domain = match req.tailnet_domain {
+                Some(dom) => dom.trim().to_string(),
+                None => prev.tailnet_domain,
+            };
+            it.tailscale = Some(intent::TailscaleConfig {
+                tailnet_domain,
+                auth_key,
+                advertise_exit_node: req.advertise_exit_node,
+                ssh: req.ssh,
+                accept_routes: req.accept_routes,
+                peers: prev.peers,
+            });
+            "tailscale updated"
+        };
+
+        let gen = self
+            .intent
+            .propose(&it, "local-ui", comment)
+            .context("propose tailscale intent")?;
+        self.reconcile_all().await;
+        Ok(gen)
+    }
+
+    /// Adds, updates, or removes a `cellular` uplink on the target WIRE,
+    /// proposes a new generation, and reconciles all connected WIREs.
+    pub async fn update_cellular(&self, req: CellularUpdate) -> Result<i64> {
+        let (mut it, _) = self
+            .intent
+            .current()
+            .context("no intent generation exists")?;
+        let connected = self.connected_wires();
+        let w = find_target_wire_mut(&mut it, req.wire_id.as_deref(), &connected)?;
+        ensure_uplinks(w);
+
+        let explicit_name = req.name.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let uplink_name = explicit_name.unwrap_or("usbwan").to_string();
+
+        let comment = if !req.enabled {
+            let before = w.uplinks.len();
+            w.uplinks.retain(|u| {
+                if explicit_name.is_some() {
+                    !(u.name == uplink_name && u.kind == intent::UplinkKind::Cellular)
+                } else {
+                    u.kind != intent::UplinkKind::Cellular
+                }
+            });
+            if w.uplinks.len() == before
+                && explicit_name.is_some()
+                && w.uplinks.iter().any(|u| u.name == uplink_name)
+            {
+                bail!(
+                    "wire {}: uplink {:?} is not cellular",
+                    w.wire_id,
+                    uplink_name
+                );
+            }
+            format!("cellular {} disabled", uplink_name)
+        } else {
+            let device = req
+                .device
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow::anyhow!("cellular device sysfs path is required"))?
+                .to_string();
+            let apn = req
+                .apn
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let metric = req.metric.unwrap_or(30);
+
+            if let Some(existing) = w.uplinks.iter_mut().find(|u| u.name == uplink_name) {
+                if existing.kind != intent::UplinkKind::Cellular {
+                    bail!(
+                        "wire {}: uplink {:?} already exists and is not cellular",
+                        w.wire_id,
+                        uplink_name
+                    );
+                }
+                existing.device = device;
+                existing.apn = apn;
+                existing.mtu = req.mtu;
+                existing.metric = Some(metric);
+            } else {
+                w.uplinks.push(intent::Uplink {
+                    name: uplink_name.clone(),
+                    kind: intent::UplinkKind::Cellular,
+                    device,
+                    apn,
+                    mtu: req.mtu,
+                    metric: Some(metric),
+                    ..Default::default()
+                });
+            }
+            format!("cellular {} updated", uplink_name)
+        };
+
+        let gen = self
+            .intent
+            .propose(&it, "local-ui", &comment)
+            .context("propose cellular intent")?;
         self.reconcile_all().await;
         Ok(gen)
     }
@@ -933,7 +1447,7 @@ fn create_dir_0700(dir: &std::path::Path) -> Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     use std::collections::BTreeMap;
@@ -1049,14 +1563,14 @@ mod tests {
 
     // --- In-process mock WIRE (Noise initiator + mock ubusd server) ---
 
-    struct MockWire {
+    pub(crate) struct MockWire {
         in_rx: tokio::io::DuplexStream,
         out_tx: mpsc::UnboundedSender<(u8, Vec<u8>)>,
-        close_tx: watch::Sender<bool>,
+        pub(crate) close_tx: watch::Sender<bool>,
     }
 
     impl MockWire {
-        async fn dial(
+        pub(crate) async fn dial(
             addr: SocketAddr,
             dev_key: &gateway::Keypair,
             head_pub: &[u8; 32],
@@ -1183,9 +1697,17 @@ mod tests {
             ))
         }
 
-        async fn serve_mock_ubus<F>(mut self, mut handler: F)
+        pub(crate) async fn serve_mock_ubus<F>(self, mut handler: F)
         where
             F: FnMut(&str, Option<&Map<String, Value>>) -> (Option<Map<String, Value>>, bool),
+        {
+            self.serve_mock_ubus_with_obj(move |_obj, method, args| handler(method, args))
+                .await;
+        }
+
+        pub(crate) async fn serve_mock_ubus_with_obj<F>(mut self, mut handler: F)
+        where
+            F: FnMut(&str, &str, Option<&Map<String, Value>>) -> (Option<Map<String, Value>>, bool),
         {
             const UBUS_MSG_HELLO: u8 = 0;
             const UBUS_MSG_STATUS: u8 = 1;
@@ -1201,6 +1723,7 @@ mod tests {
 
             const SAFETY_OBJ_ID: u32 = 0x1234_5678;
             const DEVICE_OBJ_ID: u32 = 0x1234_5679;
+            const TAILSCALE_OBJ_ID: u32 = 0x1234_567a;
 
             // Send HELLO.
             self.write_ubus_msg(UBUS_MSG_HELLO, 0, 1, &[]);
@@ -1226,6 +1749,12 @@ mod tests {
                             put_plain_attr_u32(&mut data, ATTR_OBJ_ID, DEVICE_OBJ_ID);
                             self.write_ubus_msg(UBUS_MSG_DATA, seq, 0, &data);
                         }
+                        if path.is_empty() || path == "headwire.tailscale" {
+                            let mut data = Vec::new();
+                            put_plain_attr_string(&mut data, ATTR_OBJ_PATH, "headwire.tailscale");
+                            put_plain_attr_u32(&mut data, ATTR_OBJ_ID, TAILSCALE_OBJ_ID);
+                            self.write_ubus_msg(UBUS_MSG_DATA, seq, 0, &data);
+                        }
                         let mut st = Vec::new();
                         put_plain_attr_u32(&mut st, ATTR_STATUS, 0);
                         self.write_ubus_msg(UBUS_MSG_STATUS, seq, 0, &st);
@@ -1236,6 +1765,11 @@ mod tests {
                             .filter(|raw| raw.len() >= 4)
                             .map(|raw| u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]))
                             .unwrap_or(SAFETY_OBJ_ID);
+                        let obj_name = match obj_id {
+                            DEVICE_OBJ_ID => "headwire.device",
+                            TAILSCALE_OBJ_ID => "headwire.tailscale",
+                            _ => "headwire.safety",
+                        };
                         let method = attrs
                             .get(&ATTR_METHOD)
                             .and_then(|raw| raw.strip_suffix(&[0]))
@@ -1245,7 +1779,7 @@ mod tests {
                             .get(&ATTR_DATA)
                             .and_then(|raw| ubus::decode_msg(raw).ok());
 
-                        let (reply, drop_conn) = handler(&method, args.as_ref());
+                        let (reply, drop_conn) = handler(obj_name, &method, args.as_ref());
                         if drop_conn {
                             self.close();
                             return;
