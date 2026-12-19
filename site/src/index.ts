@@ -522,19 +522,43 @@ async function handleFeed(
   });
 }
 
+function pickPreferSquashfs(candidates: AsuImage[]): AsuImage | null {
+  if (candidates.length === 0) return null;
+  const squashfs = candidates.find(
+    (img) => img.filesystem === "squashfs" || img.name.includes("squashfs"),
+  );
+  return squashfs ?? candidates[0];
+}
+
 function selectSysupgradeImage(images: AsuImage[]): AsuImage | null {
-  const sysupgrade = images.filter(
+  const tiers: Array<(img: AsuImage) => boolean> = [
     (img) =>
       img.type === "sysupgrade" ||
       img.type.includes("sysupgrade") ||
       img.name.includes("sysupgrade"),
-  );
-  if (sysupgrade.length === 0) return null;
+    (img) => img.type === "combined-efi" || img.name.includes("combined-efi"),
+    (img) => img.type === "combined" || img.name.includes("combined"),
+    (img) =>
+      img.type === "sdcard" ||
+      img.type.includes("sdcard") ||
+      img.name.includes("sdcard"),
+    (img) =>
+      img.type === "factory" ||
+      img.type.includes("factory") ||
+      img.name.includes("factory"),
+    (img) =>
+      img.type !== "rootfs" &&
+      img.type !== "kernel" &&
+      !img.name.endsWith("-rootfs.tar.gz") &&
+      !img.name.endsWith("-rootfs.img.gz"),
+  ];
 
-  const squashfs = sysupgrade.find(
-    (img) => img.filesystem === "squashfs" || img.name.includes("squashfs"),
-  );
-  return squashfs ?? sysupgrade[0];
+  for (const matches of tiers) {
+    const picked = pickPreferSquashfs(images.filter(matches));
+    if (picked) return picked;
+  }
+
+  return null;
 }
 
 async function sha256Hex(buf: ArrayBuffer): Promise<string> {
@@ -672,7 +696,7 @@ async function ingestAsuBuild(
 
   const img = selectSysupgradeImage(asuJson.images);
   if (!img) {
-    throw new Error(`No sysupgrade image returned by ASU for ${target}/${profile}`);
+    throw new Error(`No flashable image returned by ASU for ${target}/${profile}`);
   }
 
   if (img.name.includes("/") || img.name.includes("..") || !/^[A-Za-z0-9._-]+$/.test(img.name)) {

@@ -84,6 +84,17 @@ a {
   color: var(--fg);
 }
 
+.brand-link {
+  color: inherit;
+  text-decoration: none;
+  transition: color 120ms ease;
+}
+
+.brand-link:hover,
+.brand-link:focus-visible {
+  color: var(--accent);
+}
+
 .header-meta {
   font-size: 0.8125rem;
   color: var(--muted);
@@ -705,6 +716,11 @@ a {
 }
 
 .revert-note {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.25rem 1rem;
   margin: 0.35rem 0 0;
   font-size: 0.8125rem;
   color: var(--muted);
@@ -713,6 +729,11 @@ a {
 .revert-note strong {
   color: var(--fg);
   font-weight: 500;
+}
+
+.license-link {
+  font-size: 0.75rem;
+  white-space: nowrap;
 }
 
 /* Responsive */

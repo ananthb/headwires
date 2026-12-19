@@ -2,6 +2,7 @@
 name = "headwire-proto"
 version = "0.1.0"
 edition = "2021"
+license.workspace = true
 description = "Shared Headwires protocol primitives: identity, Noise framing, and pure-Rust ubus wire protocol"
 
 [dependencies]

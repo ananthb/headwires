@@ -6,6 +6,9 @@ members = [
     "feed/headwire",
 ]
 
+[workspace.package]
+license = "GPL-2.0-only"
+
 [profile.release-device]
 inherits = "release"
 opt-level = "z"

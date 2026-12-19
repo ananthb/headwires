@@ -500,6 +500,27 @@ clearSelectionState model =
     }
 
 
+resetHomeState : Model -> Model
+resetHomeState model =
+    { model
+        | query = ""
+        , archFilter = Nothing
+        , features = Set.empty
+        , visibleCount = pageSize
+    }
+        |> clearSelectionState
+
+
+isHomeParams : UrlParams -> Bool
+isHomeParams parsed =
+    parsed.deviceKey
+        == Nothing
+        && String.isEmpty parsed.query
+        && parsed.archFilter
+        == Nothing
+        && Set.isEmpty parsed.features
+
+
 selectDeviceState : Device -> Model -> Model
 selectDeviceState device model =
     { model
@@ -873,6 +894,9 @@ update msg model =
                     if isExternalPath url.path then
                         ( model, Nav.load (Url.toString url) )
 
+                    else if url.path == "/" && url.query == Nothing && toUrl model == "/" then
+                        ( resetHomeState model, resetListScrollCmd )
+
                     else
                         ( model, Nav.pushUrl model.key (Url.toString url) )
 
@@ -895,6 +919,9 @@ update msg model =
             in
             if not filterChanged && not deviceChanged && not featuresChanged then
                 ( model, Cmd.none )
+
+            else if isHomeParams parsed && (filterChanged || deviceChanged) then
+                ( resetHomeState model, resetListScrollCmd )
 
             else
                 let
@@ -1424,7 +1451,8 @@ viewHeader catalogState =
                     "OpenWrt 25.12.6"
     in
     header [ class "header" ]
-        [ h1 [ class "wordmark" ] [ text "Headwires" ]
+        [ h1 [ class "wordmark" ]
+            [ a [ href "/", class "brand-link" ] [ text "Headwires" ] ]
         , span [ class "header-meta mono" ] [ text metaText ]
         ]
 
@@ -1956,8 +1984,17 @@ viewInstructions model =
             , text ")"
             ]
         , p [ class "revert-note" ]
-            [ text "To revert to stock OpenWrt, download the upstream image from the device's "
-            , strong [] [ text "Stock OpenWrt ↗" ]
-            , text " link."
+            [ span []
+                [ text "To revert to stock OpenWrt, download the upstream image from the device's "
+                , strong [] [ text "Stock OpenWrt ↗" ]
+                , text " link."
+                ]
+            , a
+                [ class "text-link muted-link mono license-link"
+                , href "https://github.com/ananthb/headwires/blob/main/LICENSE"
+                , target "_blank"
+                , rel "noopener noreferrer"
+                ]
+                [ text "GPL-2.0-only" ]
             ]
         ]
