@@ -10,6 +10,7 @@
 //! immediately.
 
 mod agent;
+mod device;
 mod safety;
 mod tailscale;
 mod upgrade;
@@ -24,6 +25,7 @@ use std::time::{Duration, Instant};
 use headwire_proto::ubus::{Incoming, UbusConn};
 
 use crate::agent::AgentOpts;
+use crate::device::DEVICE_METHODS;
 use crate::safety::{
     arm_stable, boot_sequence, bootcount_clear, store_init, Paths, SafetyState, SAFETY_METHODS,
 };
@@ -138,6 +140,7 @@ struct RegisteredConn {
     upgrade_id: u32,
     wifi_id: u32,
     tailscale_id: u32,
+    device_id: u32,
 }
 
 fn connect_and_register(sock_path: &std::path::Path) -> anyhow::Result<RegisteredConn> {
@@ -146,12 +149,14 @@ fn connect_and_register(sock_path: &std::path::Path) -> anyhow::Result<Registere
     let upgrade_id = conn.add_object("headwire.upgrade", UPGRADE_METHODS)?;
     let wifi_id = conn.add_object("headwire.wifi", WIFI_METHODS)?;
     let tailscale_id = conn.add_object("headwire.tailscale", TAILSCALE_METHODS)?;
+    let device_id = conn.add_object("headwire.device", DEVICE_METHODS)?;
     Ok(RegisteredConn {
         conn,
         safety_id,
         upgrade_id,
         wifi_id,
         tailscale_id,
+        device_id,
     })
 }
 
@@ -330,6 +335,8 @@ fn main() -> ExitCode {
                             wifi::handle_invoke(&mut r.conn, &req)
                         } else if req.obj_id == r.tailscale_id {
                             tailscale::handle_invoke(&state.paths, &mut r.conn, &req)
+                        } else if req.obj_id == r.device_id {
+                            device::handle_invoke(&state.paths, &mut r.conn, &req)
                         } else {
                             Ok(())
                         };
@@ -359,6 +366,7 @@ fn main() -> ExitCode {
     }
 
     if let Some(mut r) = reg {
+        let _ = r.conn.remove_object(r.device_id);
         let _ = r.conn.remove_object(r.tailscale_id);
         let _ = r.conn.remove_object(r.wifi_id);
         let _ = r.conn.remove_object(r.upgrade_id);

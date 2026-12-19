@@ -29,6 +29,13 @@ where
     Ok(opt.unwrap_or_default())
 }
 
+/// Port is one physical Ethernet port learned from board info at adoption.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Port {
+    pub name: String,
+    pub role: String,
+}
+
 /// Radio is one physical radio on the device, learned from board info at
 /// adoption, never from intent — hardware is observed, not declared.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -41,6 +48,10 @@ pub struct Radio {
 /// Device is what adoption learned about the hardware.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Device {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub board: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub ports: Vec<Port>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub radios: Vec<Radio>,
 }
@@ -93,14 +104,27 @@ struct Scope {
     ports: bool,
 }
 
+fn is_gateway(w: &Wire) -> bool {
+    !w.uplinks.is_empty() || !w.wan_port.is_empty()
+}
+
+/// Returns true when `w` is the sole WIRE and gateway in a single-router site,
+/// so its WAN interfaces, gateway firewall, and DHCP/RA activate directly via
+/// `headwire-apply` without waiting for `headwire-fabric` election (§5.9).
+pub fn is_sole_gateway(it: &Intent, w: &Wire) -> bool {
+    is_gateway(w) && it.wires.len() == 1 && it.wires.iter().filter(|x| is_gateway(x)).count() == 1
+}
+
 /// Produces the tarball contents for one WIRE: `config/*` applied wholesale to
-/// `/etc/config`, `gateway/*` pre-staged for promotion (§5.9),
+/// `/etc/config`, `gateway/*` pre-staged for promotion (§5.9) — plus
+/// `gateway/active` when `w` is the sole gateway in a single-WIRE site —
 /// `bootstrap/config/*` as the WIRE's last-resort fallback (§6.4), and
 /// `manifest.json`. Deterministic byte-for-byte.
 pub fn render(it: &Intent, w: &Wire, dev: &Device, gen: i64) -> Result<BTreeMap<String, Vec<u8>>> {
     it.validate()
         .context("refusing to render an invalid intent")?;
     let mgmt = mgmt_addr(&it.site.site_id, it.site.mgmt_vlan, &w.wire_id)?;
+    let sole_gateway = is_sole_gateway(it, w);
 
     let full = Scope {
         vlans: effective_vlans(it),
@@ -117,7 +141,7 @@ pub fn render(it: &Intent, w: &Wire, dev: &Device, gen: i64) -> Result<BTreeMap<
     files.insert("config/system".to_string(), render_system(it, w));
     files.insert(
         "config/network".to_string(),
-        render_network(it, w, mgmt, &full),
+        render_network(it, w, mgmt, &full, sole_gateway),
     );
     files.insert(
         "config/wireless".to_string(),
@@ -137,6 +161,9 @@ pub fn render(it: &Intent, w: &Wire, dev: &Device, gen: i64) -> Result<BTreeMap<
         "gateway/firewall".to_string(),
         render_firewall(it, w, &full, true),
     );
+    if sole_gateway {
+        files.insert("gateway/active".to_string(), b"1\n".to_vec());
+    }
     if w.uplinks.len() > 1 {
         files.insert("gateway/mwan3".to_string(), render_mwan3(it, w));
     }
@@ -160,7 +187,7 @@ pub fn render(it: &Intent, w: &Wire, dev: &Device, gen: i64) -> Result<BTreeMap<
     files.insert("bootstrap/config/system".to_string(), render_system(it, w));
     files.insert(
         "bootstrap/config/network".to_string(),
-        render_network(it, w, mgmt, &boot),
+        render_network(it, w, mgmt, &boot, false),
     );
     files.insert(
         "bootstrap/config/wireless".to_string(),
@@ -324,7 +351,7 @@ fn uplink_v6_name(u: &Uplink) -> String {
     }
 }
 
-fn render_network(it: &Intent, w: &Wire, mgmt: Ipv6Addr, s: &Scope) -> Vec<u8> {
+fn render_network(it: &Intent, w: &Wire, mgmt: Ipv6Addr, s: &Scope, sole_gateway: bool) -> Vec<u8> {
     let mut f = UciFile::new();
 
     f.section("interface", "loopback");
@@ -369,14 +396,18 @@ fn render_network(it: &Intent, w: &Wire, mgmt: Ipv6Addr, s: &Scope) -> Vec<u8> {
         f.section("interface", "wan");
         f.option("device", &w.wan_port);
         f.option("proto", "dhcp");
-        f.option_bool("auto", false);
+        if !sole_gateway {
+            f.option_bool("auto", false);
+        }
 
         f.section("interface", "wan6");
         f.option("device", &w.wan_port);
         f.option("proto", "dhcpv6");
         f.option("reqaddress", "try");
         f.option("reqprefix", "auto");
-        f.option_bool("auto", false);
+        if !sole_gateway {
+            f.option_bool("auto", false);
+        }
     } else if !w.uplinks.is_empty() {
         for (idx, u) in w.uplinks.iter().enumerate() {
             let metric = uplink_metric(u, idx).to_string();
@@ -389,7 +420,9 @@ fn render_network(it: &Intent, w: &Wire, mgmt: Ipv6Addr, s: &Scope) -> Vec<u8> {
                     if let Some(mtu) = u.mtu {
                         f.option("mtu", &mtu.to_string());
                     }
-                    f.option_bool("auto", false);
+                    if !sole_gateway {
+                        f.option_bool("auto", false);
+                    }
 
                     f.section("interface", &uplink_v6_name(u));
                     f.option("device", &u.device);
@@ -397,7 +430,9 @@ fn render_network(it: &Intent, w: &Wire, mgmt: Ipv6Addr, s: &Scope) -> Vec<u8> {
                     f.option("reqaddress", "try");
                     f.option("reqprefix", "auto");
                     f.option("metric", &metric);
-                    f.option_bool("auto", false);
+                    if !sole_gateway {
+                        f.option_bool("auto", false);
+                    }
                 }
                 UplinkKind::Pppoe => {
                     f.section("interface", &u.name);
@@ -409,7 +444,9 @@ fn render_network(it: &Intent, w: &Wire, mgmt: Ipv6Addr, s: &Scope) -> Vec<u8> {
                     if let Some(mtu) = u.mtu {
                         f.option("mtu", &mtu.to_string());
                     }
-                    f.option_bool("auto", false);
+                    if !sole_gateway {
+                        f.option_bool("auto", false);
+                    }
 
                     f.section("interface", &uplink_v6_name(u));
                     f.option("device", &format!("@{}", u.name));
@@ -417,7 +454,9 @@ fn render_network(it: &Intent, w: &Wire, mgmt: Ipv6Addr, s: &Scope) -> Vec<u8> {
                     f.option("reqaddress", "try");
                     f.option("reqprefix", "56");
                     f.option("metric", &metric);
-                    f.option_bool("auto", false);
+                    if !sole_gateway {
+                        f.option_bool("auto", false);
+                    }
                 }
                 UplinkKind::WifiSta => {
                     f.section("interface", &u.name);
@@ -426,7 +465,9 @@ fn render_network(it: &Intent, w: &Wire, mgmt: Ipv6Addr, s: &Scope) -> Vec<u8> {
                     if let Some(mtu) = u.mtu {
                         f.option("mtu", &mtu.to_string());
                     }
-                    f.option_bool("auto", false);
+                    if !sole_gateway {
+                        f.option_bool("auto", false);
+                    }
 
                     f.section("interface", &uplink_v6_name(u));
                     f.option("device", &format!("@{}", u.name));
@@ -434,7 +475,9 @@ fn render_network(it: &Intent, w: &Wire, mgmt: Ipv6Addr, s: &Scope) -> Vec<u8> {
                     f.option("reqaddress", "try");
                     f.option("reqprefix", "auto");
                     f.option("metric", &metric);
-                    f.option_bool("auto", false);
+                    if !sole_gateway {
+                        f.option_bool("auto", false);
+                    }
                 }
                 UplinkKind::Cellular => {
                     f.section("interface", &u.name);
@@ -446,7 +489,9 @@ fn render_network(it: &Intent, w: &Wire, mgmt: Ipv6Addr, s: &Scope) -> Vec<u8> {
                     f.option("iptype", "ipv4v6");
                     f.option("mtu", &u.mtu.unwrap_or(1280).to_string());
                     f.option("metric", &metric);
-                    f.option_bool("auto", false);
+                    if !sole_gateway {
+                        f.option_bool("auto", false);
+                    }
                 }
             }
         }
@@ -1203,6 +1248,8 @@ mod tests {
 
     fn test_device() -> Device {
         Device {
+            board: String::new(),
+            ports: Vec::new(),
             radios: vec![
                 Radio {
                     name: "radio0".to_string(),
@@ -1274,8 +1321,21 @@ mod tests {
             "br-fabric is not VLAN-filtering"
         );
         assert!(
-            network.contains("option auto '0'"),
-            "wan interface is not rendered down"
+            !network.contains("option auto '0'"),
+            "sole gateway wan interface should not be rendered down (§5.9)"
+        );
+        assert_eq!(
+            as_str(&files, "gateway/active"),
+            "1\n",
+            "sole gateway must emit gateway/active (§5.9)"
+        );
+        assert!(
+            as_str(&files, "manifest.json").contains(r#""gateway/active""#),
+            "manifest does not hash gateway/active"
+        );
+        assert!(
+            as_str(&files, "bootstrap/config/network").contains("option auto '0'"),
+            "bootstrap wan interface should remain rendered down"
         );
 
         let wireless = as_str(&files, "config/wireless");
@@ -1982,5 +2042,68 @@ mod tests {
             .unwrap();
         assert!(cell_custom.contains("option apn 'internet.carrier.example'"));
         assert!(cell_custom.contains("option mtu '1420'"));
+    }
+
+    #[test]
+    fn test_sole_gateway_and_multi_wire_sites() {
+        // Single-wire site with uplinks (no wan_port) is a sole gateway.
+        let mut single_uplink = test_intent();
+        single_uplink.wires[0].wan_port.clear();
+        single_uplink.wires[0].uplinks = vec![Uplink {
+            name: "wan".to_string(),
+            kind: UplinkKind::Ethernet,
+            device: "eth0".to_string(),
+            ..Default::default()
+        }];
+        assert!(is_sole_gateway(&single_uplink, &single_uplink.wires[0]));
+        let files = render(&single_uplink, &single_uplink.wires[0], &test_device(), 1).unwrap();
+        assert_eq!(as_str(&files, "gateway/active"), "1\n");
+        assert!(!as_str(&files, "config/network").contains("option auto '0'"));
+        assert!(as_str(&files, "bootstrap/config/network").contains("option auto '0'"));
+
+        // Single-wire AP without WAN or uplinks is not a gateway.
+        let mut ap_only = test_intent();
+        ap_only.wires[0].wan_port.clear();
+        assert!(!is_sole_gateway(&ap_only, &ap_only.wires[0]));
+        let ap_files = render(&ap_only, &ap_only.wires[0], &test_device(), 1).unwrap();
+        assert!(!ap_files.contains_key("gateway/active"));
+
+        // Multi-wire site with two gateways keeps option auto '0' and omits gateway/active.
+        let mut multi_gw = test_intent();
+        multi_gw.wires.push(Wire {
+            wire_id: "b1b2c3d4e5f6".to_string(),
+            pubkey: "k2".to_string(),
+            name: "backup-gw".to_string(),
+            wan_port: "eth0".to_string(),
+            ..Default::default()
+        });
+        assert!(!is_sole_gateway(&multi_gw, &multi_gw.wires[0]));
+        let mgw_files = render(&multi_gw, &multi_gw.wires[0], &test_device(), 1).unwrap();
+        assert!(!mgw_files.contains_key("gateway/active"));
+        assert!(as_str(&mgw_files, "config/network").contains("option auto '0'"));
+
+        // Multi-wire site with 1 gateway + 1 AP still uses fabric promotion.
+        let mut gw_plus_ap = test_intent();
+        gw_plus_ap.wires.push(Wire {
+            wire_id: "c1c2c3d4e5f6".to_string(),
+            pubkey: "k3".to_string(),
+            name: "ap-living".to_string(),
+            ..Default::default()
+        });
+        assert!(!is_sole_gateway(&gw_plus_ap, &gw_plus_ap.wires[0]));
+        let mixed_files = render(&gw_plus_ap, &gw_plus_ap.wires[0], &test_device(), 1).unwrap();
+        assert!(!mixed_files.contains_key("gateway/active"));
+        assert!(as_str(&mixed_files, "config/network").contains("option auto '0'"));
+    }
+
+    #[test]
+    fn test_device_legacy_json_compatibility() {
+        let dev: Device = serde_json::from_str(
+            r#"{"radios":[{"name":"radio0","path":"platform/soc/wmac","band":"2g"}]}"#,
+        )
+        .unwrap();
+        assert!(dev.board.is_empty());
+        assert!(dev.ports.is_empty());
+        assert_eq!(dev.radios.len(), 1);
     }
 }

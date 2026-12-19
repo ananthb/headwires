@@ -31,6 +31,9 @@ pub struct Paths {
     pub reboot_bin: PathBuf,
     pub sysupgrade_bin: PathBuf,
     pub board_name: PathBuf,
+    pub board_json: PathBuf,
+    pub wireless_config: PathBuf,
+    pub ieee80211_dir: PathBuf,
     pub tar_bin: PathBuf,
     pub tailscale_bin: PathBuf,
     pub ip_bin: PathBuf,
@@ -67,6 +70,9 @@ impl Paths {
             reboot_bin: join("/sbin/reboot"),
             sysupgrade_bin: join("/sbin/sysupgrade"),
             board_name: join("/tmp/sysinfo/board_name"),
+            board_json: join("/etc/board.json"),
+            wireless_config: join("/etc/config/wireless"),
+            ieee80211_dir: join("/sys/class/ieee80211"),
             tar_bin: join("/bin/tar"),
             tailscale_bin: if p.is_empty() {
                 PathBuf::from("tailscale")

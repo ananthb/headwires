@@ -64,6 +64,8 @@ pub struct WireStatus {
     pub wire_id: String,
     pub name: String,
     pub connected: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub board: Option<String>,
     pub wifi_sta: Vec<WifiStaStatus>,
 }
 
@@ -118,6 +120,7 @@ struct ControllerInner {
     intent: Arc<intent::Store>,
     device: Option<render::Device>,
     device_for: Option<DeviceLookup>,
+    discovered_devices: StdMutex<HashMap<String, render::Device>>,
     disable_discovery: bool,
 
     sessions: StdMutex<SessionTables>,
@@ -131,16 +134,24 @@ struct SessionTables {
 }
 
 impl ControllerInner {
-    fn device_for_wire(&self, wire_id: &str) -> render::Device {
+    fn static_device_for_wire(&self, wire_id: &str) -> Option<render::Device> {
         if let Some(ref f) = self.device_for {
             if let Some(dev) = f(wire_id) {
-                return dev;
+                return Some(dev);
             }
         }
-        if let Some(ref dev) = self.device {
-            return dev.clone();
+        self.device.clone()
+    }
+
+    fn cached_device_for_wire(&self, wire_id: &str) -> Option<render::Device> {
+        if let Some(dev) = self.static_device_for_wire(wire_id) {
+            return Some(dev);
         }
-        render::Device::default()
+        self.discovered_devices
+            .lock()
+            .unwrap()
+            .get(wire_id)
+            .cloned()
     }
 }
 
@@ -186,6 +197,7 @@ impl Controller {
             intent: Arc::clone(&store),
             device: cfg.device,
             device_for: cfg.device_for,
+            discovered_devices: StdMutex::new(HashMap::new()),
             disable_discovery: cfg.disable_discovery,
             sessions: StdMutex::new(SessionTables::default()),
         });
@@ -241,6 +253,7 @@ impl Controller {
     /// Returns the current controller status snapshot for the local HTTP API.
     pub fn status_snapshot(&self) -> Result<StatusSnapshot> {
         let connected = self.connected_wires();
+        let discovered = self.inner.discovered_devices.lock().unwrap();
         let (generation, sites) = match self.intent.current() {
             Ok((it, gen)) => {
                 let wires = it
@@ -262,10 +275,15 @@ impl Controller {
                                 metric: u.metric,
                             })
                             .collect();
+                        let board = discovered
+                            .get(&w.wire_id)
+                            .map(|d| d.board.clone())
+                            .filter(|b| !b.is_empty());
                         WireStatus {
                             wire_id: w.wire_id.clone(),
                             name: w.name.clone(),
                             connected: connected.iter().any(|id| id == &w.wire_id),
+                            board,
                             wifi_sta,
                         }
                     })
@@ -293,9 +311,10 @@ impl Controller {
         })
     }
 
-    /// Invokes `headwire.wifi.scan` over the active ubus session of the
-    /// specified (or first connected) WIRE.
-    pub async fn scan_wifi(&self, wire_id: Option<&str>, device: Option<&str>) -> Result<Value> {
+    async fn wait_wire_client(
+        &self,
+        wire_id: Option<&str>,
+    ) -> Result<(Arc<WireSession>, Arc<ubus::Client>)> {
         let ws = {
             let tables = self.inner.sessions.lock().unwrap();
             match wire_id.filter(|s| !s.is_empty()) {
@@ -337,6 +356,27 @@ impl Controller {
                 }
             }
         };
+
+        Ok((ws, client))
+    }
+
+    /// Returns hardware info for the specified (or first connected) WIRE,
+    /// checking static configuration and the discovery cache before calling
+    /// `headwire.device.info` over ubus.
+    pub async fn device_info(&self, wire_id: Option<&str>) -> Result<render::Device> {
+        if let Some(id) = wire_id.filter(|s| !s.is_empty()) {
+            if let Some(dev) = self.inner.cached_device_for_wire(id) {
+                return Ok(dev);
+            }
+        }
+        let (ws, client) = self.wait_wire_client(wire_id).await?;
+        discover_device(&self.inner, &ws.wire_id, &client).await
+    }
+
+    /// Invokes `headwire.wifi.scan` over the active ubus session of the
+    /// specified (or first connected) WIRE.
+    pub async fn scan_wifi(&self, wire_id: Option<&str>, device: Option<&str>) -> Result<Value> {
+        let (_ws, client) = self.wait_wire_client(wire_id).await?;
 
         let mut args = Map::new();
         if let Some(dev) = device.filter(|s| !s.is_empty()) {
@@ -656,6 +696,44 @@ fn cleanup_session(inner: &ControllerInner, ws: &Arc<WireSession>) {
     }
 }
 
+async fn discover_device(
+    inner: &ControllerInner,
+    wire_id: &str,
+    client: &ubus::Client,
+) -> Result<render::Device> {
+    if let Some(dev) = inner.cached_device_for_wire(wire_id) {
+        return Ok(dev);
+    }
+
+    let reply = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        client.call("headwire.device", "info", Map::new()),
+    )
+    .await
+    .context("headwire.device.info timed out")?
+    .context("headwire.device info")?;
+
+    let dev: render::Device =
+        serde_json::from_value(Value::Object(reply)).context("decode headwire.device info")?;
+    inner
+        .discovered_devices
+        .lock()
+        .unwrap()
+        .insert(wire_id.to_string(), dev.clone());
+    Ok(dev)
+}
+
+fn is_ubus_missing(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause.downcast_ref::<ubus::StatusError>().is_some_and(|st| {
+            matches!(
+                st.code,
+                ubus::STATUS_NOT_FOUND | ubus::STATUS_METHOD_NOT_FOUND
+            )
+        })
+    })
+}
+
 async fn reconcile(inner: &ControllerInner, ws: &WireSession, client: &ubus::Client) -> Result<()> {
     let _guard = ws.reconcile_mu.lock().await;
 
@@ -701,8 +779,31 @@ async fn reconcile(inner: &ControllerInner, ws: &WireSession, client: &ubus::Cli
         return Ok(());
     }
 
-    // 5. Render config set, pack tarball, and push via headwire.safety apply.
-    let dev = inner.device_for_wire(&ws.wire_id);
+    // 5. Discover hardware if unconfigured, render config set, pack tarball,
+    // and push via headwire.safety apply.
+    let dev = match discover_device(inner, &ws.wire_id, client).await {
+        Ok(d) => d,
+        Err(err) => {
+            if is_ubus_missing(&err) {
+                warn!(
+                    wire_id = %ws.wire_id,
+                    %err,
+                    "headwire.device.info unavailable; falling back to empty device info"
+                );
+                render::Device::default()
+            } else if is_session_drop(&ws.session, &err) {
+                info!(
+                    wire_id = %ws.wire_id,
+                    generation = gen,
+                    %err,
+                    "session dropped during device discovery; will retry on reconnect"
+                );
+                return Ok(());
+            } else {
+                return Err(err).context("discover device");
+            }
+        }
+    };
     let files = render::render(&it, w, &dev, gen)
         .with_context(|| format!("render wire {} gen {}", ws.wire_id, gen))?;
     let tgz = pack_tarball(&files).context("pack tarball")?;
@@ -1099,6 +1200,7 @@ mod tests {
             const ATTR_DATA: u8 = 7;
 
             const SAFETY_OBJ_ID: u32 = 0x1234_5678;
+            const DEVICE_OBJ_ID: u32 = 0x1234_5679;
 
             // Send HELLO.
             self.write_ubus_msg(UBUS_MSG_HELLO, 0, 1, &[]);
@@ -1118,11 +1220,22 @@ mod tests {
                             put_plain_attr_u32(&mut data, ATTR_OBJ_ID, SAFETY_OBJ_ID);
                             self.write_ubus_msg(UBUS_MSG_DATA, seq, 0, &data);
                         }
+                        if path.is_empty() || path == "headwire.device" {
+                            let mut data = Vec::new();
+                            put_plain_attr_string(&mut data, ATTR_OBJ_PATH, "headwire.device");
+                            put_plain_attr_u32(&mut data, ATTR_OBJ_ID, DEVICE_OBJ_ID);
+                            self.write_ubus_msg(UBUS_MSG_DATA, seq, 0, &data);
+                        }
                         let mut st = Vec::new();
                         put_plain_attr_u32(&mut st, ATTR_STATUS, 0);
                         self.write_ubus_msg(UBUS_MSG_STATUS, seq, 0, &st);
                     }
                     UBUS_MSG_INVOKE => {
+                        let obj_id = attrs
+                            .get(&ATTR_OBJ_ID)
+                            .filter(|raw| raw.len() >= 4)
+                            .map(|raw| u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]))
+                            .unwrap_or(SAFETY_OBJ_ID);
                         let method = attrs
                             .get(&ATTR_METHOD)
                             .and_then(|raw| raw.strip_suffix(&[0]))
@@ -1141,12 +1254,12 @@ mod tests {
                             if let Ok(enc) = ubus::encode_msg(&reply_map) {
                                 let mut resp = Vec::new();
                                 put_plain_attr(&mut resp, ATTR_DATA, &enc);
-                                self.write_ubus_msg(UBUS_MSG_DATA, seq, SAFETY_OBJ_ID, &resp);
+                                self.write_ubus_msg(UBUS_MSG_DATA, seq, obj_id, &resp);
                             }
                         }
                         let mut st = Vec::new();
                         put_plain_attr_u32(&mut st, ATTR_STATUS, 0);
-                        self.write_ubus_msg(UBUS_MSG_STATUS, seq, SAFETY_OBJ_ID, &st);
+                        self.write_ubus_msg(UBUS_MSG_STATUS, seq, obj_id, &st);
                     }
                     _ => {}
                 }
@@ -1226,6 +1339,20 @@ mod tests {
         bail!("manifest.json not found in tarball");
     }
 
+    fn read_file_from_tarball(tgz: &[u8], target: &str) -> Result<String> {
+        let gz = GzDecoder::new(tgz);
+        let mut ar = tar::Archive::new(gz);
+        for entry in ar.entries()? {
+            let mut entry = entry?;
+            if entry.path()?.to_string_lossy() == target {
+                let mut raw = String::new();
+                entry.read_to_string(&mut raw)?;
+                return Ok(raw);
+            }
+        }
+        bail!("{target} not found in tarball");
+    }
+
     #[tokio::test]
     async fn test_controller_initial_push_and_reconcile_all() {
         const SITE_ID: &str = "test-site";
@@ -1235,6 +1362,8 @@ mod tests {
             state_dir: state_dir.path().to_path_buf(),
             site_id: SITE_ID.to_string(),
             device: Some(render::Device {
+                board: String::new(),
+                ports: Vec::new(),
                 radios: vec![render::Radio {
                     name: "radio0".to_string(),
                     path: "platform/soc/wmac".to_string(),
@@ -1396,6 +1525,13 @@ mod tests {
                     m.insert("confirm_pending".to_string(), json!(false));
                     (Some(m), false)
                 }
+                "info" => {
+                    let mut m = Map::new();
+                    m.insert("board".to_string(), json!("mock-board"));
+                    m.insert("ports".to_string(), json!([]));
+                    m.insert("radios".to_string(), json!([]));
+                    (Some(m), false)
+                }
                 "apply" => {
                     if let Some(tx) = apply_dropped_tx.take() {
                         let _ = tx.send(());
@@ -1461,6 +1597,149 @@ mod tests {
         assert_eq!(got_calls, vec!["status", "confirm", "status"]);
 
         let _ = mw2_close.send(true);
+        let _ = shutdown_tx.send(true);
+        ctrl.close();
+    }
+
+    #[tokio::test]
+    async fn test_controller_auto_discovers_and_caches_device_info() {
+        const SITE_ID: &str = "discover-site";
+        let state_dir = TempDir::new().unwrap();
+
+        let ctrl = Controller::open(Config {
+            state_dir: state_dir.path().to_path_buf(),
+            site_id: SITE_ID.to_string(),
+            device: None,
+            device_for: None,
+            disable_discovery: true,
+        })
+        .expect("Controller::open");
+
+        let dev_key = gateway::generate_keypair();
+        let p = ctrl
+            .registry
+            .report_pending(&dev_key.public, "aabbccddeeff", "lan1")
+            .unwrap()
+            .unwrap();
+        ctrl.registry.approve(&p.wire_id, "tester").unwrap();
+
+        let mut it = sample_intent(SITE_ID, &p.wire_id, &hex::encode(dev_key.public));
+        let gen1 = ctrl.intent.propose(&it, "tester", "initial").unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let gw = Arc::clone(&ctrl.gateway);
+        tokio::spawn(async move {
+            let _ = gw.serve(listener, shutdown_rx).await;
+        });
+
+        let info_calls = Arc::new(StdMutex::new(0usize));
+        let applied_tarball = Arc::new(StdMutex::new(Vec::<u8>::new()));
+        let (confirmed_tx, mut confirmed_rx) = mpsc::channel::<i64>(4);
+
+        let mw = MockWire::dial(addr, &dev_key, &ctrl.static_key.public, SITE_ID).await;
+        let mw_close = mw.close_tx.clone();
+
+        let info_calls_cb = Arc::clone(&info_calls);
+        let tgz_cb = Arc::clone(&applied_tarball);
+        let mut running_gen = 0i64;
+        let mut confirm_pending = false;
+
+        tokio::spawn(async move {
+            mw.serve_mock_ubus(move |method, args| match method {
+                "info" => {
+                    *info_calls_cb.lock().unwrap() += 1;
+                    let mut m = Map::new();
+                    m.insert("board".to_string(), json!("glinet,gl-mt3000"));
+                    m.insert(
+                        "ports".to_string(),
+                        json!([
+                            {"name": "eth0", "role": "wan"},
+                            {"name": "lan1", "role": "lan"}
+                        ]),
+                    );
+                    m.insert(
+                        "radios".to_string(),
+                        json!([
+                            {"name": "radio0", "path": "platform/soc/18000000.wifi", "band": "2g"},
+                            {"name": "radio1", "path": "platform/soc/18000000.wifi+1", "band": "5g"}
+                        ]),
+                    );
+                    (Some(m), false)
+                }
+                "status" => {
+                    let mut m = Map::new();
+                    m.insert("generation".to_string(), json!(running_gen));
+                    m.insert("confirm_pending".to_string(), json!(confirm_pending));
+                    (Some(m), false)
+                }
+                "apply" => {
+                    if let Some(b64) = args
+                        .and_then(|a| a.get("tarball_b64"))
+                        .and_then(|v| v.as_str())
+                    {
+                        if let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(b64) {
+                            if let Ok(m) = read_manifest_from_tarball(&raw) {
+                                running_gen = m.generation;
+                            }
+                            *tgz_cb.lock().unwrap() = raw;
+                        }
+                    }
+                    confirm_pending = true;
+                    let mut m = Map::new();
+                    m.insert("ok".to_string(), json!(true));
+                    (Some(m), false)
+                }
+                "confirm" => {
+                    confirm_pending = false;
+                    let _ = confirmed_tx.try_send(running_gen);
+                    let mut m = Map::new();
+                    m.insert("ok".to_string(), json!(true));
+                    (Some(m), false)
+                }
+                _ => (None, false),
+            })
+            .await;
+        });
+
+        let g1 = tokio::time::timeout(Duration::from_secs(5), confirmed_rx.recv())
+            .await
+            .expect("timed out waiting for gen1 confirm")
+            .expect("channel closed");
+        assert_eq!(g1, gen1);
+        assert_eq!(*info_calls.lock().unwrap(), 1);
+
+        let tgz = applied_tarball.lock().unwrap().clone();
+        let wireless = read_file_from_tarball(&tgz, "config/wireless").unwrap();
+        assert!(wireless.contains("config wifi-device 'radio0'"));
+        assert!(wireless.contains("config wifi-device 'radio1'"));
+        assert!(wireless.contains("option path 'platform/soc/18000000.wifi+1'"));
+
+        let snap = ctrl.status_snapshot().unwrap();
+        assert_eq!(
+            snap.sites[0].wires[0].board.as_deref(),
+            Some("glinet,gl-mt3000")
+        );
+
+        let cached = ctrl.device_info(Some(&p.wire_id)).await.unwrap();
+        assert_eq!(cached.board, "glinet,gl-mt3000");
+        assert_eq!(cached.ports.len(), 2);
+        assert_eq!(cached.radios.len(), 2);
+        assert_eq!(*info_calls.lock().unwrap(), 1);
+
+        // Second reconcile reuses cached device info without re-querying ubus.
+        it.wires[0].name = "ap-1-v2".to_string();
+        let gen2 = ctrl.intent.propose(&it, "tester", "rename").unwrap();
+        ctrl.reconcile_all().await;
+        let g2 = tokio::time::timeout(Duration::from_secs(5), confirmed_rx.recv())
+            .await
+            .expect("timed out waiting for gen2 confirm")
+            .expect("channel closed");
+        assert_eq!(g2, gen2);
+        assert_eq!(*info_calls.lock().unwrap(), 1);
+
+        let _ = mw_close.send(true);
         let _ = shutdown_tx.send(true);
         ctrl.close();
     }

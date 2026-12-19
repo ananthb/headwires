@@ -52,6 +52,17 @@ if [ -d "$RUNNING/gateway" ]; then
 		}
 	done
 
+	if [ -f "$RUNNING/gateway/active" ]; then
+		for gw_uci in firewall dhcp; do
+			if [ -f "$RUNNING/gateway/$gw_uci" ]; then
+				cp "$RUNNING/gateway/$gw_uci" "$TARGET/$gw_uci" || {
+					echo "headwire-apply: copy of $RUNNING/gateway/$gw_uci failed" >&2
+					exit 1
+				}
+			fi
+		done
+	fi
+
 	for gw_uci in mwan3 sqm https-dns-proxy; do
 		if [ -f "$RUNNING/gateway/$gw_uci" ]; then
 			cp "$RUNNING/gateway/$gw_uci" "$TARGET/$gw_uci" || {

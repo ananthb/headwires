@@ -373,8 +373,12 @@ tunnel runs over the fabric the WIRE is responsible for forming.
 **On-device implementation.** All on-device daemons (`headwire`, and the
 fabric/wifi daemons) are pure Rust, sharing `headwire-proto` with the HEAD.
 `headwire` unifies commit-confirm safety (`headwire.safety`), `sysupgrade`
-verification and trigger (`headwire.upgrade`), and the Noise XX management
-transport + `ubusd` relay in one binary. They speak the OpenWrt `ubus` binary
+verification and trigger (`headwire.upgrade`), hardware discovery
+(`headwire.device.info`, reading `/etc/board.json`, `/etc/config/wireless`, and
+falling back to `/sys/class/ieee80211/phy*`), and the Noise XX management
+transport + `ubusd` relay in one binary. The HEAD calls `headwire.device.info`
+on first reconcile when no static device description is configured and caches
+the result per `wire_id`. They speak the OpenWrt `ubus` binary
 wire protocol directly over `/var/run/ubus/ubus.sock` with zero C FFI, and are
 cross-compiled as stripped static musl binaries (`--profile release-device`)
 targeting Tier-2 musl architectures (`aarch64`, `armv7`, `x86_64`). There is no
@@ -691,7 +695,12 @@ demote:    reverse, in reverse order — address service off first
 Both rulesets are pre-staged on every WIRE so promotion needs no HEAD
 round-trip: the rendered set carries `gateway/dhcp` and `gateway/firewall`
 alongside the live config (§6.3), and `headwire-apply` stages them under
-`/etc/headwire/gateway/`.
+`/etc/headwire/gateway/`. In a single-WIRE site where that WIRE is the sole
+gateway, the HEAD omits `option auto '0'` on its WAN interfaces in
+`config/network` and emits `gateway/active`; `headwire-apply` then installs
+`gateway/firewall` and `gateway/dhcp` into `/etc/config/` directly so the
+router comes up forwarding without waiting for fabric root election. Multi-WIRE
+sites omit `gateway/active` and leave promotion to `headwire-fabric`.
 
 Pool shape is fixed, not configurable: DHCPv4 serves hosts `.100` through
 `.249` of each VLAN's IPv4 subnet, 1 h leases. The gateway addresses itself at
