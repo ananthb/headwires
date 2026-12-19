@@ -295,7 +295,7 @@ fn tokenize_uci_line(line: &str) -> Vec<String> {
             }
             if c == '\'' {
                 chars.next();
-                while let Some(sc) = chars.next() {
+                for sc in chars.by_ref() {
                     if sc == '\'' {
                         break;
                     }
