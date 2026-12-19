@@ -448,6 +448,19 @@ a {
   color: var(--fg);
 }
 
+.sig-links {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.4rem;
+}
+
+.sha-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+}
+
 .sha-row {
   display: flex;
   flex-wrap: wrap;
@@ -458,6 +471,19 @@ a {
 
 .sha-value {
   color: var(--fg);
+  word-break: break-all;
+}
+
+.verify-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.35rem 0.75rem;
+  font-size: 0.72rem;
+}
+
+.verify-cmd {
+  color: var(--muted);
   word-break: break-all;
 }
 
@@ -606,13 +632,13 @@ a {
 
 .instructions {
   flex-shrink: 0;
-  margin-top: 1.15rem;
-  padding-top: 1rem;
+  margin-top: 0.9rem;
+  padding-top: 0.85rem;
   border-top: 1px solid var(--line);
 }
 
 .section-heading {
-  margin: 0 0 0.75rem;
+  margin: 0 0 0.65rem;
   font-size: 0.9375rem;
   font-weight: 600;
   letter-spacing: -0.01em;
@@ -665,10 +691,21 @@ a {
   word-break: break-all;
 }
 
-.revert-note {
-  margin: 0.85rem 0 0;
-  padding-top: 0.75rem;
+.verify-note {
+  margin: 0.75rem 0 0;
+  padding-top: 0.65rem;
   border-top: 1px solid var(--line);
+  font-size: 0.8125rem;
+  color: var(--muted);
+}
+
+.verify-note strong {
+  color: var(--fg);
+  font-weight: 500;
+}
+
+.revert-note {
+  margin: 0.35rem 0 0;
   font-size: 0.8125rem;
   color: var(--muted);
 }

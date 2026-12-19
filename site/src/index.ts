@@ -2,6 +2,7 @@ export interface Env {
   IMAGES: R2Bucket;
   ASSETS: Fetcher;
   FEED_UPLOAD_TOKEN?: { get(): Promise<string> };
+  COSIGN_SIGN_TOKEN?: { get(): Promise<string> };
   ASU_BASE?: string;
 }
 
@@ -12,6 +13,8 @@ const DEFAULT_ASU_BASE = "https://asu.headwires.net";
 const DOWNLOADS_BASE = `https://downloads.openwrt.org/releases/${OPENWRT_RELEASE}`;
 const CATALOG_CACHE_KEY = `cache/devices-${OPENWRT_RELEASE}.json`;
 const CATALOG_TTL_MS = 6 * 60 * 60 * 1000;
+const COSIGN_PUB_CACHE_KEY = "cache/cosign.pub";
+const COSIGN_PUB_TTL_MS = 6 * 60 * 60 * 1000;
 
 const FEED_ARCHES = ["aarch64", "armv7", "x86_64"] as const;
 type FeedArch = (typeof FEED_ARCHES)[number];
@@ -125,6 +128,7 @@ interface AsuBuildResponse {
 
 interface CachedBuildMeta {
   download_url: string;
+  bundle_url?: string;
   filename: string;
   sha256: string;
   size: number;
@@ -473,9 +477,11 @@ async function handleFeed(
   }
 
   const key = `feed/${arch}/${file}`;
-  const contentType = file.endsWith(".pub")
-    ? "text/plain; charset=utf-8"
-    : "application/octet-stream";
+  const contentType = file.endsWith(".json")
+    ? "application/json; charset=utf-8"
+    : file.endsWith(".pub")
+      ? "text/plain; charset=utf-8"
+      : "application/octet-stream";
   const cacheControl = versioned ? "public, max-age=3600" : "no-cache";
 
   if (request.method === "PUT") {
@@ -546,6 +552,77 @@ function profileWithFeatures(profile: string, features: string[]): string {
   return `${profile}--${features.join("-")}`;
 }
 
+function cosignPubHeaders(size: number): Headers {
+  return new Headers({
+    "Content-Type": "text/plain; charset=utf-8",
+    "Content-Length": String(size),
+    "Cache-Control": "public, max-age=3600",
+    "X-Content-Type-Options": "nosniff",
+  });
+}
+
+async function handleCosignPub(request: Request, env: Env): Promise<Response> {
+  if (request.method !== "GET" && request.method !== "HEAD") {
+    return new Response("Method Not Allowed", {
+      status: 405,
+      headers: { Allow: "GET, HEAD" },
+    });
+  }
+
+  const cachedObj = await env.IMAGES.get(COSIGN_PUB_CACHE_KEY);
+  if (
+    cachedObj &&
+    cachedObj.uploaded &&
+    Date.now() - cachedObj.uploaded.getTime() < COSIGN_PUB_TTL_MS
+  ) {
+    const cachedText = await cachedObj.text();
+    if (cachedText.includes("-----BEGIN PUBLIC KEY-----")) {
+      const size = new TextEncoder().encode(cachedText).byteLength;
+      return new Response(request.method === "HEAD" ? null : cachedText, {
+        status: 200,
+        headers: cosignPubHeaders(size),
+      });
+    }
+  }
+
+  const asuBase = getAsuBase(env);
+  let pubResp: Response;
+  try {
+    pubResp = await fetch(`${asuBase}/cosign.pub`, {
+      headers: { Accept: "text/plain" },
+    });
+  } catch (err) {
+    const message =
+      err instanceof Error ? err.message : "Failed to fetch cosign public key";
+    return jsonResponse({ error: message }, 502);
+  }
+
+  if (!pubResp.ok) {
+    return jsonResponse(
+      { error: `Failed to fetch cosign public key (HTTP ${pubResp.status})` },
+      502,
+    );
+  }
+
+  const pubKey = await pubResp.text();
+  if (!pubKey.includes("-----BEGIN PUBLIC KEY-----")) {
+    return jsonResponse(
+      { error: "Upstream cosign public key is invalid" },
+      502,
+    );
+  }
+
+  await env.IMAGES.put(COSIGN_PUB_CACHE_KEY, pubKey, {
+    httpMetadata: { contentType: "text/plain; charset=utf-8" },
+  });
+
+  const size = new TextEncoder().encode(pubKey).byteLength;
+  return new Response(request.method === "HEAD" ? null : pubKey, {
+    status: 200,
+    headers: cosignPubHeaders(size),
+  });
+}
+
 function buildCacheKeys(
   target: string,
   profile: string,
@@ -553,6 +630,7 @@ function buildCacheKeys(
 ): {
   profileSegment: string;
   binKey: string;
+  bundleKey: string;
   metaKey: string;
 } {
   const profileSegment = profileWithFeatures(profile, features);
@@ -560,8 +638,24 @@ function buildCacheKeys(
   return {
     profileSegment,
     binKey: `${prefix}/sysupgrade.bin`,
+    bundleKey: `${prefix}/sysupgrade.sigstore.json`,
     metaKey: `${prefix}/sysupgrade.json`,
   };
+}
+
+function isCachedBuildFresh(
+  meta: CachedBuildMeta,
+  feedRev: string,
+  env: Env,
+): boolean {
+  if (!meta || meta.feed_rev !== feedRev) return false;
+  if (
+    env.COSIGN_SIGN_TOKEN &&
+    !(typeof meta.bundle_url === "string" && meta.bundle_url.length > 0)
+  ) {
+    return false;
+  }
+  return true;
 }
 
 async function ingestAsuBuild(
@@ -602,9 +696,66 @@ async function ingestAsuBuild(
     );
   }
 
-  const { profileSegment, binKey, metaKey } = buildCacheKeys(target, profile, features);
+  let signToken = "";
+  if (env.COSIGN_SIGN_TOKEN) {
+    try {
+      signToken = (await env.COSIGN_SIGN_TOKEN.get()).trim();
+    } catch {
+      throw new Error("Failed to read signing token from Secrets Store");
+    }
+  }
+
+  let bundleText: string | null = null;
+  if (signToken) {
+    const signResp = await fetch(`${asuBase}/sign`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${signToken}`,
+        "Content-Type": "application/json",
+        Accept: "application/json",
+      },
+      body: JSON.stringify({
+        bin_dir: asuJson.bin_dir,
+        filename: img.name,
+        expected_sha256: actualSha256,
+      }),
+    });
+    if (!signResp.ok) {
+      throw new Error(`Failed to sign image (HTTP ${signResp.status})`);
+    }
+    const rawBundle = await signResp.text();
+    if (!rawBundle.trim()) {
+      throw new Error("Signing service returned an empty Sigstore bundle");
+    }
+    let parsedBundle: unknown;
+    try {
+      parsedBundle = JSON.parse(rawBundle);
+    } catch {
+      throw new Error("Signing service returned invalid Sigstore bundle JSON");
+    }
+    if (
+      !parsedBundle ||
+      typeof parsedBundle !== "object" ||
+      Array.isArray(parsedBundle) ||
+      Object.keys(parsedBundle).length === 0
+    ) {
+      throw new Error("Signing service returned an empty Sigstore bundle");
+    }
+    bundleText = rawBundle;
+  }
+
+  const { profileSegment, binKey, bundleKey, metaKey } = buildCacheKeys(
+    target,
+    profile,
+    features,
+  );
   const meta: CachedBuildMeta = {
     download_url: `/downloads/${OPENWRT_RELEASE}/${target}/${profileSegment}/${img.name}?v=${actualSha256.slice(0, 12)}`,
+    ...(bundleText !== null
+      ? {
+          bundle_url: `/downloads/${OPENWRT_RELEASE}/${target}/${profileSegment}/${img.name}.sigstore.json?v=${actualSha256.slice(0, 12)}`,
+        }
+      : {}),
     filename: img.name,
     sha256: actualSha256,
     size: buf.byteLength,
@@ -614,14 +765,22 @@ async function ingestAsuBuild(
     feed_rev: feedRev,
   };
 
-  await Promise.all([
+  const puts: Promise<unknown>[] = [
     env.IMAGES.put(binKey, buf, {
       httpMetadata: { contentType: "application/octet-stream" },
     }),
-    env.IMAGES.put(metaKey, JSON.stringify(meta), {
-      httpMetadata: { contentType: "application/json; charset=utf-8" },
-    }),
-  ]);
+  ];
+  if (bundleText !== null) {
+    puts.push(
+      env.IMAGES.put(bundleKey, bundleText, {
+        httpMetadata: { contentType: "application/json; charset=utf-8" },
+      }),
+    );
+  }
+  await Promise.all(puts);
+  await env.IMAGES.put(metaKey, JSON.stringify(meta), {
+    httpMetadata: { contentType: "application/json; charset=utf-8" },
+  });
 
   return meta;
 }
@@ -690,7 +849,7 @@ async function handleBuildStart(request: Request, env: Env): Promise<Response> {
   if (cachedMetaObj) {
     try {
       const cachedMeta = (await cachedMetaObj.json()) as CachedBuildMeta;
-      if (cachedMeta.feed_rev === feedRev) {
+      if (isCachedBuildFresh(cachedMeta, feedRev, env)) {
         return jsonResponse({
           status: "ready",
           cached: true,
@@ -839,7 +998,7 @@ async function handleBuildPoll(
   if (cachedMetaObj && feedRev) {
     try {
       const cachedMeta = (await cachedMetaObj.json()) as CachedBuildMeta;
-      if (cachedMeta.feed_rev === feedRev) {
+      if (isCachedBuildFresh(cachedMeta, feedRev, env)) {
         return jsonResponse({
           status: "ready",
           cached: true,
@@ -1011,8 +1170,7 @@ async function handleCachedBuilds(
       try {
         const meta = (await obj.json()) as CachedBuildMeta;
         if (
-          !meta ||
-          meta.feed_rev !== currentFeedRev ||
+          !isCachedBuildFresh(meta, currentFeedRev, env) ||
           typeof meta.download_url !== "string" ||
           typeof meta.filename !== "string" ||
           typeof meta.sha256 !== "string" ||
@@ -1026,6 +1184,9 @@ async function handleCachedBuilds(
         return {
           features,
           download_url: meta.download_url,
+          ...(typeof meta.bundle_url === "string" && meta.bundle_url.length > 0
+            ? { bundle_url: meta.bundle_url }
+            : {}),
           filename: meta.filename,
           sha256: meta.sha256,
           size: meta.size,
@@ -1063,9 +1224,14 @@ async function handleCachedBuilds(
   );
 }
 
-function downloadHeaders(filename: string, size: number, httpEtag: string): Headers {
+function downloadHeaders(
+  filename: string,
+  size: number,
+  httpEtag: string,
+  contentType = "application/octet-stream",
+): Headers {
   return new Headers({
-    "Content-Type": "application/octet-stream",
+    "Content-Type": contentType,
     "Content-Disposition": `attachment; filename="${filename}"`,
     "Content-Length": String(size),
     "Cache-Control": "public, max-age=31536000, immutable",
@@ -1106,7 +1272,13 @@ async function handleDownload(
     return new Response("Bad Request", { status: 400 });
   }
 
-  const key = `images/${release}/${target}/${subtarget}/${profile}/sysupgrade.bin`;
+  const isBundle = filename.endsWith(".sigstore.json");
+  const key = isBundle
+    ? `images/${release}/${target}/${subtarget}/${profile}/sysupgrade.sigstore.json`
+    : `images/${release}/${target}/${subtarget}/${profile}/sysupgrade.bin`;
+  const contentType = isBundle
+    ? "application/json; charset=utf-8"
+    : "application/octet-stream";
 
   if (request.method === "HEAD") {
     const head = await env.IMAGES.head(key);
@@ -1115,7 +1287,7 @@ async function handleDownload(
     }
     return new Response(null, {
       status: 200,
-      headers: downloadHeaders(filename, head.size, head.httpEtag),
+      headers: downloadHeaders(filename, head.size, head.httpEtag, contentType),
     });
   }
 
@@ -1126,7 +1298,7 @@ async function handleDownload(
 
   return new Response(object.body, {
     status: 200,
-    headers: downloadHeaders(filename, object.size, object.httpEtag),
+    headers: downloadHeaders(filename, object.size, object.httpEtag, contentType),
   });
 }
 
@@ -1134,6 +1306,10 @@ export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
     const { pathname } = url;
+
+    if (pathname === "/cosign.pub") {
+      return handleCosignPub(request, env);
+    }
 
     if (pathname === "/api/devices") {
       return handleDevices(request, env);

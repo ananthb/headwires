@@ -8,6 +8,7 @@ on:
 
 permissions:
   contents: read
+  id-token: write
 
 env:
   CARGO_TERM_COLOR: always
@@ -61,6 +62,21 @@ jobs:
         run: |
           bash deploy/feed/build-feed.sh "${{ matrix.arch }}"
 
+      - uses: sigstore/cosign-installer@v3.8.2
+
+      - name: Sign feed artifacts with Sigstore cosign (${{ matrix.arch }})
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          feed_dir="dist/feed/${ARCH}"
+          for f in "${feed_dir}"/*.apk "${feed_dir}/packages.adb"; do
+            [ -f "$f" ] || continue
+            echo "Signing $(basename "$f")..."
+            cosign sign-blob --yes --bundle "${f}.sigstore.json" "$f"
+          done
+
       - name: Upload feed artifact (${{ matrix.arch }})
         uses: actions/upload-artifact@v4
         with:
@@ -81,7 +97,7 @@ jobs:
           shopt -s nullglob
           feed_dir="dist/feed/${ARCH}"
 
-          for f in "${feed_dir}"/*.apk "${feed_dir}/key.pub"; do
+          for f in "${feed_dir}"/*.apk "${feed_dir}"/*.apk.sigstore.json "${feed_dir}/key.pub" "${feed_dir}/packages.adb.sigstore.json"; do
             [ -f "$f" ] || continue
             echo "Uploading $(basename "$f")..."
             curl -fsSL -X PUT \

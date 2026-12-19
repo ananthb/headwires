@@ -119,6 +119,7 @@ type alias Catalog =
 type alias CachedBuild =
     { features : List String
     , downloadUrl : String
+    , bundleUrl : Maybe String
     , filename : String
     , sha256 : String
     , size : Int
@@ -130,12 +131,18 @@ type alias CachedBuild =
 type alias BuildResult =
     { cached : Bool
     , downloadUrl : String
+    , bundleUrl : Maybe String
     , filename : String
     , sha256 : String
     , size : Int
     , stockOpenwrtUrl : String
     , builtAt : String
     }
+
+
+type CopiedTarget
+    = CopiedSha256
+    | CopiedVerify
 
 
 type BuildResponse
@@ -166,7 +173,7 @@ type alias Model =
     , pendingDevice : Maybe DeviceKey
     , features : Set String
     , buildState : BuildState
-    , copied : Bool
+    , copied : Maybe CopiedTarget
     }
 
 
@@ -186,7 +193,7 @@ init _ url key =
       , pendingDevice = parsed.deviceKey
       , features = parsed.features
       , buildState = Idle
-      , copied = False
+      , copied = Nothing
       }
     , fetchCatalog
     )
@@ -217,7 +224,7 @@ type Msg
     | GotBuildResponse DeviceKey (List String) (Result String BuildResponse)
     | PollBuild Time.Posix
     | TickElapsed Time.Posix
-    | CopySha256 String
+    | CopyValue CopiedTarget String
     | ResetCopied Time.Posix
     | OnUrlRequest Browser.UrlRequest
     | OnUrlChange Url.Url
@@ -374,7 +381,10 @@ toUrl model =
 
 isExternalPath : String -> Bool
 isExternalPath path =
-    String.startsWith "/downloads/" path || String.startsWith "/api/" path
+    String.startsWith "/downloads/" path
+        || String.startsWith "/api/" path
+        || path
+        == "/cosign.pub"
 
 
 
@@ -486,7 +496,7 @@ clearSelectionState model =
         , pendingDevice = Nothing
         , cachedBuilds = NotAsked
         , buildState = Idle
-        , copied = False
+        , copied = Nothing
     }
 
 
@@ -497,7 +507,7 @@ selectDeviceState device model =
         , pendingDevice = Nothing
         , cachedBuilds = Loading
         , buildState = Idle
-        , copied = False
+        , copied = Nothing
     }
 
 
@@ -505,6 +515,7 @@ cachedBuildToResult : CachedBuild -> BuildResult
 cachedBuildToResult cached =
     { cached = True
     , downloadUrl = cached.downloadUrl
+    , bundleUrl = cached.bundleUrl
     , filename = cached.filename
     , sha256 = cached.sha256
     , size = cached.size
@@ -517,6 +528,7 @@ buildResultToCached : List String -> BuildResult -> CachedBuild
 buildResultToCached features res =
     { features = List.sort features
     , downloadUrl = res.downloadUrl
+    , bundleUrl = res.bundleUrl
     , filename = res.filename
     , sha256 = res.sha256
     , size = res.size
@@ -734,7 +746,7 @@ update msg model =
                     { model
                         | features = nextFeatures
                         , buildState = Idle
-                        , copied = False
+                        , copied = Nothing
                     }
             in
             ( nextModel
@@ -752,7 +764,7 @@ update msg model =
                     { model
                         | features = nextFeatures
                         , buildState = Idle
-                        , copied = False
+                        , copied = Nothing
                     }
             in
             ( nextModel
@@ -765,7 +777,7 @@ update msg model =
                     ( model, Cmd.none )
 
                 Just device ->
-                    ( { model | buildState = Requesting 0, copied = False }
+                    ( { model | buildState = Requesting 0, copied = Nothing }
                     , startBuild device (Set.toList model.features)
                     )
 
@@ -849,11 +861,11 @@ update msg model =
                 _ ->
                     ( model, Cmd.none )
 
-        CopySha256 hash ->
-            ( { model | copied = True }, copyText hash )
+        CopyValue target textToCopy ->
+            ( { model | copied = Just target }, copyText textToCopy )
 
         ResetCopied _ ->
-            ( { model | copied = False }, Cmd.none )
+            ( { model | copied = Nothing }, Cmd.none )
 
         OnUrlRequest urlRequest ->
             case urlRequest of
@@ -912,7 +924,7 @@ update msg model =
 
                         nextCopied =
                             if featuresChanged then
-                                False
+                                Nothing
 
                             else
                                 model.copied
@@ -1017,7 +1029,7 @@ subscriptions model =
                     Sub.none
 
         copiedSub =
-            if model.copied then
+            if model.copied /= Nothing then
                 Time.every copiedResetMs ResetCopied
 
             else
@@ -1180,9 +1192,10 @@ cachedBuildsDecoder =
 
 cachedBuildDecoder : Decoder CachedBuild
 cachedBuildDecoder =
-    Decode.map7 CachedBuild
+    Decode.map8 CachedBuild
         (Decode.oneOf [ Decode.field "features" (Decode.list Decode.string), Decode.succeed [] ])
         (Decode.field "download_url" Decode.string)
+        (Decode.maybe (Decode.field "bundle_url" Decode.string))
         (Decode.field "filename" Decode.string)
         (Decode.field "sha256" Decode.string)
         (Decode.field "size" Decode.int)
@@ -1215,9 +1228,10 @@ buildResponseDecoder =
 
 buildResultDecoder : Decoder BuildResult
 buildResultDecoder =
-    Decode.map7 BuildResult
+    Decode.map8 BuildResult
         (Decode.oneOf [ Decode.field "cached" Decode.bool, Decode.succeed False ])
         (Decode.field "download_url" Decode.string)
+        (Decode.maybe (Decode.field "bundle_url" Decode.string))
         (Decode.field "filename" Decode.string)
         (Decode.field "sha256" Decode.string)
         (Decode.field "size" Decode.int)
@@ -1603,6 +1617,14 @@ viewCachedVariants activeFeatures cachedList =
         )
 
 
+verifyCommand : String -> String
+verifyCommand filename =
+    "curl -fsSLO https://headwires.net/cosign.pub && cosign verify-blob --key cosign.pub --bundle "
+        ++ filename
+        ++ ".sigstore.json "
+        ++ filename
+
+
 viewBuildRows : Model -> Maybe BuildResult -> List (Html Msg)
 viewBuildRows model maybeReady =
     case maybeReady of
@@ -1616,6 +1638,9 @@ viewBuildRows model maybeReady =
                         [ formatBytes res.size
                         , builtAtStr
                         ]
+
+                cmd =
+                    verifyCommand res.filename
             in
             [ viewDetailRow "Image"
                 [ div [ class "download-row" ]
@@ -1633,24 +1658,68 @@ viewBuildRows model maybeReady =
                           else
                             text ""
                         ]
+                    , case res.bundleUrl of
+                        Just bundleUrl ->
+                            span [ class "sig-links" ]
+                                [ a
+                                    [ class "text-link muted-link"
+                                    , href bundleUrl
+                                    , download (res.filename ++ ".sigstore.json")
+                                    ]
+                                    [ text "Signature (.sigstore.json)" ]
+                                , span [ class "cached-sep mono", attribute "aria-hidden" "true" ] [ text "·" ]
+                                , a
+                                    [ class "text-link muted-link"
+                                    , href "/cosign.pub"
+                                    , target "_blank"
+                                    , rel "noopener noreferrer"
+                                    ]
+                                    [ text "Public key" ]
+                                ]
+
+                        Nothing ->
+                            text ""
                     ]
                 ]
             , viewDetailRow "SHA-256"
-                [ div [ class "sha-row" ]
-                    [ code [ class "sha-value mono" ] [ text res.sha256 ]
-                    , button
-                        [ type_ "button"
-                        , class "copy-link"
-                        , onClick (CopySha256 res.sha256)
-                        ]
-                        [ text
-                            (if model.copied then
-                                "Copied"
+                [ div [ class "sha-stack" ]
+                    [ div [ class "sha-row" ]
+                        [ code [ class "sha-value mono" ] [ text res.sha256 ]
+                        , button
+                            [ type_ "button"
+                            , class "copy-link"
+                            , onClick (CopyValue CopiedSha256 res.sha256)
+                            ]
+                            [ text
+                                (if model.copied == Just CopiedSha256 then
+                                    "Copied"
 
-                             else
-                                "Copy"
-                            )
+                                 else
+                                    "Copy"
+                                )
+                            ]
                         ]
+                    , case res.bundleUrl of
+                        Just _ ->
+                            div [ class "verify-row" ]
+                                [ code [ class "verify-cmd mono" ] [ text cmd ]
+                                , button
+                                    [ type_ "button"
+                                    , class "copy-link"
+                                    , onClick (CopyValue CopiedVerify cmd)
+                                    ]
+                                    [ text
+                                        (if model.copied == Just CopiedVerify then
+                                            "Copied"
+
+                                         else
+                                            "Copy verify"
+                                        )
+                                    ]
+                                ]
+
+                        Nothing ->
+                            text ""
                     ]
                 ]
             ]
@@ -1871,6 +1940,20 @@ viewInstructions model =
                         ]
                     ]
                 ]
+            ]
+        , p [ class "verify-note" ]
+            [ strong [] [ text "Verify: " ]
+            , code [ class "mono inline-cmd" ]
+                [ text ("cosign verify-blob --key cosign.pub --bundle " ++ cliFilename ++ ".sigstore.json " ++ cliFilename) ]
+            , text " ("
+            , a
+                [ class "text-link muted-link"
+                , href "/cosign.pub"
+                , target "_blank"
+                , rel "noopener noreferrer"
+                ]
+                [ text "cosign.pub" ]
+            , text ")"
             ]
         , p [ class "revert-note" ]
             [ text "To revert to stock OpenWrt, download the upstream image from the device's "

@@ -20,3 +20,8 @@ bucket_name = "headwires-images"
 binding = "FEED_UPLOAD_TOKEN"
 store_id = "b05909cc85d54c9ca0b124bd2f557444"
 secret_name = "headwires-feed-upload-token"
+
+[[secrets_store_secrets]]
+binding = "COSIGN_SIGN_TOKEN"
+store_id = "b05909cc85d54c9ca0b124bd2f557444"
+secret_name = "headwires-cosign-sign-token"
