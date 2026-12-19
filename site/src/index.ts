@@ -131,9 +131,12 @@ interface CachedBuildMeta {
   stock_openwrt_url: string;
   built_at: string;
   features?: string[];
+  feed_rev?: string;
 }
 
 const FEED_PATH_RE = /^\/feed\/(aarch64|armv7|x86_64)\/([A-Za-z0-9._-]+)$/;
+const FEED_VERSIONED_PATH_RE =
+  /^\/feed\/(aarch64|armv7|x86_64)\/v\/([a-z0-9]{6,32})\/([A-Za-z0-9._-]+)$/;
 const MAX_FEED_UPLOAD_BYTES = 20 * 1024 * 1024;
 const BUILD_POLL_RE = /^\/api\/build\/([0-9a-f]{16,64})$/;
 const DOWNLOAD_PATH_RE =
@@ -403,6 +406,22 @@ async function handleFeedPut(
   return jsonResponse({ ok: true, key, size }, 200);
 }
 
+function feedRevisionFromObject(obj: R2Object | null): string | null {
+  if (!obj) return null;
+  const cleaned = (obj.etag || obj.httpEtag || "")
+    .replace(/[^a-zA-Z0-9]/g, "")
+    .toLowerCase();
+  if (cleaned.length >= 6) {
+    return cleaned.slice(0, 16);
+  }
+  return obj.uploaded ? obj.uploaded.getTime().toString(36) : null;
+}
+
+async function getFeedRevision(env: Env, arch: FeedArch): Promise<string | null> {
+  const head = await env.IMAGES.head(`feed/${arch}/packages.adb`);
+  return feedRevisionFromObject(head);
+}
+
 async function handleFeed(
   request: Request,
   env: Env,
@@ -421,14 +440,32 @@ async function handleFeed(
       : new Response("Bad Request", { status: 400 });
   }
 
-  const match = FEED_PATH_RE.exec(pathname);
-  if (!match) {
-    return request.method === "PUT"
-      ? jsonResponse({ error: "Invalid feed arch or filename" }, 400)
-      : new Response("Not Found", { status: 404 });
+  let arch: string;
+  let file: string;
+  let versioned = false;
+
+  const versionedMatch = FEED_VERSIONED_PATH_RE.exec(pathname);
+  if (versionedMatch) {
+    if (request.method === "PUT") {
+      return new Response("Method Not Allowed", {
+        status: 405,
+        headers: { Allow: "GET, HEAD" },
+      });
+    }
+    arch = versionedMatch[1];
+    file = versionedMatch[3];
+    versioned = true;
+  } else {
+    const match = FEED_PATH_RE.exec(pathname);
+    if (!match) {
+      return request.method === "PUT"
+        ? jsonResponse({ error: "Invalid feed arch or filename" }, 400)
+        : new Response("Not Found", { status: 404 });
+    }
+    arch = match[1];
+    file = match[2];
   }
 
-  const [, arch, file] = match;
   if (file.includes("..")) {
     return request.method === "PUT"
       ? jsonResponse({ error: "Invalid feed filename" }, 400)
@@ -439,6 +476,7 @@ async function handleFeed(
   const contentType = file.endsWith(".pub")
     ? "text/plain; charset=utf-8"
     : "application/octet-stream";
+  const cacheControl = versioned ? "public, max-age=3600" : "no-cache";
 
   if (request.method === "PUT") {
     return handleFeedPut(request, env, key, contentType);
@@ -454,7 +492,7 @@ async function handleFeed(
       headers: {
         "Content-Type": contentType,
         "Content-Length": String(head.size),
-        "Cache-Control": "public, max-age=300",
+        "Cache-Control": cacheControl,
         ETag: head.httpEtag,
         "X-Content-Type-Options": "nosniff",
       },
@@ -471,7 +509,7 @@ async function handleFeed(
     headers: {
       "Content-Type": contentType,
       "Content-Length": String(object.size),
-      "Cache-Control": "public, max-age=300",
+      "Cache-Control": cacheControl,
       ETag: object.httpEtag,
       "X-Content-Type-Options": "nosniff",
     },
@@ -531,6 +569,7 @@ async function ingestAsuBuild(
   target: string,
   profile: string,
   features: string[],
+  feedRev: string,
   asuJson: AsuBuildResponse,
 ): Promise<CachedBuildMeta> {
   if (!asuJson.bin_dir || !Array.isArray(asuJson.images)) {
@@ -572,6 +611,7 @@ async function ingestAsuBuild(
     stock_openwrt_url: `${DOWNLOADS_BASE}/targets/${target}/`,
     built_at: new Date().toISOString(),
     features,
+    feed_rev: feedRev,
   };
 
   await Promise.all([
@@ -631,33 +671,36 @@ async function handleBuildStart(request: Request, env: Env): Promise<Response> {
   }
 
   const { metaKey } = buildCacheKeys(target, profile, features);
-  const cachedMetaObj = await env.IMAGES.get(metaKey);
-  if (cachedMetaObj) {
-    try {
-      const cachedMeta = (await cachedMetaObj.json()) as CachedBuildMeta;
-      return jsonResponse({
-        status: "ready",
-        cached: true,
-        ...cachedMeta,
-        features,
-      });
-    } catch {
-      // Ignore corrupt cache metadata and rebuild.
-    }
-  }
-
-  const [keyObj, adbHead] = await Promise.all([
+  const [cachedMetaObj, keyObj, adbHead] = await Promise.all([
+    env.IMAGES.get(metaKey),
     env.IMAGES.get(`feed/${device.arch}/key.pub`),
     env.IMAGES.head(`feed/${device.arch}/packages.adb`),
   ]);
 
-  if (!keyObj || !adbHead) {
+  const feedRev = feedRevisionFromObject(adbHead);
+  if (!keyObj || !feedRev) {
     return jsonResponse(
       {
         error: `Headwires package feed for ${device.arch} is not published yet; run the feed workflow first`,
       },
       503,
     );
+  }
+
+  if (cachedMetaObj) {
+    try {
+      const cachedMeta = (await cachedMetaObj.json()) as CachedBuildMeta;
+      if (cachedMeta.feed_rev === feedRev) {
+        return jsonResponse({
+          status: "ready",
+          cached: true,
+          ...cachedMeta,
+          features,
+        });
+      }
+    } catch {
+      // Ignore corrupt cache metadata and rebuild.
+    }
   }
 
   const pubKey = (await keyObj.text()).trim();
@@ -682,7 +725,7 @@ async function handleBuildStart(request: Request, env: Env): Promise<Response> {
     diff_packages: true,
     packages,
     repositories: {
-      headwires: `https://headwires.net/feed/${device.arch}/packages.adb`,
+      headwires: `https://headwires.net/feed/${device.arch}/v/${feedRev}/packages.adb`,
     },
     repositories_mode: "append",
     repository_keys: [pubKey],
@@ -727,7 +770,7 @@ async function handleBuildStart(request: Request, env: Env): Promise<Response> {
 
   if (asuResp.status === 200) {
     try {
-      const meta = await ingestAsuBuild(env, target, profile, features, asuJson);
+      const meta = await ingestAsuBuild(env, target, profile, features, feedRev, asuJson);
       return jsonResponse({
         status: "ready",
         cached: false,
@@ -789,16 +832,21 @@ async function handleBuildPoll(
   }
 
   const { metaKey } = buildCacheKeys(target, profile, features);
-  const cachedMetaObj = await env.IMAGES.get(metaKey);
-  if (cachedMetaObj) {
+  const [cachedMetaObj, feedRev] = await Promise.all([
+    env.IMAGES.get(metaKey),
+    getFeedRevision(env, device.arch),
+  ]);
+  if (cachedMetaObj && feedRev) {
     try {
       const cachedMeta = (await cachedMetaObj.json()) as CachedBuildMeta;
-      return jsonResponse({
-        status: "ready",
-        cached: true,
-        ...cachedMeta,
-        features,
-      });
+      if (cachedMeta.feed_rev === feedRev) {
+        return jsonResponse({
+          status: "ready",
+          cached: true,
+          ...cachedMeta,
+          features,
+        });
+      }
     } catch {
       // Ignore corrupt cache metadata and poll ASU.
     }
@@ -838,7 +886,14 @@ async function handleBuildPoll(
 
   if (asuResp.status === 200) {
     try {
-      const meta = await ingestAsuBuild(env, target, profile, features, asuJson);
+      const meta = await ingestAsuBuild(
+        env,
+        target,
+        profile,
+        features,
+        feedRev ?? "",
+        asuJson,
+      );
       return jsonResponse({
         status: "ready",
         cached: false,
@@ -910,6 +965,21 @@ async function handleCachedBuilds(
     );
   }
 
+  const currentFeedRev = await getFeedRevision(env, device.arch);
+  if (!currentFeedRev) {
+    return jsonResponse(
+      {
+        target,
+        profile,
+        cached: [],
+      },
+      200,
+      {
+        "Cache-Control": "no-store",
+      },
+    );
+  }
+
   const basePrefix = `images/${OPENWRT_RELEASE}/${target}/`;
   const listPrefix = `${basePrefix}${profile}`;
   const matching: Array<{ key: string; segment: string }> = [];
@@ -942,6 +1012,7 @@ async function handleCachedBuilds(
         const meta = (await obj.json()) as CachedBuildMeta;
         if (
           !meta ||
+          meta.feed_rev !== currentFeedRev ||
           typeof meta.download_url !== "string" ||
           typeof meta.filename !== "string" ||
           typeof meta.sha256 !== "string" ||
