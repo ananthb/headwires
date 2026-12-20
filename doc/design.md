@@ -1384,46 +1384,105 @@ whole-network rollback a single operation rather than a recovery project.
 
 ### 7.1 RF planning
 
-Inputs: `iwinfo scan` for neighbour BSSIDs and RSSI, `iw dev X survey dump` for
-channel utilisation and noise, aggregated across all WIREs. No single AP can do
-this, which is most of the argument for a HEAD at all.
+Inputs come from `headwire.wifi survey` over ubus, aggregated across all WIREs:
+`iw dev <if> survey dump` for per-channel active/busy time (`busy_pct`) and
+noise floor, and un-deduplicated `iwinfo <dev> scan` for neighbour BSSIDs,
+channel, band, and RSSI (preserving duplicate SSIDs and hidden BSSs). No single
+AP can do this, which is most of the argument for a HEAD at all.
+
+Country-aware channel pools and widths:
+
+| Radio role | Band | Pool & width |
+|---|---|---|
+| Backhaul (non-DFS only) | `2g` | `[1, 6, 11]` (`HT20`) |
+| Backhaul (non-DFS only) | `5g` | `[36, 149]` (`VHT80`) in UNII-3 countries (`US`, `CA`, `IN`, `AU`, `NZ`, `SG`, `CN`, `TW`, `KR`, `BR`, `MX`, `MY`, `TH`, `VN`, `HK`, `PH`, `SA`, `AE`, `ZA`); `[36]` (`VHT80`) elsewhere |
+| Backhaul | `6g` | PSC `[5, 21, 37, 53, 69, 85, 101, 117, 133, 149, 165, 181, 197, 213]` (`HE80`) |
+| Client | `2g` | `[1, 6, 11]` (`HT20`) |
+| Client | `5g` | UNII-3 `[36, 149]` (`VHT80`) + DFS `[52, 100, 116, 132]` (`VHT80`) in UNII-3 countries; `[36]` (`VHT80`) + DFS `[52, 100, 116, 132]` (`VHT80`) + UNII-1 fallback `44` (`VHT40`) elsewhere |
+| Client | `6g` | PSC `[5, 21, 37, 53, 69, 85, 101, 117, 133, 149, 165, 181, 197, 213]` (`HE80`) |
 
 Order matters:
 
 1. **Backhaul channel first**, if meshing is on anywhere in the site. A
    single-radio backhaul means a WIRE's STA and its own `bh-ap` share a channel,
    so the entire backhaul tree sits on one channel per site. Non-DFS only —
-   radar detection on a backhaul link takes down the fabric, not just an AP.
-2. **Client radios** planned around it, greedy assignment weighted by observed
-   utilisation and WIRE adjacency.
+   radar detection on a backhaul link takes down the fabric, not just an AP. The
+   selected channel is rendered as `option backhaul_channel` in
+   `config/headwire` on meshing WIREs and applied by `headwire-wifi` when
+   `headwire-apply` calls `headwire.backhaul reload`.
+2. **Client radios** planned around it, greedy in descending peer-adjacency
+   degree weighted by survey `busy_pct`, noise floor, external interference
+   (ignoring site-owned client BSSIDs and backhaul MACs), and
+   co-channel/overlap penalties between adjacent and non-adjacent WIREs.
 
-Re-plan nightly on a schedule, not continuously. Continuous re-planning means
+**TX power targets and peer-RSSI step-down.** Base targets are `14` dBm on `2g`
+and `20` dBm on `5g`/`6g`. Client radios step down based on the strongest
+observed peer WIRE RSSI on the same band: `2g` steps to `12` dBm at `>= -75` dBm
+and `11` dBm at `>= -65` dBm; `5g`/`6g` step to `17` dBm at `>= -75` dBm and
+`15` dBm at `>= -65` dBm. Backhaul radios hold base TX power.
+
+**Stability and cadence.** Unforced re-plans apply `HYSTERESIS_SCORE = 150`:
+an already-assigned radio keeps its current channel unless the best alternative
+improves its score by at least `150`. Re-plan runs nightly at `03:00 UTC`
+(`NIGHTLY_REPLAN_HOUR_UTC = 3`), not continuously — continuous re-planning means
 continuous client disruption.
+
+**Persistence, CLI, and HTTP API.** Telemetry snapshots and monotonically
+versioned plans persist in SQLite WAL (`rf.db`). `head rf status` and
+`head rf plan [--device <path>] [--force]` inspect or run the planner offline.
+`GET /api/rf` returns the latest plan, stored telemetry, and a redacted
+`roaming_summary` (omitting `r0kh`/`r1kh` key strings). `POST /api/rf/replan`
+accepts an optional `{ "force": bool }` body, polls `headwire.wifi survey` on
+connected WIREs, saves a new plan version when assignments change, and
+reconciles connected WIREs at the current intent generation via
+`reconcile_epoch`.
 
 ### 7.2 Roaming
 
 The headline feature, and the thing that is genuinely unmanageable by hand.
 
-- **802.11r** FT, one mobility domain per SSID per site.
+Each client BSS receives a deterministic locally-administered unicast
+`client_bssid` derived from `BLAKE2s("hw-bssid:" ‖ wire_id ‖ ":" ‖ radio_name ‖ ":" ‖ ssid_name)`
+(rendered as `option macaddr`).
+
+- **802.11r** FT, one 4-lowercase-hex `mobility_domain` per SSID per site,
+  derived from `BLAKE2s("hw-mdid:" ‖ site_id ‖ ":" ‖ ssid_name)`.
   `r0kh`/`r1kh` lists are O(N²) config — every AP needs an entry for every other
-  AP. Generated and pushed on any membership change. `ft_psk_generate_local=0`,
-  explicit keys, NAS identifier = `wire_id`. Key management is
-  `FT-PSK WPA-PSK FT-SAE SAE` so WPA2 and WPA3 clients both get fast transition.
-- **802.11k** — `rrm_neighbor_report=1`, `rrm_beacon_report=1`. The neighbour
-  list per AP is the same O(N²) generation problem as `r0kh`/`r1kh`: BSSID,
-  operating class, channel, and PHY type for every peer AP. One generator
-  produces both, driven off the same membership change.
-- **802.11v** — `bss_transition=1`, with `usteer` fed a live WIRE list to decide
-  when to issue transition requests.
+  AP. Generated and pushed on any membership change (including hardware or
+  degraded-state changes via `reconcile_epoch`). `ft_psk_generate_local '0'`,
+  `ft_over_ds '0'`, `reassociation_deadline '20000'`, explicit keys, and
+  `nasid '<wire_id>'`. Each ordered `(r0_wire_id, r1_wire_id)` pair gets a
+  unique 128-bit (32 lowercase hex char) key derived via
+  `BLAKE2s("hw-ft-key:" ‖ ft_master ‖ ":" ‖ site_id ‖ ":" ‖ ssid_name ‖ ":" ‖ r0_wire_id ‖ ":" ‖ r1_wire_id)`
+  from the controller's 32-byte `ft.key` (`0600`, zeroized on drop).
+  `wpa_key_mgmt` maps per security mode: `FT-PSK WPA-PSK` (`psk2`),
+  `FT-SAE SAE` (`sae`), or `FT-PSK WPA-PSK FT-SAE SAE` (`sae-mixed`).
+- **802.11k** — `ieee80211k '1'`, `rrm_neighbor_report '1'`,
+  `rrm_beacon_report '1'`. The neighbour list per AP is the same O(N²)
+  generation problem as `r0kh`/`r1kh`: each `list rrm_neighbor` entry encodes
+  `<peer_bssid>,<ssid_hex>,<nr_26hex>` where `<nr_26hex>` is the 13-byte IEEE
+  802.11 Neighbor Report element body (6-byte BSSID, 4-byte LE BSSID
+  Information, 1-byte Annex E operating class, 1-byte channel, 1-byte PHY type)
+  for every peer BSS on the same SSID.
+- **802.11v** — `ieee80211v '1'`, `bss_transition '1'`, paired with
+  `config/usteer` on `mgmt` (`ipv6 '1'`, `local_mode '0'`, `syslog '1'`,
+  `assoc_steering '1'`, `band_steering_interval '120000'`,
+  `band_steering_min_snr '-60'`, `roam_scan_snr '-65'`,
+  `roam_trigger_snr '-70'`, `roam_scan_interval '10000'`, `min_snr '-80'`,
+  `signal_diff_threshold '10'`), listing client SSIDs (`ssid_list`) and the
+  management ULA addresses (`peer_addr`) of non-degraded peer WIREs. WIREs below
+  the 64 MiB RAM degraded threshold (§2.3) omit `config/usteer` and are
+  excluded from peers' `peer_addr` lists, while retaining full 802.11r/k/v in
+  `config/wireless`.
 
 The three are a set. 11k without 11v gives clients information they won't act
 on; 11v without 11r makes the transition it requests expensive enough that
 clients ignore the hint. Ship all three or the feature doesn't land.
 
-**One generator, two outputs.** `r0kh`/`r1kh` pairs and 802.11k neighbour lists
-are both O(N²) over site membership and both invalidated by the same event.
-Build them from one membership-change trigger rather than two independent code
-paths that can disagree about who is in the site.
+**One generator, all outputs.** `head/src/rf/roaming.rs` computes
+`r0kh`/`r1kh` pairs, 802.11k `rrm_neighbor` entries, and `config/usteer` peer
+lists from one site membership view and one trigger, rather than independent
+code paths that can disagree about who is in the site.
 
 Note the backhaul is *not* on this list: DPP connectors are validated by
 signature, so backhaul AP config is O(1) and does not regenerate on membership

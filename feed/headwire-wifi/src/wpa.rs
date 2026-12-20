@@ -69,6 +69,8 @@ pub struct BackhaulStateSnapshot {
     pub radio: String,
     pub meshing: bool,
     pub ssid: String,
+    #[serde(default)]
+    pub backhaul_channel: Option<u32>,
     pub vendor_ie_hex: String,
     pub incumbent_parent: Option<SelectedParent>,
     pub standby_parents: Vec<SelectedParent>,

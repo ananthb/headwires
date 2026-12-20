@@ -52,12 +52,13 @@ headwires/
     headwire-base/          meta-package, uci-defaults, sysupgrade.conf
   head/                     Rust — the controller
     src/bin/                `head` CLI/daemon and `interop` test binary
-    src/{asu,controller,discovery,gateway,hcl,http,intent,registry,render,ubus}
+    src/{asu,controller,discovery,gateway,hcl,http,intent,registry,render,rf,ubus}
   site/                     Elm + static assets — project site and documentation
   test/
     bench/                  manual hardware bench drivers (`hw-bench`, `verify-dpp-4addr.sh`)
     fabric/                 full Phase 3 wired fabric E2E suite (`head serve` ↔ `headwire` ↔ two `headwire-fabric` daemons on `--sim-bus`)
     interop/                Noise + agent relay + ubus host integration suite
+    rf/                     full Phase 5 RF planner, 802.11r/k/v roaming, and `usteer` E2E suite
     safety/                 watchdog + bootcount + upgrade check + 90 s rollback host suite
     serve/                  full Phase 2 E2E suite (`head serve` ↔ unified `headwire` ↔ `ubusd`)
     wifi/                   full Phase 4 wireless backhaul E2E suite (`head serve` ↔ three `headwire`/`headwire-fabric`/`headwire-wifi` stacks on `--sim-bus` + `--sim-air`)
@@ -90,8 +91,9 @@ ever; that is upstream ASU's job.
 | Full Phase 2 E2E suite | `nix develop --command sh test/serve/run.sh` |
 | Full Phase 3 fabric E2E suite | `nix develop --command sh test/fabric/run.sh` |
 | Full Phase 4 wifi backhaul E2E suite | `nix develop --command sh test/wifi/run.sh` |
+| Full Phase 5 RF & roaming E2E suite | `nix develop --command sh test/rf/run.sh` |
 | OpenWrt `.apk` packaging | `nix run .#sdk -- feed/sdk-build.sh` |
-| Shell lint | `shellcheck test/safety/run.sh test/interop/run.sh test/serve/run.sh test/fabric/run.sh test/wifi/run.sh test/bench/verify-dpp-4addr.sh feed/sdk-build.sh deploy/feed/build-feed.sh site/scripts/build-frontend.sh feed/headwire-fabric/files/headwire-promote feed/headwire-fabric/files/headwire-demote feed/headwire-fabric/files/headwire-degrade` |
+| Shell lint | `shellcheck test/safety/run.sh test/interop/run.sh test/serve/run.sh test/fabric/run.sh test/wifi/run.sh test/rf/run.sh test/bench/verify-dpp-4addr.sh feed/sdk-build.sh deploy/feed/build-feed.sh site/scripts/build-frontend.sh feed/headwire/files/headwire-apply feed/headwire-fabric/files/headwire-promote feed/headwire-fabric/files/headwire-demote feed/headwire-fabric/files/headwire-degrade` |
 
 ## Hard invariants
 
@@ -229,11 +231,28 @@ assumption and leave it unmarked.
   4-addr + hidden BSS, `wds_sta=1` without bridges, `multicast_to_unicast`,
   hot-standby Noise survival, beacon IE headroom, `wpad-openssl`) remain pending
   on bench via `test/bench/verify-dpp-4addr.sh`.
+- **Phase 5 (RF Planning & 802.11r/k/v Roaming — `head/src/rf/`):**
+  - `headwire.wifi survey` collects per-radio `iw dev <if> survey dump`
+    utilization/noise and un-deduplicated `iwinfo <dev> scan` neighbor BSSIDs
+    (preserving duplicate SSIDs and hidden BSSs); `headwire.device info` reports
+    `memtotal_kb` and `degraded` (`<64 MiB` RAM, §2.3).
+  - `head/src/rf/{planner,roaming,store}.rs` implements country-aware non-DFS
+    backhaul-first channel planning (`HYSTERESIS_SCORE = 150`, nightly `03:00 UTC`
+    re-plan, peer-RSSI TX power step-down), SQLite WAL `rf.db` + `0600`
+    zeroized `ft.key` persistence, and unified 802.11r (`r0kh`/`r1kh`),
+    802.11k (`rrm_neighbor`), 802.11v (`bss_transition`), and `config/usteer`
+    generation (omitting `config/usteer` on `<64 MiB` degraded WIREs while
+    keeping backhaul O(1) and untouched).
+  - `headwire-wifi` honors `option backhaul_channel` in `config/headwire` on
+    `headwire.backhaul reload` (invoked by `headwire-apply`); `head` exposes
+    `GET /api/rf` (redacting FT keys), `POST /api/rf/replan`, and CLI
+    `head rf status` / `head rf plan`.
+  Verified on host by `test/rf/run.sh`.
 - **Hardware:** OpenWrt 25.12.5 SDK `.apk` packaging (`feed/sdk-build.sh`)
   targets `mediatek/filogic` (packaging `headwire`, `headwire-fabric`,
   `headwire-wifi`, `headwire-base`, and co-hosted `head`); bench is three
   GL-MT3000 units with `test/bench/hw-bench` and `test/bench/verify-dpp-4addr.sh`.
-- **Not started:** `test/harness/`, `rf/`, fleet `upgrade/` orchestration, and
+- **Not started:** `test/harness/`, fleet `upgrade/` orchestration, and
   `raft/` clustering.
 
 Phase 1 before Phase 2 was deliberate and still applies to everything next:

@@ -1,5 +1,6 @@
 //! Command `head` is the Headwires controller (design §7).
 
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -11,7 +12,7 @@ use serde::Serialize;
 use tokio::sync::watch;
 use tracing_subscriber::EnvFilter;
 
-use head::{asu, controller, gateway, hcl, intent, registry, render};
+use head::{asu, controller, gateway, hcl, intent, registry, render, rf};
 
 #[derive(Parser)]
 #[command(name = "head", about = "Headwires controller")]
@@ -36,6 +37,8 @@ enum Commands {
     Build(BuildArgs),
     /// Generate the hardware compatibility list (§2.5)
     Hcl(HclArgs),
+    /// Inspect or compute site-wide RF plans (§7.1)
+    Rf(RfArgs),
 }
 
 #[derive(Args)]
@@ -233,6 +236,30 @@ struct HclArgs {
     out: Option<PathBuf>,
 }
 
+#[derive(Args)]
+struct RfArgs {
+    /// Controller state directory
+    #[arg(long, global = true)]
+    state: Option<PathBuf>,
+    #[command(subcommand)]
+    action: RfAction,
+}
+
+#[derive(Subcommand)]
+enum RfAction {
+    /// Print the latest RF plan and stored telemetry as JSON
+    Status,
+    /// Run the offline RF planner against the current intent and stored telemetry
+    Plan {
+        /// Optional device JSON file applied to WIREs in the intent
+        #[arg(long)]
+        device: Option<PathBuf>,
+        /// Ignore hysteresis and switch to the lowest-score channels
+        #[arg(long)]
+        force: bool,
+    },
+}
+
 #[tokio::main]
 async fn main() {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
@@ -251,6 +278,7 @@ async fn main() {
         Commands::Render(args) => run_render(args),
         Commands::Build(args) => run_build(args).await,
         Commands::Hcl(args) => run_hcl(args).await,
+        Commands::Rf(args) => run_rf(args),
     };
 
     if let Err(err) = res {
@@ -529,6 +557,65 @@ async fn run_hcl(args: HclArgs) -> Result<()> {
         hcl::write_json(&mut out_writer, &entries)
     } else {
         hcl::write_markdown(&mut out_writer, &entries)
+    }
+}
+
+fn run_rf(args: RfArgs) -> Result<()> {
+    let state = args
+        .state
+        .ok_or_else(|| anyhow::anyhow!("--state is required"))?;
+
+    create_dir_0700(&state)?;
+    let rf_store = rf::RfStore::open(&state)?;
+
+    match args.action {
+        RfAction::Status => {
+            #[derive(Serialize)]
+            struct RfStatusOut {
+                plan: Option<rf::RfPlan>,
+                telemetry: Vec<rf::WireTelemetry>,
+            }
+            write_json(&RfStatusOut {
+                plan: rf_store.latest_plan()?,
+                telemetry: rf_store.all_telemetry()?,
+            })
+        }
+        RfAction::Plan { device, force } => {
+            let intent_store = intent::Store::open(&state.join("intent.db"))?;
+            let (it, _gen) = intent_store.current()?;
+            let dev = device
+                .map(|path| read_json::<render::Device>(&path))
+                .transpose()?
+                .unwrap_or_default();
+            let mut devices = BTreeMap::new();
+            for w in &it.wires {
+                devices.insert(w.wire_id.clone(), dev.clone());
+            }
+            let all_telemetry = rf_store.all_telemetry()?;
+            let prev = rf_store.latest_plan()?;
+            let mut new_plan = rf::plan(&it, &devices, &all_telemetry, prev.as_ref(), force);
+            let changed = match prev.as_ref() {
+                None => true,
+                Some(p) => !rf::plan_assignments_equal(p, &new_plan),
+            };
+            if changed {
+                let version = rf_store.save_plan(&new_plan)?;
+                new_plan.version = version;
+            } else if let Some(existing) = prev {
+                new_plan = existing;
+            }
+            #[derive(Serialize)]
+            struct RfPlanOut {
+                plan: rf::RfPlan,
+                changed: bool,
+                telemetry_count: usize,
+            }
+            write_json(&RfPlanOut {
+                plan: new_plan,
+                changed,
+                telemetry_count: all_telemetry.len(),
+            })
+        }
     }
 }
 

@@ -61,6 +61,9 @@ pub struct RadioInfo {
     pub band: String,
 }
 
+/// §2.3 RAM threshold in KiB (64 MiB) below which a WIRE runs in degraded mode.
+pub const DEGRADED_MEM_THRESHOLD_KB: u64 = 65_536;
+
 /// Hardware summary returned by `headwire.device.info` (matches `render::Device`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceInfo {
@@ -69,6 +72,10 @@ pub struct DeviceInfo {
     pub radios: Vec<RadioInfo>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dpp_netaccesskey_pub: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memtotal_kb: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub degraded: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -101,6 +108,33 @@ struct BoardNetEntry {
     ports: Vec<String>,
 }
 
+/// Parses `MemTotal:` (in KiB) from `/proc/meminfo` text.
+pub fn parse_meminfo_total_kb(raw: &str) -> Option<u64> {
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("MemTotal:") {
+            let num = rest.split_whitespace().next()?;
+            return num.parse::<u64>().ok();
+        }
+    }
+    None
+}
+
+/// Reads `MemTotal` from `<HW_PREFIX>/proc/meminfo`, allowing `HW_MEMTOTAL_KB`
+/// override strictly when `HW_PREFIX` is non-empty (tests only).
+fn read_memtotal_kb(paths: &Paths) -> Option<u64> {
+    if paths.is_prefixed() {
+        if let Ok(val) = std::env::var("HW_MEMTOTAL_KB") {
+            if let Ok(kb) = val.trim().parse::<u64>() {
+                return Some(kb);
+            }
+        }
+    }
+    fs::read_to_string(&paths.meminfo)
+        .ok()
+        .and_then(|raw| parse_meminfo_total_kb(&raw))
+}
+
 /// Discover board ID, Ethernet ports, and wireless radios under `paths`.
 pub fn discover(paths: &Paths) -> DeviceInfo {
     let (board, ports) = read_board_json(&paths.board_json);
@@ -109,11 +143,15 @@ pub fn discover(paths: &Paths) -> DeviceInfo {
         radios = discover_sysfs_radios(&paths.ieee80211_dir);
     }
     let dpp_netaccesskey_pub = identity::load_dpp_pub_hex(&paths.root);
+    let memtotal_kb = read_memtotal_kb(paths);
+    let degraded = memtotal_kb.map(|kb| kb < DEGRADED_MEM_THRESHOLD_KB);
     DeviceInfo {
         board,
         ports,
         radios,
         dpp_netaccesskey_pub,
+        memtotal_kb,
+        degraded,
     }
 }
 
@@ -734,6 +772,8 @@ config wifi-device 'radio4'
                 band: "2g".to_string(),
             }],
             dpp_netaccesskey_pub: None,
+            memtotal_kb: None,
+            degraded: None,
         };
         let val = serde_json::to_value(&info).unwrap();
         assert_eq!(
@@ -755,5 +795,36 @@ config wifi-device 'radio4'
         assert_eq!(info.dpp_netaccesskey_pub, Some(id.dpp_pub_hex.clone()));
         let val = serde_json::to_value(&info).unwrap();
         assert_eq!(val["dpp_netaccesskey_pub"], id.dpp_pub_hex);
+    }
+
+    #[test]
+    fn discover_reads_meminfo_and_marks_degraded_below_64mib() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(dir.path().to_str().unwrap());
+
+        // Without /proc/meminfo, fields are omitted.
+        let empty = discover(&paths);
+        assert_eq!(empty.memtotal_kb, None);
+        assert_eq!(empty.degraded, None);
+        let val = serde_json::to_value(&empty).unwrap();
+        assert!(val.get("memtotal_kb").is_none());
+        assert!(val.get("degraded").is_none());
+
+        // Below 65536 KiB -> degraded = true.
+        fs::create_dir_all(paths.meminfo.parent().unwrap()).unwrap();
+        fs::write(
+            &paths.meminfo,
+            "MemTotal:          65535 kB\nMemFree:           12345 kB\n",
+        )
+        .unwrap();
+        let low = discover(&paths);
+        assert_eq!(low.memtotal_kb, Some(65_535));
+        assert_eq!(low.degraded, Some(true));
+
+        // Exactly 65536 KiB -> degraded = false.
+        fs::write(&paths.meminfo, "MemTotal:          65536 kB\n").unwrap();
+        let ok = discover(&paths);
+        assert_eq!(ok.memtotal_kb, Some(65_536));
+        assert_eq!(ok.degraded, Some(false));
     }
 }

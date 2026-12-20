@@ -158,6 +158,12 @@ struct MeshingRequest {
     wire_id: Option<String>,
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct RfReplanRequest {
+    #[serde(default)]
+    force: bool,
+}
+
 /// Builds the axum [`Router`] for the local HEAD HTTP UI/API.
 pub fn router(ctrl: Arc<Controller>) -> Router {
     Router::new()
@@ -178,6 +184,8 @@ pub fn router(ctrl: Arc<Controller>) -> Router {
         .route("/api/wires/revoke", post(wire_revoke))
         .route("/api/fabric/arm-port", post(fabric_arm_port))
         .route("/api/fabric/meshing", post(fabric_meshing))
+        .route("/api/rf", get(rf_status))
+        .route("/api/rf/replan", post(rf_replan))
         .with_state(ctrl)
 }
 
@@ -435,6 +443,31 @@ async fn fabric_meshing(
         "enabled": req.enabled,
         "wire_id": wire_id,
     })))
+}
+
+async fn rf_status(State(ctrl): State<Arc<Controller>>) -> Result<impl IntoResponse, ApiError> {
+    let snap = ctrl
+        .rf_status()
+        .map_err(|e| ApiError::from_anyhow(e, StatusCode::INTERNAL_SERVER_ERROR))?;
+    Ok(Json(snap))
+}
+
+async fn rf_replan(
+    State(ctrl): State<Arc<Controller>>,
+    body: axum::body::Bytes,
+) -> Result<impl IntoResponse, ApiError> {
+    let force = if body.iter().all(|b| b.is_ascii_whitespace()) {
+        false
+    } else {
+        let req: RfReplanRequest = serde_json::from_slice(&body)
+            .map_err(|e| ApiError(StatusCode::BAD_REQUEST, format!("invalid json body: {e}")))?;
+        req.force
+    };
+    let res = ctrl
+        .run_rf_plan(force)
+        .await
+        .map_err(|e| ApiError::from_anyhow(e, StatusCode::INTERNAL_SERVER_ERROR))?;
+    Ok(Json(res))
 }
 
 #[cfg(test)]
@@ -1593,6 +1626,177 @@ mod tests {
 
         let _ = mw_close.send(true);
         let _ = gw_shutdown.send(true);
+        let _ = http_shutdown.send(true);
+        http_server.await.unwrap();
+        ctrl.close();
+    }
+
+    #[tokio::test]
+    async fn http_rf_status_redacts_ft_keys_and_replan_handles_optional_body() {
+        const SITE_ID: &str = "http-rf-site";
+        let dir = TempDir::new().unwrap();
+        let ctrl = Arc::new(
+            Controller::open(Config {
+                state_dir: dir.path().to_path_buf(),
+                site_id: SITE_ID.to_string(),
+                device: Some(crate::render::Device {
+                    board: "mock-ap".to_string(),
+                    ports: vec![],
+                    radios: vec![
+                        crate::render::Radio {
+                            name: "radio0".to_string(),
+                            path: "soc/w0".to_string(),
+                            band: "2g".to_string(),
+                        },
+                        crate::render::Radio {
+                            name: "radio1".to_string(),
+                            path: "soc/w1".to_string(),
+                            band: "5g".to_string(),
+                        },
+                    ],
+                    degraded: false,
+                    memtotal_kb: None,
+                }),
+                device_for: None,
+                disable_discovery: true,
+            })
+            .unwrap(),
+        );
+
+        let (base, http_shutdown, http_server) = spawn_http(Arc::clone(&ctrl)).await;
+        let client = reqwest::Client::new();
+
+        // Before any intent generation: GET /api/rf succeeds empty, POST /api/rf/replan returns 409.
+        let pre: Value = client
+            .get(format!("{base}/api/rf"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(pre["plan"].is_null());
+        assert_eq!(pre["telemetry"], json!([]));
+        assert_eq!(pre["roaming_summary"], json!({}));
+
+        let pre_replan = client
+            .post(format!("{base}/api/rf/replan"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(pre_replan.status(), StatusCode::CONFLICT);
+
+        // Propose intent with two WIREs and one SSID.
+        let wa = "010203040501";
+        let wb = "010203040502";
+        let it = Intent {
+            site: Site {
+                site_id: SITE_ID.to_string(),
+                name: "RF".to_string(),
+                domain: "lan".to_string(),
+                country: "US".to_string(),
+                mgmt_vlan: 4094,
+                meshing: true,
+                ..Default::default()
+            },
+            ssids: vec![crate::intent::Ssid {
+                name: "GuestNet".to_string(),
+                vlan: 0,
+                passphrase: "password123".to_string(),
+                security: "sae-mixed".to_string(),
+                bands: vec![],
+                isolate: false,
+            }],
+            wires: vec![
+                Wire {
+                    wire_id: wa.to_string(),
+                    pubkey: "k1".to_string(),
+                    name: "ap-a".to_string(),
+                    ..Default::default()
+                },
+                Wire {
+                    wire_id: wb.to_string(),
+                    pubkey: "k2".to_string(),
+                    name: "ap-b".to_string(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        ctrl.intent.propose(&it, "tester", "initial").unwrap();
+
+        // Malformed JSON returns 400.
+        let bad = client
+            .post(format!("{base}/api/rf/replan"))
+            .header("content-type", "application/json")
+            .body("{not-json")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+
+        // Empty body defaults force=false and creates plan v1.
+        let r1 = client
+            .post(format!("{base}/api/rf/replan"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r1.status(), StatusCode::OK);
+        let r1_body: Value = r1.json().await.unwrap();
+        assert_eq!(r1_body["changed"], true);
+        assert_eq!(r1_body["plan"]["version"], 1);
+        assert_eq!(r1_body["telemetry_count"], 0);
+
+        // Explicit { "force": true } works and returns unchanged when already optimal.
+        let r2 = client
+            .post(format!("{base}/api/rf/replan"))
+            .json(&json!({ "force": true }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r2.status(), StatusCode::OK);
+        let r2_body: Value = r2.json().await.unwrap();
+        assert_eq!(r2_body["changed"], false);
+        assert_eq!(r2_body["plan"]["version"], 1);
+
+        // GET /api/rf returns plan and roaming_summary without leaking any FT key material.
+        let st_raw = client
+            .get(format!("{base}/api/rf"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        let k_ab = crate::rf::pairwise_ft_key(ctrl.rf.ft_secret(), SITE_ID, "GuestNet", wa, wb);
+        let k_ba = crate::rf::pairwise_ft_key(ctrl.rf.ft_secret(), SITE_ID, "GuestNet", wb, wa);
+        assert!(!st_raw.contains(&k_ab), "GET /api/rf leaked FT key k_ab");
+        assert!(!st_raw.contains(&k_ba), "GET /api/rf leaked FT key k_ba");
+        assert!(
+            !st_raw.contains(&hex::encode(ctrl.rf.ft_secret())),
+            "GET /api/rf leaked FT master secret"
+        );
+        let st: Value = serde_json::from_str(&st_raw).unwrap();
+        assert_eq!(st["plan"]["version"], 1);
+        assert_eq!(
+            st["roaming_summary"][wa]["bss"]["radio1"]["GuestNet"]["r0kh_count"],
+            4
+        );
+        assert_eq!(
+            st["roaming_summary"][wa]["bss"]["radio1"]["GuestNet"]["r1kh_count"],
+            4
+        );
+        assert_eq!(
+            st["roaming_summary"][wa]["bss"]["radio1"]["GuestNet"]["rrm_neighbors_count"],
+            3
+        );
+        assert!(st["roaming_summary"][wa]["bss"]["radio1"]["GuestNet"]
+            .get("r0kh")
+            .is_none());
+        assert!(st["roaming_summary"][wa]["bss"]["radio1"]["GuestNet"]
+            .get("r1kh")
+            .is_none());
+
         let _ = http_shutdown.send(true);
         http_server.await.unwrap();
         ctrl.close();

@@ -11,6 +11,7 @@ pub use tarball::pack_tarball;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
 use anyhow::{bail, Context, Result};
@@ -23,7 +24,7 @@ use tokio::sync::{watch, Mutex as AsyncMutex};
 use tokio::task::{JoinHandle, JoinSet};
 use tracing::{info, warn};
 
-use crate::{discovery, gateway, intent, registry, render, ubus};
+use crate::{discovery, gateway, intent, registry, render, rf, ubus};
 
 /// Returned when an operation requires a connected WIRE session that is absent.
 #[derive(Debug, thiserror::Error)]
@@ -222,6 +223,46 @@ pub struct FabricStatusSnapshot {
     pub alerts: Vec<FabricAlert>,
 }
 
+/// Result returned by [`Controller::run_rf_plan`] and `POST /api/rf/replan`.
+#[derive(Debug, Clone, Serialize)]
+pub struct RfReplanResult {
+    pub plan: rf::RfPlan,
+    pub changed: bool,
+    pub telemetry_count: usize,
+}
+
+/// Redacted per-BSS roaming summary (omits pairwise `r0kh`/`r1kh` FT keys).
+#[derive(Debug, Clone, Serialize)]
+pub struct BssRoamingSummary {
+    pub macaddr: String,
+    pub mobility_domain: String,
+    pub nasid: String,
+    pub wpa_key_mgmt: String,
+    pub r0kh_count: usize,
+    pub r1kh_count: usize,
+    pub rrm_neighbors_count: usize,
+}
+
+/// Redacted per-WIRE roaming summary (omits pairwise `r0kh`/`r1kh` FT keys).
+#[derive(Debug, Clone, Serialize)]
+pub struct WireRoamingSummary {
+    pub usteer_enabled: bool,
+    pub usteer_ssids: Vec<String>,
+    pub usteer_peer_addrs: Vec<String>,
+    /// Outer key: `radio_name`, inner key: `ssid_name`.
+    pub bss: BTreeMap<String, BTreeMap<String, BssRoamingSummary>>,
+}
+
+/// Read-only RF status snapshot exposed by `GET /api/rf` and
+/// [`Controller::rf_status`]. Never exposes pairwise FT keys.
+#[derive(Debug, Clone, Serialize)]
+pub struct RfStatusSnapshot {
+    pub plan: Option<rf::RfPlan>,
+    pub telemetry: Vec<rf::WireTelemetry>,
+    /// Keyed by `wire_id`.
+    pub roaming_summary: BTreeMap<String, WireRoamingSummary>,
+}
+
 /// Optional per-wire device lookup callback.
 pub type DeviceLookup = Arc<dyn Fn(&str) -> Option<render::Device> + Send + Sync>;
 
@@ -256,9 +297,12 @@ struct ControllerInner {
     site_id: String,
     registry: Arc<registry::Registry>,
     intent: Arc<intent::Store>,
+    rf: Arc<rf::RfStore>,
     device: Option<render::Device>,
     device_for: Option<DeviceLookup>,
     discovered_devices: StdMutex<HashMap<String, render::Device>>,
+    reconcile_epoch: AtomicU64,
+    pushed_epoch: StdMutex<HashMap<String, u64>>,
     alerts: StdMutex<VecDeque<FabricAlert>>,
     dpp_relay_log: StdMutex<VecDeque<DppRelayEvent>>,
     disable_discovery: bool,
@@ -294,6 +338,25 @@ impl ControllerInner {
             .cloned()
     }
 
+    fn devices_for_intent(
+        &self,
+        it: &intent::Intent,
+        override_wire: Option<(&str, &render::Device)>,
+    ) -> BTreeMap<String, render::Device> {
+        let mut out = BTreeMap::new();
+        for w in &it.wires {
+            if let Some((oid, odev)) = override_wire {
+                if w.wire_id == oid {
+                    out.insert(w.wire_id.clone(), odev.clone());
+                    continue;
+                }
+            }
+            let dev = self.cached_device_for_wire(&w.wire_id).unwrap_or_default();
+            out.insert(w.wire_id.clone(), dev);
+        }
+        out
+    }
+
     fn push_alert(&self, wire_id: String, message: String) {
         let mut alerts = self.alerts.lock().unwrap();
         while alerts.len() >= MAX_FABRIC_ALERTS {
@@ -327,6 +390,7 @@ pub struct Controller {
     pub static_key: gateway::Keypair,
     pub registry: Arc<registry::Registry>,
     pub intent: Arc<intent::Store>,
+    pub rf: Arc<rf::RfStore>,
     pub gateway: Arc<gateway::Server>,
 
     inner: Arc<ControllerInner>,
@@ -334,8 +398,8 @@ pub struct Controller {
 
 impl Controller {
     /// Opens or initializes the controller's state directory (`head.key`,
-    /// `registry.db` + `signing.key`, `intent.db`) and returns a ready
-    /// [`Controller`].
+    /// `registry.db` + `signing.key`, `intent.db`, `rf.db` + `ft.key`) and
+    /// returns a ready [`Controller`].
     pub fn open(cfg: Config) -> Result<Self> {
         if cfg.state_dir.as_os_str().is_empty() {
             bail!("state directory is required");
@@ -357,13 +421,18 @@ impl Controller {
             intent::Store::open(&cfg.state_dir.join("intent.db")).context("open intent store")?,
         );
 
+        let rf_store = Arc::new(rf::RfStore::open(&cfg.state_dir).context("open rf store")?);
+
         let inner = Arc::new(ControllerInner {
             site_id: cfg.site_id.clone(),
             registry: Arc::clone(&reg),
             intent: Arc::clone(&store),
+            rf: Arc::clone(&rf_store),
             device: cfg.device,
             device_for: cfg.device_for,
             discovered_devices: StdMutex::new(HashMap::new()),
+            reconcile_epoch: AtomicU64::new(0),
+            pushed_epoch: StdMutex::new(HashMap::new()),
             alerts: StdMutex::new(VecDeque::new()),
             dpp_relay_log: StdMutex::new(VecDeque::new()),
             disable_discovery: cfg.disable_discovery,
@@ -398,6 +467,7 @@ impl Controller {
             static_key,
             registry: reg,
             intent: store,
+            rf: rf_store,
             gateway: gw,
             inner,
         })
@@ -1137,48 +1207,136 @@ impl Controller {
 
         info!(addr = %local_addr, site_id = %self.site_id, "controller listening");
 
-        self.gateway.serve(listener, shutdown).await
+        let replan_inner = Arc::clone(&self.inner);
+        let mut replan_shutdown = shutdown.clone();
+        let replan_task = tokio::spawn(async move {
+            loop {
+                if *replan_shutdown.borrow() {
+                    break;
+                }
+                let wait =
+                    duration_until_next_utc_hour(chrono::Utc::now(), rf::NIGHTLY_REPLAN_HOUR_UTC);
+                info!(
+                    wait_secs = wait.as_secs(),
+                    hour_utc = rf::NIGHTLY_REPLAN_HOUR_UTC,
+                    "scheduled nightly RF re-plan"
+                );
+                tokio::select! {
+                    _ = tokio::time::sleep(wait) => {
+                        match run_rf_plan_inner(&replan_inner, false).await {
+                            Ok(res) => {
+                                info!(
+                                    version = res.plan.version,
+                                    changed = res.changed,
+                                    telemetry_count = res.telemetry_count,
+                                    "nightly RF re-plan completed"
+                                );
+                            }
+                            Err(err) if err.chain().any(|e| e.is::<intent::NoGenerationsError>()) => {
+                                info!("nightly RF re-plan skipped: no intent generation");
+                            }
+                            Err(err) => {
+                                warn!(%err, "nightly RF re-plan failed");
+                            }
+                        }
+                    }
+                    res = replan_shutdown.changed() => {
+                        if res.is_err() || *replan_shutdown.borrow() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+
+        let res = self.gateway.serve(listener, shutdown).await;
+        replan_task.abort();
+        res
     }
 
     /// Reconciles all currently connected WIREs against the current intent
     /// generation.
     pub async fn reconcile_all(&self) {
-        let list: Vec<Arc<WireSession>> = {
-            let tables = self.inner.sessions.lock().unwrap();
-            tables.by_wire.values().cloned().collect()
+        reconcile_all_inner(&self.inner).await;
+    }
+
+    /// Polls `headwire.wifi survey` on every connected WIRE, persists valid
+    /// telemetry in `self.rf`, and returns the collected snapshots.
+    pub async fn collect_rf_telemetry(&self) -> Result<Vec<rf::WireTelemetry>> {
+        collect_rf_telemetry_inner(&self.inner).await
+    }
+
+    /// Collects fresh RF telemetry from connected WIREs, recomputes the
+    /// site-wide RF plan, persists it if changed (or if none exists), and
+    /// reconciles all connected WIREs at the current intent generation.
+    pub async fn run_rf_plan(&self, force: bool) -> Result<RfReplanResult> {
+        run_rf_plan_inner(&self.inner, force).await
+    }
+
+    /// Returns the latest RF plan, stored telemetry, and a redacted roaming
+    /// summary (never exposing pairwise `r0kh`/`r1kh` FT keys).
+    pub fn rf_status(&self) -> Result<RfStatusSnapshot> {
+        let plan = self.rf.latest_plan().context("load latest RF plan")?;
+        let telemetry = self
+            .rf
+            .all_telemetry()
+            .context("load persisted RF telemetry")?;
+        let roaming_summary = match self.intent.current() {
+            Ok((it, _)) => {
+                let devices = self.inner.devices_for_intent(&it, None);
+                let site_roaming =
+                    rf::generate_site_roaming(&it, &devices, plan.as_ref(), self.rf.ft_secret());
+                site_roaming
+                    .wires
+                    .into_iter()
+                    .map(|(wire_id, cfg)| {
+                        let bss = cfg
+                            .bss
+                            .into_iter()
+                            .map(|(radio_name, ssid_map)| {
+                                let summaries = ssid_map
+                                    .into_iter()
+                                    .map(|(ssid_name, b)| {
+                                        (
+                                            ssid_name,
+                                            BssRoamingSummary {
+                                                macaddr: b.macaddr,
+                                                mobility_domain: b.mobility_domain,
+                                                nasid: b.nasid,
+                                                wpa_key_mgmt: b.wpa_key_mgmt,
+                                                r0kh_count: b.r0kh.len(),
+                                                r1kh_count: b.r1kh.len(),
+                                                rrm_neighbors_count: b.rrm_neighbors.len(),
+                                            },
+                                        )
+                                    })
+                                    .collect();
+                                (radio_name, summaries)
+                            })
+                            .collect();
+                        (
+                            wire_id,
+                            WireRoamingSummary {
+                                usteer_enabled: cfg.usteer_enabled,
+                                usteer_ssids: cfg.usteer_ssids,
+                                usteer_peer_addrs: cfg.usteer_peer_addrs,
+                                bss,
+                            },
+                        )
+                    })
+                    .collect()
+            }
+            Err(err) if err.downcast_ref::<intent::NoGenerationsError>().is_some() => {
+                BTreeMap::new()
+            }
+            Err(err) => return Err(err).context("intent current"),
         };
 
-        let mut join_set = JoinSet::new();
-        for ws in list {
-            let inner = Arc::clone(&self.inner);
-            join_set.spawn(async move {
-                let mut rx = ws.ready_rx.clone();
-                let client = loop {
-                    let state = rx.borrow().clone();
-                    match state {
-                        SessionReady::Pending => {
-                            tokio::select! {
-                                biased;
-                                _ = ws.session.wait_closed() => return,
-                                res = rx.changed() => {
-                                    if res.is_err() {
-                                        return;
-                                    }
-                                }
-                            }
-                        }
-                        SessionReady::Ready(cl) => break cl,
-                        SessionReady::Failed => return,
-                    }
-                };
-
-                if let Err(err) = reconcile(&inner, &ws, &client).await {
-                    warn!(wire_id = %ws.wire_id, %err, "reconcile failed");
-                }
-            });
-        }
-
-        while join_set.join_next().await.is_some() {}
+        Ok(RfStatusSnapshot {
+            plan,
+            telemetry,
+            roaming_summary,
+        })
     }
 
     /// Pushes the latest `wires.signed` list to every currently connected WIRE
@@ -1496,6 +1654,146 @@ impl Controller {
         self.reconcile_all().await;
         Ok(gen)
     }
+}
+
+async fn reconcile_all_inner(inner: &Arc<ControllerInner>) {
+    let list: Vec<Arc<WireSession>> = {
+        let tables = inner.sessions.lock().unwrap();
+        tables.by_wire.values().cloned().collect()
+    };
+
+    let mut join_set = JoinSet::new();
+    for ws in list {
+        let peer_inner = Arc::clone(inner);
+        join_set.spawn(async move {
+            let Some(client) = wait_session_ready(&ws).await else {
+                return;
+            };
+            if let Err(err) = reconcile(&peer_inner, &ws, &client).await {
+                warn!(wire_id = %ws.wire_id, %err, "reconcile failed");
+            }
+        });
+    }
+
+    while join_set.join_next().await.is_some() {}
+}
+
+async fn collect_rf_telemetry_inner(inner: &ControllerInner) -> Result<Vec<rf::WireTelemetry>> {
+    let list: Vec<Arc<WireSession>> = {
+        let tables = inner.sessions.lock().unwrap();
+        tables.by_wire.values().cloned().collect()
+    };
+
+    let mut join_set = JoinSet::new();
+    for ws in list {
+        join_set.spawn(async move {
+            let client = wait_session_ready(&ws).await?;
+            let reply = match tokio::time::timeout(
+                std::time::Duration::from_secs(15),
+                client.call("headwire.wifi", "survey", Map::new()),
+            )
+            .await
+            {
+                Ok(Ok(r)) => r,
+                Ok(Err(err)) if is_ubus_missing(&err) => return None,
+                Ok(Err(err)) => {
+                    warn!(wire_id = %ws.wire_id, %err, "headwire.wifi survey failed");
+                    return None;
+                }
+                Err(_) => {
+                    warn!(wire_id = %ws.wire_id, "headwire.wifi survey timed out");
+                    return None;
+                }
+            };
+            let radios: Vec<rf::RadioTelemetry> = match reply.get("radios") {
+                Some(val) => match serde_json::from_value(val.clone()) {
+                    Ok(r) => r,
+                    Err(err) => {
+                        warn!(
+                            wire_id = %ws.wire_id,
+                            %err,
+                            "failed to parse headwire.wifi survey radios"
+                        );
+                        return None;
+                    }
+                },
+                None => Vec::new(),
+            };
+            Some(rf::WireTelemetry {
+                wire_id: ws.wire_id.clone(),
+                radios,
+            })
+        });
+    }
+
+    let mut collected = Vec::new();
+    while let Some(res) = join_set.join_next().await {
+        if let Ok(Some(telemetry)) = res {
+            inner
+                .rf
+                .record_telemetry(&telemetry)
+                .with_context(|| format!("persist telemetry for {}", telemetry.wire_id))?;
+            collected.push(telemetry);
+        }
+    }
+    collected.sort_by(|a, b| a.wire_id.cmp(&b.wire_id));
+    Ok(collected)
+}
+
+async fn run_rf_plan_inner(inner: &Arc<ControllerInner>, force: bool) -> Result<RfReplanResult> {
+    if let Err(err) = collect_rf_telemetry_inner(inner).await {
+        warn!(%err, "failed to collect RF telemetry before replan; continuing with stored data");
+    }
+
+    let all_telemetry = inner
+        .rf
+        .all_telemetry()
+        .context("load persisted RF telemetry")?;
+    let (it, _gen) = inner
+        .intent
+        .current()
+        .context("no intent generation exists")?;
+    let devices = inner.devices_for_intent(&it, None);
+    let prev = inner.rf.latest_plan().context("load latest RF plan")?;
+
+    let mut new_plan = rf::plan(&it, &devices, &all_telemetry, prev.as_ref(), force);
+    let changed = match prev.as_ref() {
+        None => true,
+        Some(p) => !rf::plan_assignments_equal(p, &new_plan),
+    };
+
+    if changed {
+        let version = inner.rf.save_plan(&new_plan).context("save RF plan")?;
+        new_plan.version = version;
+        inner.reconcile_epoch.fetch_add(1, Ordering::AcqRel);
+        reconcile_all_inner(inner).await;
+    } else if let Some(existing) = prev {
+        new_plan = existing;
+    }
+
+    Ok(RfReplanResult {
+        plan: new_plan,
+        changed,
+        telemetry_count: all_telemetry.len(),
+    })
+}
+
+fn duration_until_next_utc_hour(
+    now: chrono::DateTime<chrono::Utc>,
+    hour: u32,
+) -> std::time::Duration {
+    use chrono::{Duration as ChronoDuration, NaiveTime, TimeZone, Utc};
+    let target_time = NaiveTime::from_hms_opt(hour, 0, 0).expect("valid UTC hour");
+    let today_target = now.date_naive().and_time(target_time);
+    let next_naive = if today_target > now.naive_utc() {
+        today_target
+    } else {
+        today_target + ChronoDuration::days(1)
+    };
+    let next = Utc.from_utc_datetime(&next_naive);
+    (next - now)
+        .to_std()
+        .unwrap_or_else(|_| std::time::Duration::from_secs(60))
 }
 
 async fn wait_session_ready(ws: &WireSession) -> Option<Arc<ubus::Client>> {
@@ -1937,7 +2235,7 @@ fn cleanup_session(inner: &ControllerInner, ws: &Arc<WireSession>) {
 }
 
 async fn discover_device(
-    inner: &ControllerInner,
+    inner: &Arc<ControllerInner>,
     wire_id: &str,
     client: &ubus::Client,
 ) -> Result<render::Device> {
@@ -1948,7 +2246,7 @@ async fn discover_device(
 }
 
 async fn fetch_device_and_deliver_dpp(
-    inner: &ControllerInner,
+    inner: &Arc<ControllerInner>,
     wire_id: &str,
     client: &ubus::Client,
     cache_empty: bool,
@@ -1973,14 +2271,59 @@ async fn fetch_device_and_deliver_dpp(
         reply.contains_key("board") || reply.contains_key("ports") || reply.contains_key("radios");
     let dev: render::Device =
         serde_json::from_value(Value::Object(reply)).context("decode headwire.device info")?;
-    if cache_empty || has_hw {
-        inner
-            .discovered_devices
-            .lock()
-            .unwrap()
-            .insert(wire_id.to_string(), dev.clone());
+    let changed = if cache_empty || has_hw {
+        let mut map = inner.discovered_devices.lock().unwrap();
+        let prev = map.insert(wire_id.to_string(), dev.clone());
+        match prev {
+            None => !dev.radios.is_empty() || dev.degraded,
+            Some(old) => old.radios != dev.radios || old.degraded != dev.degraded,
+        }
+    } else {
+        false
+    };
+    if changed {
+        maybe_bump_roaming_epoch(inner, wire_id);
     }
     Ok(dev)
+}
+
+fn maybe_bump_roaming_epoch(inner: &Arc<ControllerInner>, trigger_wire_id: &str) {
+    let Ok((it, _)) = inner.intent.current() else {
+        return;
+    };
+    if it.wires.len() <= 1 || it.wire_by_id(trigger_wire_id).is_none() {
+        return;
+    }
+    let epoch = inner.reconcile_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+    let others: Vec<Arc<WireSession>> = {
+        let tables = inner.sessions.lock().unwrap();
+        tables
+            .by_wire
+            .values()
+            .filter(|ws| ws.wire_id != trigger_wire_id)
+            .cloned()
+            .collect()
+    };
+    if others.is_empty() {
+        return;
+    }
+    info!(
+        wire_id = %trigger_wire_id,
+        epoch,
+        peers = others.len(),
+        "device hardware changed; triggering roaming reconcile on peers"
+    );
+    for ws in others {
+        let peer_inner = Arc::clone(inner);
+        tokio::spawn(async move {
+            let Some(client) = wait_session_ready(&ws).await else {
+                return;
+            };
+            if let Err(err) = reconcile(&peer_inner, &ws, &client).await {
+                warn!(wire_id = %ws.wire_id, %err, "peer roaming reconcile failed");
+            }
+        });
+    }
 }
 
 fn is_ubus_missing(err: &anyhow::Error) -> bool {
@@ -1994,7 +2337,11 @@ fn is_ubus_missing(err: &anyhow::Error) -> bool {
     })
 }
 
-async fn reconcile(inner: &ControllerInner, ws: &WireSession, client: &ubus::Client) -> Result<()> {
+async fn reconcile(
+    inner: &Arc<ControllerInner>,
+    ws: &WireSession,
+    client: &ubus::Client,
+) -> Result<()> {
     let _guard = ws.reconcile_mu.lock().await;
 
     // 1. Read current safety status over ubus.
@@ -2033,14 +2380,24 @@ async fn reconcile(inner: &ControllerInner, ws: &WireSession, client: &ubus::Cli
         return Ok(());
     };
 
-    // 4. Check running generation.
-    if as_i64(status.get("generation")) == Some(gen) {
+    // 4. Check running generation and RF/roaming reconcile epoch.
+    let current_epoch = inner.reconcile_epoch.load(Ordering::Acquire);
+    let pushed_epoch = inner
+        .pushed_epoch
+        .lock()
+        .unwrap()
+        .get(&ws.wire_id)
+        .copied()
+        .unwrap_or(0);
+    if as_i64(status.get("generation")) == Some(gen)
+        && (current_epoch == 0 || pushed_epoch >= current_epoch)
+    {
         info!(wire_id = %ws.wire_id, generation = gen, "wire converged");
         return Ok(());
     }
 
-    // 5. Discover hardware if unconfigured, render config set, pack tarball,
-    // and push via headwire.safety apply.
+    // 5. Discover hardware if unconfigured, compute site-wide RF/roaming
+    // context, render config set, pack tarball, and push via headwire.safety apply.
     let dev = match discover_device(inner, &ws.wire_id, client).await {
         Ok(d) => d,
         Err(err) => {
@@ -2064,13 +2421,22 @@ async fn reconcile(inner: &ControllerInner, ws: &WireSession, client: &ubus::Cli
             }
         }
     };
-    let files = render::render(&it, w, &dev, gen)
+    let devices = inner.devices_for_intent(&it, Some((&ws.wire_id, &dev)));
+    let rf_plan = inner.rf.latest_plan().ok().flatten();
+    let site_roaming =
+        rf::generate_site_roaming(&it, &devices, rf_plan.as_ref(), inner.rf.ft_secret());
+    let ctx = render::RenderContext {
+        rf_plan: rf_plan.as_ref(),
+        roaming: site_roaming.wires.get(&w.wire_id),
+    };
+    let files = render::render_with_context(&it, w, &dev, gen, ctx)
         .with_context(|| format!("render wire {} gen {}", ws.wire_id, gen))?;
     let tgz = pack_tarball(&files).context("pack tarball")?;
 
     info!(
         wire_id = %ws.wire_id,
         generation = gen,
+        epoch = current_epoch,
         tarball_bytes = tgz.len(),
         "applying generation"
     );
@@ -2121,9 +2487,18 @@ async fn reconcile(inner: &ControllerInner, ws: &WireSession, client: &ubus::Cli
         return Err(err).context("safety confirm after apply");
     }
 
+    {
+        let mut pushed = inner.pushed_epoch.lock().unwrap();
+        let entry = pushed.entry(ws.wire_id.clone()).or_insert(0);
+        if current_epoch > *entry {
+            *entry = current_epoch;
+        }
+    }
+
     info!(
         wire_id = %ws.wire_id,
         generation = gen,
+        epoch = current_epoch,
         "generation applied and confirmed"
     );
     Ok(())
@@ -2514,6 +2889,97 @@ pub(crate) mod tests {
                         let obj_name = match obj_id {
                             DEVICE_OBJ_ID => "headwire.device",
                             TAILSCALE_OBJ_ID => "headwire.tailscale",
+                            _ => "headwire.safety",
+                        };
+                        let method = attrs
+                            .get(&ATTR_METHOD)
+                            .and_then(|raw| raw.strip_suffix(&[0]))
+                            .map(|b| String::from_utf8_lossy(b).into_owned())
+                            .unwrap_or_default();
+                        let args = attrs
+                            .get(&ATTR_DATA)
+                            .and_then(|raw| ubus::decode_msg(raw).ok());
+
+                        let (reply, drop_conn) = handler(obj_name, &method, args.as_ref());
+                        if drop_conn {
+                            self.close();
+                            return;
+                        }
+                        if let Some(reply_map) = reply {
+                            if let Ok(enc) = ubus::encode_msg(&reply_map) {
+                                let mut resp = Vec::new();
+                                put_plain_attr(&mut resp, ATTR_DATA, &enc);
+                                self.write_ubus_msg(UBUS_MSG_DATA, seq, obj_id, &resp);
+                            }
+                        }
+                        let mut st = Vec::new();
+                        put_plain_attr_u32(&mut st, ATTR_STATUS, 0);
+                        self.write_ubus_msg(UBUS_MSG_STATUS, seq, obj_id, &st);
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        pub(crate) async fn serve_mock_ubus_with_wifi<F>(mut self, mut handler: F)
+        where
+            F: FnMut(&str, &str, Option<&Map<String, Value>>) -> (Option<Map<String, Value>>, bool),
+        {
+            const UBUS_MSG_HELLO: u8 = 0;
+            const UBUS_MSG_STATUS: u8 = 1;
+            const UBUS_MSG_DATA: u8 = 2;
+            const UBUS_MSG_LOOKUP: u8 = 4;
+            const UBUS_MSG_INVOKE: u8 = 5;
+
+            const ATTR_STATUS: u8 = 1;
+            const ATTR_OBJ_PATH: u8 = 2;
+            const ATTR_OBJ_ID: u8 = 3;
+            const ATTR_METHOD: u8 = 4;
+            const ATTR_DATA: u8 = 7;
+
+            const SAFETY_OBJ_ID: u32 = 0x1234_5678;
+            const DEVICE_OBJ_ID: u32 = 0x1234_5679;
+            const TAILSCALE_OBJ_ID: u32 = 0x1234_567a;
+            const WIFI_OBJ_ID: u32 = 0x1234_567d;
+
+            self.write_ubus_msg(UBUS_MSG_HELLO, 0, 1, &[]);
+
+            while let Ok((typ, seq, _peer, body)) = self.read_ubus_msg().await {
+                let attrs = parse_plain_attrs(&body);
+                match typ {
+                    UBUS_MSG_LOOKUP => {
+                        let path = attrs
+                            .get(&ATTR_OBJ_PATH)
+                            .and_then(|raw| raw.strip_suffix(&[0]))
+                            .map(|b| String::from_utf8_lossy(b).into_owned())
+                            .unwrap_or_default();
+                        for (name, id) in [
+                            ("headwire.safety", SAFETY_OBJ_ID),
+                            ("headwire.device", DEVICE_OBJ_ID),
+                            ("headwire.tailscale", TAILSCALE_OBJ_ID),
+                            ("headwire.wifi", WIFI_OBJ_ID),
+                        ] {
+                            if path.is_empty() || path == name {
+                                let mut data = Vec::new();
+                                put_plain_attr_string(&mut data, ATTR_OBJ_PATH, name);
+                                put_plain_attr_u32(&mut data, ATTR_OBJ_ID, id);
+                                self.write_ubus_msg(UBUS_MSG_DATA, seq, 0, &data);
+                            }
+                        }
+                        let mut st = Vec::new();
+                        put_plain_attr_u32(&mut st, ATTR_STATUS, 0);
+                        self.write_ubus_msg(UBUS_MSG_STATUS, seq, 0, &st);
+                    }
+                    UBUS_MSG_INVOKE => {
+                        let obj_id = attrs
+                            .get(&ATTR_OBJ_ID)
+                            .filter(|raw| raw.len() >= 4)
+                            .map(|raw| u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]))
+                            .unwrap_or(SAFETY_OBJ_ID);
+                        let obj_name = match obj_id {
+                            DEVICE_OBJ_ID => "headwire.device",
+                            TAILSCALE_OBJ_ID => "headwire.tailscale",
+                            WIFI_OBJ_ID => "headwire.wifi",
                             _ => "headwire.safety",
                         };
                         let method = attrs
@@ -2975,6 +3441,7 @@ pub(crate) mod tests {
                     path: "platform/soc/wmac".to_string(),
                     band: "2g".to_string(),
                 }],
+                ..Default::default()
             }),
             device_for: None,
             disable_discovery: true,
@@ -3661,6 +4128,330 @@ pub(crate) mod tests {
         assert!(
             !entries_rev.iter().any(|e| e.pub_key == key_b.public),
             "revoked wire B key still present in pushed wires.signed"
+        );
+
+        let _ = mw_a_close.send(true);
+        let _ = mw_b_close.send(true);
+        let _ = shutdown_tx.send(true);
+        ctrl.close();
+    }
+
+    #[test]
+    fn test_duration_until_next_utc_hour() {
+        use chrono::{TimeZone, Utc};
+        let before = Utc.with_ymd_and_hms(2026, 12, 20, 2, 59, 30).unwrap();
+        assert_eq!(
+            duration_until_next_utc_hour(before, rf::NIGHTLY_REPLAN_HOUR_UTC),
+            Duration::from_secs(30)
+        );
+        let exact = Utc.with_ymd_and_hms(2026, 12, 20, 3, 0, 0).unwrap();
+        assert_eq!(
+            duration_until_next_utc_hour(exact, rf::NIGHTLY_REPLAN_HOUR_UTC),
+            Duration::from_secs(24 * 3600)
+        );
+        let after = Utc.with_ymd_and_hms(2026, 12, 20, 17, 0, 0).unwrap();
+        assert_eq!(
+            duration_until_next_utc_hour(after, rf::NIGHTLY_REPLAN_HOUR_UTC),
+            Duration::from_secs(10 * 3600)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_controller_rf_telemetry_replan_same_gen_and_roaming_membership_change() {
+        const SITE_ID: &str = "rf-ctrl-site";
+        let state_dir = TempDir::new().unwrap();
+        let ctrl = Controller::open(Config {
+            state_dir: state_dir.path().to_path_buf(),
+            site_id: SITE_ID.to_string(),
+            device: None,
+            device_for: None,
+            disable_discovery: true,
+        })
+        .expect("Controller::open");
+
+        let key_a = gateway::generate_keypair();
+        let pa = ctrl
+            .registry
+            .report_pending(&key_a.public, "seed", "cli")
+            .unwrap()
+            .unwrap();
+        ctrl.registry.approve(&pa.wire_id, "tester").unwrap();
+
+        let key_b = gateway::generate_keypair();
+        let pb = ctrl
+            .registry
+            .report_pending(&key_b.public, "seed", "cli")
+            .unwrap()
+            .unwrap();
+        ctrl.registry.approve(&pb.wire_id, "tester").unwrap();
+
+        let it = intent::Intent {
+            site: intent::Site {
+                site_id: SITE_ID.to_string(),
+                name: "RF Site".to_string(),
+                domain: "lan".to_string(),
+                country: "US".to_string(),
+                mgmt_vlan: 4094,
+                meshing: true,
+                ..Default::default()
+            },
+            ssids: vec![intent::Ssid {
+                name: "HomeWiFi".to_string(),
+                vlan: 0,
+                passphrase: "password123".to_string(),
+                security: "sae-mixed".to_string(),
+                bands: vec![],
+                isolate: false,
+            }],
+            wires: vec![
+                intent::Wire {
+                    wire_id: pa.wire_id.clone(),
+                    pubkey: hex::encode(key_a.public),
+                    name: "ap-a".to_string(),
+                    ..Default::default()
+                },
+                intent::Wire {
+                    wire_id: pb.wire_id.clone(),
+                    pubkey: hex::encode(key_b.public),
+                    name: "ap-b".to_string(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let gen1 = ctrl.intent.propose(&it, "tester", "initial").unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let gw = Arc::clone(&ctrl.gateway);
+        tokio::spawn(async move {
+            let _ = gw.serve(listener, shutdown_rx).await;
+        });
+
+        // Connect WIRE A with headwire.wifi survey reporting congestion on ch 36 and clean ch 149.
+        let (a_apply_tx, mut a_apply_rx) = mpsc::channel::<Vec<u8>>(8);
+        let mut a_gen = 0i64;
+        let mut a_cp = false;
+        let mw_a = MockWire::dial(addr, &key_a, &ctrl.static_key.public, SITE_ID).await;
+        let mw_a_close = mw_a.close_tx.clone();
+        tokio::spawn(async move {
+            mw_a.serve_mock_ubus_with_wifi(move |obj, method, args| match (obj, method) {
+                ("headwire.device", "info") => {
+                    let mut m = Map::new();
+                    m.insert("board".to_string(), json!("mock-ap"));
+                    m.insert("ports".to_string(), json!([]));
+                    m.insert(
+                        "radios".to_string(),
+                        json!([
+                            { "name": "radio0", "path": "soc/w0", "band": "2g" },
+                            { "name": "radio1", "path": "soc/w1", "band": "5g" }
+                        ]),
+                    );
+                    (Some(m), false)
+                }
+                ("headwire.wifi", "survey") => {
+                    let mut m = Map::new();
+                    m.insert(
+                        "radios".to_string(),
+                        json!([{
+                            "device": "radio1",
+                            "band": "5g",
+                            "surveys": [
+                                { "freq_mhz": 5180, "channel": 36, "in_use": true, "noise_dbm": -78, "active_ms": 1000, "busy_ms": 900, "busy_pct": 90 },
+                                { "freq_mhz": 5745, "channel": 149, "in_use": false, "noise_dbm": -96, "active_ms": 1000, "busy_ms": 20, "busy_pct": 2 }
+                            ],
+                            "neighbors": []
+                        }]),
+                    );
+                    (Some(m), false)
+                }
+                ("headwire.safety", "status") => {
+                    let mut m = Map::new();
+                    m.insert("generation".to_string(), json!(a_gen));
+                    m.insert("confirm_pending".to_string(), json!(a_cp));
+                    (Some(m), false)
+                }
+                ("headwire.safety", "apply") => {
+                    if let Some(b64) = args
+                        .and_then(|a| a.get("tarball_b64"))
+                        .and_then(Value::as_str)
+                    {
+                        if let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(b64) {
+                            if let Ok(manifest) = read_manifest_from_tarball(&raw) {
+                                a_gen = manifest.generation;
+                            }
+                            let _ = a_apply_tx.try_send(raw);
+                        }
+                    }
+                    a_cp = true;
+                    let mut m = Map::new();
+                    m.insert("ok".to_string(), json!(true));
+                    (Some(m), false)
+                }
+                ("headwire.safety", "confirm") => {
+                    a_cp = false;
+                    let mut m = Map::new();
+                    m.insert("ok".to_string(), json!(true));
+                    (Some(m), false)
+                }
+                _ => (None, false),
+            })
+            .await;
+        });
+
+        let a_tgz1 = tokio::time::timeout(Duration::from_secs(5), a_apply_rx.recv())
+            .await
+            .expect("WIRE A initial apply timed out")
+            .unwrap();
+        assert_eq!(
+            read_manifest_from_tarball(&a_tgz1).unwrap().generation,
+            gen1
+        );
+        let a_wifi1 = read_file_from_tarball(&a_tgz1, "config/wireless").unwrap();
+        assert!(a_wifi1.contains("option channel 'auto'"));
+        assert!(a_wifi1.contains("option ieee80211r '1'"));
+
+        // Run RF plan: collects telemetry from WIRE A, saves plan v1 choosing channel 149,
+        // and pushes to WIRE A at the SAME intent generation via reconcile_epoch.
+        let r1 = ctrl.run_rf_plan(false).await.unwrap();
+        assert!(r1.changed);
+        assert_eq!(r1.plan.version, 1);
+        assert_eq!(r1.telemetry_count, 1);
+        assert_eq!(r1.plan.backhaul_channel, Some(149));
+        assert_eq!(r1.plan.assignments[&pa.wire_id]["radio1"].channel, 149);
+
+        let a_tgz2 = tokio::time::timeout(Duration::from_secs(5), a_apply_rx.recv())
+            .await
+            .expect("WIRE A replan apply timed out")
+            .unwrap();
+        assert_eq!(
+            read_manifest_from_tarball(&a_tgz2).unwrap().generation,
+            gen1
+        );
+        let a_wifi2 = read_file_from_tarball(&a_tgz2, "config/wireless").unwrap();
+        assert!(a_wifi2.contains("option channel '149'"));
+        assert!(a_wifi2.contains("option htmode 'VHT80'"));
+        assert!(a_wifi2.contains("option txpower '20'"));
+        assert!(a_wifi2.contains("option ieee80211r '1'"));
+        assert!(a_wifi2.contains("option ieee80211k '1'"));
+        assert!(a_wifi2.contains("option ieee80211v '1'"));
+        let a_hw2 = read_file_from_tarball(&a_tgz2, "config/headwire").unwrap();
+        assert!(a_hw2.contains("option backhaul_channel '149'"));
+        let a_usteer2 = read_file_from_tarball(&a_tgz2, "config/usteer").unwrap();
+        assert!(a_usteer2.contains("list ssid_list 'HomeWiFi'"));
+
+        // Re-running with identical telemetry is a no-op (no second apply).
+        let r2 = ctrl.run_rf_plan(false).await.unwrap();
+        assert!(!r2.changed);
+        assert_eq!(r2.plan.version, 1);
+        assert!(a_apply_rx.try_recv().is_err());
+
+        // Connect WIRE B (without headwire.wifi -> gracefully skipped by collect_rf_telemetry).
+        // Discovering WIRE B's radios bumps reconcile_epoch and pushes updated O(N^2)
+        // r0kh/r1kh + rrm_neighbor lists to WIRE A at the SAME intent generation!
+        let (b_apply_tx, mut b_apply_rx) = mpsc::channel::<Vec<u8>>(8);
+        let mut b_gen = 0i64;
+        let mut b_cp = false;
+        let mw_b = MockWire::dial(addr, &key_b, &ctrl.static_key.public, SITE_ID).await;
+        let mw_b_close = mw_b.close_tx.clone();
+        tokio::spawn(async move {
+            mw_b.serve_mock_ubus_with_obj(move |obj, method, args| match (obj, method) {
+                ("headwire.device", "info") => {
+                    let mut m = Map::new();
+                    m.insert("board".to_string(), json!("mock-ap"));
+                    m.insert("ports".to_string(), json!([]));
+                    m.insert(
+                        "radios".to_string(),
+                        json!([
+                            { "name": "radio0", "path": "soc/w0", "band": "2g" },
+                            { "name": "radio1", "path": "soc/w1", "band": "5g" }
+                        ]),
+                    );
+                    (Some(m), false)
+                }
+                ("headwire.safety", "status") => {
+                    let mut m = Map::new();
+                    m.insert("generation".to_string(), json!(b_gen));
+                    m.insert("confirm_pending".to_string(), json!(b_cp));
+                    (Some(m), false)
+                }
+                ("headwire.safety", "apply") => {
+                    if let Some(b64) = args
+                        .and_then(|a| a.get("tarball_b64"))
+                        .and_then(Value::as_str)
+                    {
+                        if let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(b64) {
+                            if let Ok(manifest) = read_manifest_from_tarball(&raw) {
+                                b_gen = manifest.generation;
+                            }
+                            let _ = b_apply_tx.try_send(raw);
+                        }
+                    }
+                    b_cp = true;
+                    let mut m = Map::new();
+                    m.insert("ok".to_string(), json!(true));
+                    (Some(m), false)
+                }
+                ("headwire.safety", "confirm") => {
+                    b_cp = false;
+                    let mut m = Map::new();
+                    m.insert("ok".to_string(), json!(true));
+                    (Some(m), false)
+                }
+                _ => (None, false),
+            })
+            .await;
+        });
+
+        let a_tgz3 = tokio::time::timeout(Duration::from_secs(5), a_apply_rx.recv())
+            .await
+            .expect("WIRE A peer roaming reconcile timed out")
+            .unwrap();
+        let b_tgz1 = tokio::time::timeout(Duration::from_secs(5), b_apply_rx.recv())
+            .await
+            .expect("WIRE B initial apply timed out")
+            .unwrap();
+
+        assert_eq!(
+            read_manifest_from_tarball(&a_tgz3).unwrap().generation,
+            gen1
+        );
+        assert_eq!(
+            read_manifest_from_tarball(&b_tgz1).unwrap().generation,
+            gen1
+        );
+
+        let a_wifi3 = read_file_from_tarball(&a_tgz3, "config/wireless").unwrap();
+        let b_wifi1 = read_file_from_tarball(&b_tgz1, "config/wireless").unwrap();
+        let bss_a = rf::format_mac(&rf::client_bssid(&pa.wire_id, "radio1", "HomeWiFi"));
+        let bss_b = rf::format_mac(&rf::client_bssid(&pb.wire_id, "radio1", "HomeWiFi"));
+        let k_ab = rf::pairwise_ft_key(
+            ctrl.rf.ft_secret(),
+            SITE_ID,
+            "HomeWiFi",
+            &pa.wire_id,
+            &pb.wire_id,
+        );
+        assert!(a_wifi3.contains(&format!("list r1kh '{bss_b},{bss_b},{k_ab}'")));
+        assert!(b_wifi1.contains(&format!("list r0kh '{bss_a},{},{k_ab}'", pa.wire_id)));
+        assert!(a_wifi3.contains(&format!("list rrm_neighbor '{bss_b},")));
+        assert!(b_wifi1.contains(&format!("list rrm_neighbor '{bss_a},")));
+
+        // collect_rf_telemetry gracefully skips WIRE B (STATUS_NOT_FOUND).
+        let collected = ctrl.collect_rf_telemetry().await.unwrap();
+        assert_eq!(collected.len(), 1);
+        assert_eq!(collected[0].wire_id, pa.wire_id);
+
+        // rf_status redacts FT keys while exposing plan, telemetry, and summary counts.
+        let snap = ctrl.rf_status().unwrap();
+        let snap_json = serde_json::to_string(&snap).unwrap();
+        assert!(!snap_json.contains(&k_ab));
+        assert_eq!(snap.plan.unwrap().version, 1);
+        assert_eq!(snap.telemetry.len(), 1);
+        assert_eq!(
+            snap.roaming_summary[&pa.wire_id].bss["radio1"]["HomeWiFi"].r0kh_count,
+            4
         );
 
         let _ = mw_a_close.send(true);
