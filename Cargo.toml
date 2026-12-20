@@ -4,6 +4,7 @@ members = [
     "proto",
     "head",
     "feed/headwire",
+    "feed/headwire-fabric",
 ]
 
 [workspace.package]

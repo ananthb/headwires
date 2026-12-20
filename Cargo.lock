@@ -761,11 +761,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "headwire-fabric"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "blake2",
+ "ed25519-dalek",
+ "headwire-proto",
+ "hex",
+ "libc",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "zeroize",
+]
+
+[[package]]
 name = "headwire-proto"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "blake2",
+ "ed25519-dalek",
  "hex",
  "rand 0.8.8",
  "serde_json",

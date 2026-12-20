@@ -1,0 +1,48 @@
+#!/bin/sh
+#
+# headwire-degrade — automatic <64 MB RAM graceful degradation (§2.3).
+#
+# Trims expendable services and buffers with no operator knob:
+#   - usteer and lldpd disabled/stopped
+#   - dnsmasq cachesize reduced (150), DNSSEC disabled
+#   - smaller conntrack table (4096)
+#   - zram-swap enabled
+#
+# Respects HW_PREFIX so host tests run without touching live services.
+
+set -eu
+
+PREFIX="${HW_PREFIX:-}"
+PREFIX="${PREFIX%/}"
+RUN_DIR="${PREFIX}/var/run/headwire"
+
+mkdir -p "$RUN_DIR"
+
+if [ -z "$PREFIX" ]; then
+	for svc in usteer lldpd; do
+		if [ -x "/etc/init.d/$svc" ]; then
+			"/etc/init.d/$svc" stop || true
+			"/etc/init.d/$svc" disable || true
+		fi
+	done
+
+	if command -v uci >/dev/null 2>&1; then
+		uci -q set dhcp.@dnsmasq[0].cachesize='150' || true
+		uci -q set dhcp.@dnsmasq[0].dnssec='0' || true
+		uci -q commit dhcp || true
+		if [ -x /etc/init.d/dnsmasq ]; then
+			/etc/init.d/dnsmasq reload || true
+		fi
+	fi
+
+	if [ -w /proc/sys/net/netfilter/nf_conntrack_max ]; then
+		printf '4096\n' > /proc/sys/net/netfilter/nf_conntrack_max || true
+	fi
+
+	if [ -x /etc/init.d/zram ]; then
+		/etc/init.d/zram enable || true
+		/etc/init.d/zram start || true
+	fi
+fi
+
+printf '1\n' > "$RUN_DIR/degraded"

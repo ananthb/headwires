@@ -1,0 +1,57 @@
+#!/bin/sh
+#
+# headwire-promote — promote this WIRE to elected site gateway/root (§5.9).
+#
+# Exact order (§5.9):
+#   1. Bring up WAN proto (IPv4 + DHCPv6-PD)
+#   2. Load pre-staged gateway fw4 ruleset (NAT + zones)
+#   3. Enable dnsmasq DHCP pools and RA/DHCPv6 per VLAN
+#   4. Clear non-root DNS forwarder target and record gateway.active
+#
+# Respects HW_PREFIX so host tests run without touching /etc or live services.
+
+set -eu
+
+PREFIX="${HW_PREFIX:-}"
+PREFIX="${PREFIX%/}"
+
+GW_SRC="${PREFIX}/etc/headwire/gateway"
+ETC_CONFIG="${PREFIX}/etc/config"
+RUN_DIR="${PREFIX}/var/run/headwire"
+
+mkdir -p "$ETC_CONFIG" "$RUN_DIR"
+
+# 1. Bring up WAN proto (v4 + DHCPv6-PD).
+if [ -z "$PREFIX" ] && command -v ifup >/dev/null 2>&1; then
+	ifup wan || echo "headwire-promote: warning: ifup wan failed" >&2
+	ifup wan6 || echo "headwire-promote: warning: ifup wan6 failed" >&2
+fi
+
+# 2. Load gateway fw4 ruleset (NAT + zones).
+if [ -f "$GW_SRC/firewall" ]; then
+	cp "$GW_SRC/firewall" "$ETC_CONFIG/firewall"
+else
+	echo "headwire-promote: warning: $GW_SRC/firewall not staged" >&2
+fi
+if [ -z "$PREFIX" ] && command -v fw4 >/dev/null 2>&1; then
+	fw4 reload || echo "headwire-promote: warning: fw4 reload failed" >&2
+fi
+
+# 3. Enable dnsmasq DHCP pools + RA/DHCPv6 per VLAN.
+if [ -f "$GW_SRC/dhcp" ]; then
+	cp "$GW_SRC/dhcp" "$ETC_CONFIG/dhcp"
+else
+	echo "headwire-promote: warning: $GW_SRC/dhcp not staged" >&2
+fi
+if [ -z "$PREFIX" ]; then
+	if [ -x /etc/init.d/dnsmasq ]; then
+		/etc/init.d/dnsmasq reload || /etc/init.d/dnsmasq restart || true
+	fi
+	if [ -x /etc/init.d/odhcpd ]; then
+		/etc/init.d/odhcpd reload || /etc/init.d/odhcpd restart || true
+	fi
+fi
+
+# 4. Mark gateway active and drop non-root dns.servers forwarder file.
+rm -f "$RUN_DIR/dns.servers"
+printf '1\n' > "$RUN_DIR/gateway.active"

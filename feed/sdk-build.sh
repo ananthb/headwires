@@ -5,9 +5,9 @@
 #
 # target defaults to mediatek/filogic; packages default to every package in
 # the feed. Set HW_RUST_BIN_DIR / HEAD_BIN to use prebuilt Rust binaries for
-# the target; otherwise cargo cross-compiles headwire (--profile release-device)
-# and head (--release, using the SDK's musl GCC toolchain for bundled SQLite)
-# before invoking the OpenWrt SDK to package .apks.
+# the target; otherwise cargo cross-compiles headwire and headwire-fabric
+# (--profile release-device) and head (--release, using the SDK's musl GCC
+# toolchain for bundled SQLite) before invoking the OpenWrt SDK to package .apks.
 # The SDK is unpacked once into .sdk/ and reused; the feed is src-linked, so
 # edits here show up without a commit. Built packages land in
 # build/feed/<target>/.
@@ -38,9 +38,16 @@ if [ -z "${HW_RUST_BIN_DIR:-}" ]; then
 	cargo build --manifest-path "$repo/Cargo.toml" \
 		--profile release-device \
 		--target "$rust_target" \
-		-p headwire --bin headwire
+		-p headwire --bin headwire \
+		-p headwire-fabric --bin headwire-fabric
 	HW_RUST_BIN_DIR="${CARGO_TARGET_DIR:-$repo/target}/$rust_target/release-device"
 fi
+for bin in headwire headwire-fabric; do
+	if [ ! -x "$HW_RUST_BIN_DIR/$bin" ]; then
+		echo "error: expected compiled binary at $HW_RUST_BIN_DIR/$bin" >&2
+		exit 1
+	fi
+done
 export HW_RUST_BIN_DIR
 
 find_sdk_tool() {

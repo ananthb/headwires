@@ -327,24 +327,29 @@ impl UbusConn {
 
     /// Registers a ubus object at `path` with the given method signatures and
     /// returns the assigned `obj_id`.
+    ///
+    /// Pass an empty `path` (or call [`Self::add_subscriber`]) to register an
+    /// anonymous subscriber object with no path or signature, matching
+    /// `libubus`'s `ubus_register_subscriber`.
     pub fn add_object(&mut self, path: &str, methods: &[MethodSpec]) -> Result<u32> {
-        let mut sig = Vec::new();
-        for m in methods {
-            let mut policy = Vec::new();
-            for arg in m.args {
-                put_blobmsg_raw(
-                    &mut policy,
-                    BlobMsgType::Int32 as u8,
-                    arg.name,
-                    &(arg.typ as u32).to_be_bytes(),
-                )?;
-            }
-            put_blobmsg_raw(&mut sig, BlobMsgType::Table as u8, m.name, &policy)?;
-        }
-
         let mut attrs = Vec::new();
-        put_attr_string(&mut attrs, UBUS_ATTR_OBJPATH, path);
-        put_attr(&mut attrs, UBUS_ATTR_SIGNATURE, &sig);
+        if !path.is_empty() {
+            let mut sig = Vec::new();
+            for m in methods {
+                let mut policy = Vec::new();
+                for arg in m.args {
+                    put_blobmsg_raw(
+                        &mut policy,
+                        BlobMsgType::Int32 as u8,
+                        arg.name,
+                        &(arg.typ as u32).to_be_bytes(),
+                    )?;
+                }
+                put_blobmsg_raw(&mut sig, BlobMsgType::Table as u8, m.name, &policy)?;
+            }
+            put_attr_string(&mut attrs, UBUS_ATTR_OBJPATH, path);
+            put_attr(&mut attrs, UBUS_ATTR_SIGNATURE, &sig);
+        }
 
         let mut obj_id: Option<u32> = None;
         self.request(UBUS_MSG_ADD_OBJECT, 0, &attrs, |m| {
@@ -367,12 +372,58 @@ impl UbusConn {
         }
     }
 
+    /// Registers an anonymous ubus subscriber object and returns its `obj_id`
+    /// (`libubus-sub.c` / `ubusd_obj.c`).
+    pub fn add_subscriber(&mut self) -> Result<u32> {
+        self.add_object("", &[])
+    }
+
     /// Unregisters a previously added ubus object.
     pub fn remove_object(&mut self, obj_id: u32) -> Result<()> {
         let mut attrs = Vec::new();
         put_attr_u32(&mut attrs, UBUS_ATTR_OBJID, obj_id);
         self.request(UBUS_MSG_REMOVE_OBJECT, 0, &attrs, |_| {})
             .with_context(|| format!("remove_object {obj_id}"))
+    }
+
+    /// Subscribes `subscriber_obj_id` (owned by this connection) to notifications
+    /// emitted by `target_obj_id` (`UBUS_MSG_SUBSCRIBE`, `libubus-sub.c` / `ubusd_proto.c`).
+    ///
+    /// Notifications from `target_obj_id` arrive as [`Incoming::Invoke`] messages
+    /// addressed to `subscriber_obj_id`.
+    pub fn subscribe(&mut self, subscriber_obj_id: u32, target_obj_id: u32) -> Result<()> {
+        let mut attrs = Vec::new();
+        put_attr_u32(&mut attrs, UBUS_ATTR_OBJID, subscriber_obj_id);
+        put_attr_u32(&mut attrs, UBUS_ATTR_TARGET, target_obj_id);
+        self.request(UBUS_MSG_SUBSCRIBE, 0, &attrs, |_| {})
+            .with_context(|| format!("subscribe {subscriber_obj_id} -> {target_obj_id}"))
+    }
+
+    /// Removes a subscription previously created with [`Self::subscribe`]
+    /// (`UBUS_MSG_UNSUBSCRIBE`).
+    pub fn unsubscribe(&mut self, subscriber_obj_id: u32, target_obj_id: u32) -> Result<()> {
+        let mut attrs = Vec::new();
+        put_attr_u32(&mut attrs, UBUS_ATTR_OBJID, subscriber_obj_id);
+        put_attr_u32(&mut attrs, UBUS_ATTR_TARGET, target_obj_id);
+        self.request(UBUS_MSG_UNSUBSCRIBE, 0, &attrs, |_| {})
+            .with_context(|| format!("unsubscribe {subscriber_obj_id} -> {target_obj_id}"))
+    }
+
+    /// Emits a fire-and-forget notification from `obj_id` (owned by this
+    /// connection) to all subscribers (`UBUS_MSG_NOTIFY` with
+    /// `UBUS_ATTR_NO_REPLY = 1`, matching `ubus_notify(..., -1)`).
+    pub fn notify(&mut self, obj_id: u32, method: &str, data: &Map<String, Value>) -> Result<()> {
+        let encoded = encode_msg(data)?;
+        let mut attrs = Vec::new();
+        put_attr_u32(&mut attrs, UBUS_ATTR_OBJID, obj_id);
+        put_attr_string(&mut attrs, UBUS_ATTR_METHOD, method);
+        put_attr(&mut attrs, UBUS_ATTR_DATA, &encoded);
+        put_attr(&mut attrs, UBUS_ATTR_NO_REPLY, &[1]);
+
+        self.seq = self.seq.wrapping_add(1);
+        let seq = self.seq;
+        self.write_msg(UBUS_MSG_NOTIFY, seq, obj_id, &attrs)
+            .with_context(|| format!("notify {obj_id}.{method}"))
     }
 
     /// Reads the next incoming message from `ubusd` (draining any queued
@@ -845,5 +896,250 @@ mod tests {
         let err = client.lookup("headwire.proto_test").unwrap_err();
         let st = err.downcast_ref::<StatusError>().expect("StatusError");
         assert_eq!(st.code, STATUS_NOT_FOUND);
+    }
+
+    #[test]
+    fn subscribe_unsubscribe_and_notify_mock() {
+        let (client_sock, mut server_sock) = UnixStream::pair().unwrap();
+
+        let server = thread::spawn(move || {
+            write_raw(&mut server_sock, UBUS_MSG_HELLO, 0, 11, &[]);
+
+            // Expect anonymous ADD_OBJECT (add_subscriber)
+            let add = read_wire_msg(&mut server_sock).unwrap();
+            assert_eq!(add.hdr.typ, UBUS_MSG_ADD_OBJECT);
+            assert!(add.attrs.is_empty());
+            let mut data = Vec::new();
+            put_attr_u32(&mut data, UBUS_ATTR_OBJID, 0x200);
+            write_raw(&mut server_sock, UBUS_MSG_DATA, add.hdr.seq, 0, &data);
+            let mut ok = Vec::new();
+            put_attr_u32(&mut ok, UBUS_ATTR_STATUS, 0);
+            write_raw(&mut server_sock, UBUS_MSG_STATUS, add.hdr.seq, 0, &ok);
+
+            // Expect SUBSCRIBE
+            let sub = read_wire_msg(&mut server_sock).unwrap();
+            assert_eq!(sub.hdr.typ, UBUS_MSG_SUBSCRIBE);
+            assert_eq!(sub.hdr.peer, 0);
+            assert_eq!(
+                attr_u32(
+                    &sub.attrs
+                        .iter()
+                        .find(|a| a.id == UBUS_ATTR_OBJID)
+                        .unwrap()
+                        .payload
+                ),
+                Some(0x200)
+            );
+            assert_eq!(
+                attr_u32(
+                    &sub.attrs
+                        .iter()
+                        .find(|a| a.id == UBUS_ATTR_TARGET)
+                        .unwrap()
+                        .payload
+                ),
+                Some(0x100)
+            );
+            write_raw(&mut server_sock, UBUS_MSG_STATUS, sub.hdr.seq, 0, &ok);
+
+            // Expect NOTIFY (no_reply = 1, peer = obj_id)
+            let ntf = read_wire_msg(&mut server_sock).unwrap();
+            assert_eq!(ntf.hdr.typ, UBUS_MSG_NOTIFY);
+            assert_eq!(ntf.hdr.peer, 0x200);
+            assert_eq!(
+                attr_u32(
+                    &ntf.attrs
+                        .iter()
+                        .find(|a| a.id == UBUS_ATTR_OBJID)
+                        .unwrap()
+                        .payload
+                ),
+                Some(0x200)
+            );
+            assert_eq!(
+                attr_cstr(
+                    &ntf.attrs
+                        .iter()
+                        .find(|a| a.id == UBUS_ATTR_METHOD)
+                        .unwrap()
+                        .payload
+                ),
+                "peer.up"
+            );
+            let nr = ntf
+                .attrs
+                .iter()
+                .find(|a| a.id == UBUS_ATTR_NO_REPLY)
+                .unwrap();
+            assert_eq!(nr.payload, vec![1]);
+            let ndata = ntf.attrs.iter().find(|a| a.id == UBUS_ATTR_DATA).unwrap();
+            assert_eq!(
+                decode_msg(&ndata.payload).unwrap().get("port"),
+                Some(&json!("lan1"))
+            );
+
+            // Expect UNSUBSCRIBE
+            let unsub = read_wire_msg(&mut server_sock).unwrap();
+            assert_eq!(unsub.hdr.typ, UBUS_MSG_UNSUBSCRIBE);
+            assert_eq!(unsub.hdr.peer, 0);
+            assert_eq!(
+                attr_u32(
+                    &unsub
+                        .attrs
+                        .iter()
+                        .find(|a| a.id == UBUS_ATTR_OBJID)
+                        .unwrap()
+                        .payload
+                ),
+                Some(0x200)
+            );
+            assert_eq!(
+                attr_u32(
+                    &unsub
+                        .attrs
+                        .iter()
+                        .find(|a| a.id == UBUS_ATTR_TARGET)
+                        .unwrap()
+                        .payload
+                ),
+                Some(0x100)
+            );
+            write_raw(&mut server_sock, UBUS_MSG_STATUS, unsub.hdr.seq, 0, &ok);
+        });
+
+        let mut conn = UbusConn::from_stream(client_sock).unwrap();
+        let sub_id = conn.add_subscriber().unwrap();
+        assert_eq!(sub_id, 0x200);
+        conn.subscribe(sub_id, 0x100).unwrap();
+
+        let mut payload = Map::new();
+        payload.insert("port".to_string(), json!("lan1"));
+        conn.notify(sub_id, "peer.up", &payload).unwrap();
+
+        conn.unsubscribe(sub_id, 0x100).unwrap();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn real_ubusd_subscribe_and_notify() {
+        use std::process::{Command, Stdio};
+
+        let has_ubusd = Command::new("ubusd")
+            .arg("-h")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok();
+        if !has_ubusd {
+            eprintln!("skipping real_ubusd_subscribe_and_notify: ubusd not in PATH");
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("ubus.sock");
+
+        let ubusd = Command::new("ubusd")
+            .arg("-s")
+            .arg(&sock)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn ubusd");
+
+        struct KillOnDrop(std::process::Child);
+        impl Drop for KillOnDrop {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let _guard = KillOnDrop(ubusd);
+
+        for _ in 0..50 {
+            if sock.exists() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(sock.exists(), "ubusd did not create {}", sock.display());
+
+        let mut provider = UbusConn::connect(&sock).expect("provider connect");
+        let target_id = provider
+            .add_object("headwire.notify_test", &[])
+            .expect("add_object");
+
+        let mut subscriber = UbusConn::connect(&sock).expect("subscriber connect");
+        let sub_id = subscriber.add_subscriber().expect("add_subscriber");
+        let looked_up = subscriber
+            .lookup("headwire.notify_test")
+            .expect("lookup target");
+        assert_eq!(looked_up[0].id, target_id);
+
+        subscriber
+            .subscribe(sub_id, target_id)
+            .expect("subscribe to target");
+
+        // ubusd notifies provider that it now has active subscribers.
+        provider
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        match provider.read_message().expect("read active notify") {
+            Incoming::Other(raw) => {
+                assert_eq!(raw.hdr.typ, UBUS_MSG_NOTIFY);
+                let active = raw
+                    .attrs
+                    .iter()
+                    .find(|a| a.id == UBUS_ATTR_ACTIVE)
+                    .expect("UBUS_ATTR_ACTIVE");
+                assert_eq!(active.payload, vec![1]);
+            }
+            other => panic!("expected UBUS_MSG_NOTIFY active=1, got {other:?}"),
+        }
+
+        // Provider emits notification -> subscriber receives it as Invoke with no_reply=true.
+        let mut data = Map::new();
+        data.insert("wire_id".to_string(), json!("010203040506"));
+        data.insert("port".to_string(), json!("lan2"));
+        provider
+            .notify(target_id, "peer.pending", &data)
+            .expect("notify");
+
+        subscriber
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let req = subscriber
+            .recv_invoke()
+            .expect("recv_invoke")
+            .expect("notification invoke");
+        assert_eq!(req.obj_id, sub_id);
+        assert_eq!(req.method, "peer.pending");
+        assert!(req.no_reply);
+        assert_eq!(req.args.get("wire_id"), Some(&json!("010203040506")));
+        assert_eq!(req.args.get("port"), Some(&json!("lan2")));
+
+        // Unsubscribe -> provider receives active=0 and subsequent notify is not delivered.
+        subscriber
+            .unsubscribe(sub_id, target_id)
+            .expect("unsubscribe");
+        match provider.read_message().expect("read inactive notify") {
+            Incoming::Other(raw) => {
+                assert_eq!(raw.hdr.typ, UBUS_MSG_NOTIFY);
+                let active = raw
+                    .attrs
+                    .iter()
+                    .find(|a| a.id == UBUS_ATTR_ACTIVE)
+                    .expect("UBUS_ATTR_ACTIVE");
+                assert_eq!(active.payload, vec![0]);
+            }
+            other => panic!("expected UBUS_MSG_NOTIFY active=0, got {other:?}"),
+        }
+
+        provider
+            .notify(target_id, "peer.after_unsub", &data)
+            .expect("notify after unsub");
+        subscriber
+            .set_read_timeout(Some(Duration::from_millis(150)))
+            .unwrap();
+        assert!(subscriber.read_message().is_err());
     }
 }

@@ -40,54 +40,56 @@ shim between two things in this tree, you have misread the layout.
 
 ```
 headwires/
-  Cargo.toml                Rust workspace (`proto`, `head`, `feed/headwire`)
+  Cargo.toml                Rust workspace (`proto`, `head`, `feed/headwire`, `feed/headwire-fabric`)
   doc/design.md             the spec, section-numbered; cite §N in commits
   flake.nix                 dev shells (`nix develop .#head` / `.#device`) and OpenWrt SDK (`nix run .#sdk`)
-  proto/                    Rust — shared `headwire-proto` crate (identity, Noise, pure-Rust ubus wire codec/client/provider)
+  proto/                    Rust — shared `headwire-proto` crate (identity, Noise, signed peer lists, fabric framing, pure-Rust ubus wire codec/client/provider)
   feed/                     OpenWrt package feed — the on-device half
-    headwire/               Rust + sh — unified daemon: commit-confirm watchdog (`headwire.safety`), `sysupgrade` verifier/trigger (`headwire.upgrade`), Noise transport & ubus relay
-    headwire-fabric/        Rust — announcements, port roles, uplink election, DPP glue
-    headwire-wifi/          Rust — hostapd/wpa_supplicant glue, backhaul vifs
+    head/                   OpenWrt package for co-hosted HEAD controller on capable WIREs
+    headwire/               Rust + sh — unified daemon: commit-confirm watchdog (`headwire.safety`), `sysupgrade` verifier/trigger (`headwire.upgrade`), hardware discovery (`headwire.device`), Tailscale status (`headwire.tailscale`), Wi-Fi scan (`headwire.wifi`), Noise transport & ubus relay
+    headwire-fabric/        Rust + sh — on-device fabric daemon (`headwire.fabric`): quarantine-before-bridging, `0x8899` announcements & Noise_XX link auth, `wires.signed` gossip, multi-WIRE root election, promote/demote/degrade hooks
+    headwire-wifi/          Rust — hostapd/wpa_supplicant glue, backhaul vifs (Phase 4 skeleton)
     headwire-base/          meta-package, uci-defaults, sysupgrade.conf
   head/                     Rust — the controller
     src/bin/                `head` CLI/daemon and `interop` test binary
-    src/{gateway,intent,render,rf,upgrade,asu,registry,controller,ubus,discovery,hcl,raft}
-    ui/
+    src/{asu,controller,discovery,gateway,hcl,http,intent,registry,render,ubus}
+  site/                     Elm + static assets — project site and documentation
   test/
     bench/                  manual hardware bench driver (`hw-bench`)
-    harness/                PDU + managed-switch control for hardware CI
+    fabric/                 full Phase 3 wired fabric E2E suite (`head serve` ↔ `headwire` ↔ two `headwire-fabric` daemons on `--sim-bus`)
     interop/                Noise + agent relay + ubus host integration suite
     safety/                 watchdog + bootcount + upgrade check + 90 s rollback host suite
     serve/                  full Phase 2 E2E suite (`head serve` ↔ unified `headwire` ↔ `ubusd`)
     scenarios/              failure injection fixtures, see design §10
-  deploy/                   container images, service units, release automation
+  deploy/                   OpenWrt feed build & release automation
 ```
 
 The entire monorepo (`proto/`, `head/`, `feed/`) is **pure Rust**
-(`headwire-proto`, `head`, `headwire`). The unified on-device daemon
-communicates with OpenWrt `ubusd` directly over `/var/run/ubus/ubus.sock`
-with zero C FFI, and is built as a stripped static musl binary
+(`headwire-proto`, `head`, `headwire`, `headwire-fabric`). The on-device daemons
+communicate with OpenWrt `ubusd` directly over `/var/run/ubus/ubus.sock`
+with zero C FFI, and are built as stripped static musl binaries
 (`--profile release-device`) targeting Tier-2 musl architectures
 (`aarch64`/`armv7`/`x86_64`). Binary size remains a live constraint (§2).
 
-The HEAD is Rust, single static binary, embedded UI, SQLite in WAL mode (via
-`rusqlite`). It may run on external hardware or on a capable WIRE, alone or as
-a Raft cluster (§7.3, §7.4). Its ASU client sends only the stateless subset of
-the build API (§3): release, target, profile, packages. No `defaults`, no site
-input, no device input — and no builder implementation here, ever; that is
-upstream ASU's job.
+The HEAD is Rust, single static binary, embedded local HTTP UI/API (`head/src/http/`),
+SQLite in WAL mode (via `rusqlite`). It may run on external hardware or co-hosted
+on a capable WIRE, alone or as a Raft cluster (§7.3, §7.4). Its ASU client sends
+only the stateless subset of the build API (§3): release, target, profile, packages.
+No `defaults`, no site input, no device input — and no builder implementation here,
+ever; that is upstream ASU's job.
 
 ## Build & test commands
 
 | Check | Command |
 |---|---|
 | All unit tests | `cargo test --workspace` |
-| Device release binary | `cargo build --profile release-device -p headwire --bin headwire` |
+| Device release binaries | `cargo build --profile release-device -p headwire --bin headwire -p headwire-fabric --bin headwire-fabric` |
 | Watchdog & rollback suite | `nix develop .#device --command sh test/safety/run.sh` |
 | Noise & ubus relay suite | `nix develop --command sh test/interop/run.sh` |
 | Full Phase 2 E2E suite | `nix develop --command sh test/serve/run.sh` |
+| Full Phase 3 fabric E2E suite | `nix develop --command sh test/fabric/run.sh` |
 | OpenWrt `.apk` packaging | `nix run .#sdk -- feed/sdk-build.sh` |
-| Shell lint | `shellcheck test/safety/run.sh test/interop/run.sh test/serve/run.sh feed/sdk-build.sh` |
+| Shell lint | `shellcheck test/safety/run.sh test/interop/run.sh test/serve/run.sh test/fabric/run.sh feed/sdk-build.sh deploy/feed/build-feed.sh site/scripts/build-frontend.sh feed/headwire-fabric/files/headwire-promote feed/headwire-fabric/files/headwire-demote feed/headwire-fabric/files/headwire-degrade` |
 
 ## Hard invariants
 
@@ -157,33 +159,54 @@ assumption and leave it unmarked.
 
 ## Current status
 
-- **Workspace (`proto/`, `head/`, `feed/headwire`):**
+- **Workspace (`proto/`, `head/`, `feed/headwire`, `feed/headwire-fabric`):**
   Pure Rust, zero warnings, `cargo test --workspace` green.
   `headwire-proto` is the single source of truth for device/site IDs (`wire_id`,
   `site_id8`, `fingerprint`), `Noise_XX_25519_ChaChaPoly_BLAKE2s` over `snow`,
-  and the pure-Rust OpenWrt `ubus` codec, sync client, and object provider.
-- **Phase 0 (Feed & ASU):** `headwire-base` complete, `head/src/asu` and
-  `head/src/hcl` working; `head build` builds and SHA-256-verifies GL-MT3000
-  images via public ASU.
-- **Phase 1 & 2 (`headwire` + `head`):** Unified `headwire` binary combining:
-  - `headwire.safety`: atomic symlink store, 90 s commit-confirm, persistent
-    boot counter + 300 s `CLOCK_BOOTTIME` clear, `HW_PENDING` crash-in-window
-    rollback on `procd` respawn, inline `tarball_b64` apply, `generation` in
-    `status`, runtime `HW_PREFIX` support.
-  - `headwire.upgrade`: Rust `sysupgrade` verification (`verify_sha256`,
-    OpenWrt `fwtool` `FWx0` trailer parsing, board compatibility check) and
-    `sysupgrade` trigger (refused while `confirm_pending` is true).
-  - Agent transport: Noise XX with multi-pin and dial-all (1 s→60 s backoff),
-    `umdns` browse, byte-for-byte `ubusd` relay.
+  Ed25519-signed peer/HEAD lists (`wires.signed`, `heads.signed`), `0x8899`
+  fabric announcements and Noise link framing (`fabric`), and the pure-Rust
+  OpenWrt `ubus` codec, sync client, and object provider.
+- **Phase 0 (Feed & ASU):** `headwire-base` and `feed/head` complete,
+  `head/src/asu` and `head/src/hcl` working; `head build` builds and
+  SHA-256-verifies GL-MT3000 images via public ASU; `deploy/feed/build-feed.sh`
+  and `site/` publish the feed and project site.
+- **Phase 1 & 2 (`headwire` + `head`):**
+  - Unified `headwire` binary combining `headwire.safety` (atomic symlink store,
+    90 s commit-confirm, persistent boot counter + 300 s `CLOCK_BOOTTIME` clear,
+    `HW_PENDING` crash-in-window rollback, inline `tarball_b64` apply, runtime
+    `HW_PREFIX`), `headwire.upgrade` (`sysupgrade` SHA-256 + `fwtool` `FWx0`
+    verification and trigger), `headwire.device` (hardware discovery),
+    `headwire.tailscale`, `headwire.wifi` (scan), and the Noise XX management
+    transport + `ubusd` relay.
   - Controller (`head`): DNS-SD `_headwire._tcp` discovery, SQLite WAL key
     registry (`wires.signed` / `heads.signed`), SQLite WAL intent store,
-    deterministic UCI renderer, and `head serve` reconciler (`apply` → `confirm`).
+    deterministic UCI renderer (including multi-uplink WAN `ethernet`/`pppoe`/
+    `wifi_sta`/`cellular`, captive-portal toggle, encrypted DNS, opt-in
+    Tailscale L3 mesh, and deterministic `br-fabric` RSTP bridge priorities),
+    co-hosted local HTTP UI/API (`head/src/http/`), and `head serve` reconciler
+    (`apply` → `confirm`).
   Verified by `test/safety/run.sh`, `test/interop/run.sh`, and `test/serve/run.sh`.
+- **Phase 3 (Wired Fabric — `headwire-fabric` + HEAD fabric control):**
+  - `headwire-fabric` daemon implementing quarantine-before-bridging on
+    `br-fabric`, raw `0x8899` (`01:80:c2:00:00:0e`) `"HWFA"` announcements and
+    `"HWNL"` Noise_XX link authentication with canonical prologue binding,
+    `open`/`strict` adoption (`isolated on` pending ports, `arm_port`),
+    heartbeat liveness and hourly rekey, chunked `wires.signed` gossip over
+    established Noise sessions, multi-WIRE root election with `headwire-promote`/
+    `headwire-demote`/`headwire-degrade` hooks and rogue-DHCP alerts, and ubus
+    object `headwire.fabric`.
+  - HEAD controller integration: `wires.signed` push on connect/approve/revoke,
+    `headwire.fabric` ubus subscriptions (`pending_wire`, `alert`), and HTTP API
+    routes (`GET /api/fabric`, `POST /api/wires/approve`,
+    `POST /api/wires/revoke`, `POST /api/fabric/arm-port`).
+  Verified by `test/fabric/run.sh`.
 - **Hardware:** OpenWrt 25.12.5 SDK `.apk` packaging (`feed/sdk-build.sh`)
-  targets `mediatek/filogic`; **nothing has run on hardware yet** (bench is
-  three GL-MT3000 units with `test/bench/hw-bench`).
-- **Not started:** `deploy/`, `test/harness/`, `head/ui/`, `rf/`, `upgrade/`,
-  `raft/`, and §5 (`headwire-fabric` and `headwire-wifi` are declared skeletons).
+  targets `mediatek/filogic` (packaging `headwire`, `headwire-fabric`,
+  `headwire-base`, and co-hosted `head`); bench is three GL-MT3000 units with
+  `test/bench/hw-bench`.
+- **Not started:** Phase 4 wireless backhaul (`headwire-wifi` is a declared
+  skeleton), `test/harness/`, `rf/`, fleet `upgrade/` orchestration, and
+  `raft/` clustering.
 
 Phase 1 before Phase 2 was deliberate and still applies to everything next:
 every later phase pushes configs that can sever access to a device, and the

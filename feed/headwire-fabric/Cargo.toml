@@ -1,0 +1,29 @@
+[package]
+name = "headwire-fabric"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+description = "Headwires fabric daemon (announcements, port roles, link auth, root election)"
+
+[lib]
+name = "headwire_fabric"
+path = "src/lib.rs"
+
+[[bin]]
+name = "headwire-fabric"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+blake2 = "0.10"
+headwire-proto = { path = "../../proto" }
+hex = "0.4"
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+zeroize = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+ed25519-dalek = { version = "2", features = ["rand_core", "zeroize"] }
+tempfile = "3"

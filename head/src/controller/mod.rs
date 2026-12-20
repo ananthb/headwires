@@ -9,7 +9,7 @@ pub use bootstrap::bootstrap_json;
 pub use key::load_or_create_key;
 pub use tarball::pack_tarball;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex as StdMutex};
 
@@ -19,7 +19,7 @@ use serde::Serialize;
 use serde_json::{Map, Value};
 use tokio::net::TcpListener;
 use tokio::sync::{watch, Mutex as AsyncMutex};
-use tokio::task::JoinSet;
+use tokio::task::{JoinHandle, JoinSet};
 use tracing::{info, warn};
 
 use crate::{discovery, gateway, intent, registry, render, ubus};
@@ -178,6 +178,28 @@ pub struct StatusSnapshot {
     pub sites: Vec<SiteStatus>,
 }
 
+/// Maximum recent `headwire.fabric` alerts retained in memory.
+const MAX_FABRIC_ALERTS: usize = 100;
+
+/// One recent alert emitted by a WIRE's `headwire.fabric` daemon.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct FabricAlert {
+    pub at: String,
+    pub wire_id: String,
+    pub message: String,
+}
+
+/// Fabric status snapshot exposed by `GET /api/fabric` and
+/// [`Controller::fabric_status`].
+#[derive(Debug, Clone, Serialize)]
+pub struct FabricStatusSnapshot {
+    pub wires_version: Option<u64>,
+    pub pending: Vec<registry::Pending>,
+    pub approved: Vec<registry::Approved>,
+    pub wires: BTreeMap<String, Value>,
+    pub alerts: Vec<FabricAlert>,
+}
+
 /// Optional per-wire device lookup callback.
 pub type DeviceLookup = Arc<dyn Fn(&str) -> Option<render::Device> + Send + Sync>;
 
@@ -209,10 +231,12 @@ struct WireSession {
 }
 
 struct ControllerInner {
+    registry: Arc<registry::Registry>,
     intent: Arc<intent::Store>,
     device: Option<render::Device>,
     device_for: Option<DeviceLookup>,
     discovered_devices: StdMutex<HashMap<String, render::Device>>,
+    alerts: StdMutex<VecDeque<FabricAlert>>,
     disable_discovery: bool,
 
     sessions: StdMutex<SessionTables>,
@@ -244,6 +268,18 @@ impl ControllerInner {
             .unwrap()
             .get(wire_id)
             .cloned()
+    }
+
+    fn push_alert(&self, wire_id: String, message: String) {
+        let mut alerts = self.alerts.lock().unwrap();
+        while alerts.len() >= MAX_FABRIC_ALERTS {
+            alerts.pop_front();
+        }
+        alerts.push_back(FabricAlert {
+            at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            wire_id,
+            message,
+        });
     }
 }
 
@@ -286,10 +322,12 @@ impl Controller {
         );
 
         let inner = Arc::new(ControllerInner {
+            registry: Arc::clone(&reg),
             intent: Arc::clone(&store),
             device: cfg.device,
             device_for: cfg.device_for,
             discovered_devices: StdMutex::new(HashMap::new()),
+            alerts: StdMutex::new(VecDeque::new()),
             disable_discovery: cfg.disable_discovery,
             sessions: StdMutex::new(SessionTables::default()),
         });
@@ -1104,6 +1142,206 @@ impl Controller {
 
         while join_set.join_next().await.is_some() {}
     }
+
+    /// Pushes the latest `wires.signed` list to every currently connected WIRE
+    /// that exposes `headwire.fabric`.
+    pub async fn push_wires_to_all(&self) -> Result<()> {
+        let (ver, blob) = match self.registry.wires_signed() {
+            Ok(pair) => pair,
+            Err(err) if err.downcast_ref::<registry::NoListError>().is_some() => return Ok(()),
+            Err(err) => return Err(err).context("registry wires_signed"),
+        };
+        self.push_wires_blob_to_all(ver, blob).await;
+        Ok(())
+    }
+
+    async fn push_wires_blob_to_all(&self, ver: u64, blob: Vec<u8>) {
+        let list: Vec<Arc<WireSession>> = {
+            let tables = self.inner.sessions.lock().unwrap();
+            tables.by_wire.values().cloned().collect()
+        };
+        if list.is_empty() {
+            return;
+        }
+        let blob_b64 = Arc::new(base64::engine::general_purpose::STANDARD.encode(&blob));
+        let mut join_set = JoinSet::new();
+        for ws in list {
+            let b64 = Arc::clone(&blob_b64);
+            join_set.spawn(async move {
+                let Some(client) = wait_session_ready(&ws).await else {
+                    return;
+                };
+                let mut args = Map::new();
+                args.insert("blob_b64".to_string(), Value::String((*b64).clone()));
+                match tokio::time::timeout(
+                    std::time::Duration::from_secs(10),
+                    client.call("headwire.fabric", "update_wires", args),
+                )
+                .await
+                {
+                    Ok(Ok(_)) => {
+                        info!(wire_id = %ws.wire_id, version = ver, "pushed wires.signed");
+                    }
+                    Ok(Err(err)) if is_ubus_missing(&err) => {}
+                    Ok(Err(err)) => {
+                        warn!(wire_id = %ws.wire_id, version = ver, %err, "headwire.fabric update_wires failed");
+                    }
+                    Err(_) => {
+                        warn!(wire_id = %ws.wire_id, version = ver, "headwire.fabric update_wires timed out");
+                    }
+                }
+            });
+        }
+        while join_set.join_next().await.is_some() {}
+    }
+
+    /// Enrolls a pending WIRE in the registry and pushes the newly signed
+    /// `wires.signed` list to all currently connected WIREs.
+    pub async fn approve_wire(&self, wire_id: &str, approved_by: &str) -> Result<(u64, Vec<u8>)> {
+        let (ver, blob) = self
+            .registry
+            .approve(wire_id, approved_by)
+            .with_context(|| format!("approve wire {wire_id}"))?;
+        self.push_wires_blob_to_all(ver, blob.clone()).await;
+        Ok((ver, blob))
+    }
+
+    /// Revokes an enrolled WIRE in the registry, closes its active management
+    /// session if connected, and pushes the newly signed `wires.signed` list to
+    /// all remaining connected WIREs.
+    pub async fn revoke_wire(&self, wire_id: &str, revoked_by: &str) -> Result<(u64, Vec<u8>)> {
+        let (ver, blob) = self
+            .registry
+            .revoke(wire_id, revoked_by)
+            .with_context(|| format!("revoke wire {wire_id}"))?;
+
+        let revoked_ws = {
+            let tables = self.inner.sessions.lock().unwrap();
+            tables.by_wire.get(wire_id).cloned()
+        };
+        if let Some(ws) = revoked_ws {
+            ws.session.close("wire revoked".to_string());
+            cleanup_session(&self.inner, &ws);
+        } else if let Some(sess) = self.gateway.session(wire_id) {
+            sess.close("wire revoked".to_string());
+        }
+
+        self.push_wires_blob_to_all(ver, blob.clone()).await;
+        Ok((ver, blob))
+    }
+
+    /// Invokes `headwire.fabric arm_port` on a connected WIRE (§5.11 strict
+    /// adoption mode).
+    pub async fn arm_port(
+        &self,
+        wire_id: &str,
+        port: &str,
+        duration_s: Option<i32>,
+    ) -> Result<Value> {
+        let port = port.trim();
+        if port.is_empty() {
+            bail!("port is required");
+        }
+        let (_ws, client) = self.wait_wire_client(Some(wire_id)).await?;
+        let mut args = Map::new();
+        args.insert("port".to_string(), Value::String(port.to_string()));
+        if let Some(dur) = duration_s {
+            args.insert("duration_s".to_string(), Value::from(dur));
+        }
+        let reply = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            client.call("headwire.fabric", "arm_port", args),
+        )
+        .await
+        .context("headwire.fabric arm_port timed out")?
+        .context("headwire.fabric arm_port")?;
+        Ok(Value::Object(reply))
+    }
+
+    /// Returns a fabric status snapshot: current `wires.signed` version,
+    /// pending and approved WIRE lists from the registry, per-connected-WIRE
+    /// `headwire.fabric status` replies, and recent fabric alerts.
+    pub async fn fabric_status(&self) -> Result<FabricStatusSnapshot> {
+        let wires_version = match self.registry.wires_signed() {
+            Ok((ver, _)) => Some(ver),
+            Err(err) if err.downcast_ref::<registry::NoListError>().is_some() => None,
+            Err(err) => return Err(err).context("registry wires_signed"),
+        };
+        let pending = self.registry.pending_list().context("list pending wires")?;
+        let approved = self
+            .registry
+            .approved_list()
+            .context("list approved wires")?;
+        let alerts = self.inner.alerts.lock().unwrap().iter().cloned().collect();
+
+        let list: Vec<Arc<WireSession>> = {
+            let tables = self.inner.sessions.lock().unwrap();
+            tables.by_wire.values().cloned().collect()
+        };
+
+        let mut join_set = JoinSet::new();
+        for ws in list {
+            join_set.spawn(async move {
+                let Some(client) = wait_session_ready(&ws).await else {
+                    return None;
+                };
+                match tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    client.call("headwire.fabric", "status", Map::new()),
+                )
+                .await
+                {
+                    Ok(Ok(reply)) => Some((ws.wire_id.clone(), Value::Object(reply))),
+                    Ok(Err(err)) if is_ubus_missing(&err) => None,
+                    Ok(Err(err)) => {
+                        warn!(wire_id = %ws.wire_id, %err, "headwire.fabric status failed");
+                        None
+                    }
+                    Err(_) => {
+                        warn!(wire_id = %ws.wire_id, "headwire.fabric status timed out");
+                        None
+                    }
+                }
+            });
+        }
+
+        let mut wires = BTreeMap::new();
+        while let Some(res) = join_set.join_next().await {
+            if let Ok(Some((wire_id, status))) = res {
+                wires.insert(wire_id, status);
+            }
+        }
+
+        Ok(FabricStatusSnapshot {
+            wires_version,
+            pending,
+            approved,
+            wires,
+            alerts,
+        })
+    }
+}
+
+async fn wait_session_ready(ws: &WireSession) -> Option<Arc<ubus::Client>> {
+    let mut rx = ws.ready_rx.clone();
+    loop {
+        let state = rx.borrow().clone();
+        match state {
+            SessionReady::Pending => {
+                tokio::select! {
+                    biased;
+                    _ = ws.session.wait_closed() => return None,
+                    res = rx.changed() => {
+                        if res.is_err() {
+                            return None;
+                        }
+                    }
+                }
+            }
+            SessionReady::Ready(cl) => return Some(cl),
+            SessionReady::Failed => return None,
+        }
+    }
 }
 
 fn ensure_uplinks(w: &mut intent::Wire) {
@@ -1190,13 +1428,176 @@ async fn run_session(
 
     let _ = ready_tx.send(SessionReady::Ready(Arc::clone(&client)));
 
+    let fabric_sub_task =
+        sync_fabric_on_connect(Arc::clone(&inner), ws.wire_id.clone(), Arc::clone(&client)).await;
+
     if let Err(err) = reconcile(&inner, &ws, &client).await {
         warn!(wire_id = %ws.wire_id, %err, "initial reconcile failed");
     }
 
     ws.session.wait_closed().await;
+    if let Some(task) = fabric_sub_task {
+        task.abort();
+    }
     client.close();
     cleanup_session(&inner, &ws);
+}
+
+async fn sync_fabric_on_connect(
+    inner: Arc<ControllerInner>,
+    wire_id: String,
+    client: Arc<ubus::Client>,
+) -> Option<JoinHandle<()>> {
+    // 1. Push latest wires.signed if any exists in the registry.
+    match inner.registry.wires_signed() {
+        Ok((ver, blob)) => {
+            let mut args = Map::new();
+            args.insert(
+                "blob_b64".to_string(),
+                Value::String(base64::engine::general_purpose::STANDARD.encode(&blob)),
+            );
+            match tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                client.call("headwire.fabric", "update_wires", args),
+            )
+            .await
+            {
+                Ok(Ok(_)) => {
+                    info!(wire_id = %wire_id, version = ver, "pushed wires.signed on connect");
+                }
+                Ok(Err(err)) if is_ubus_not_found(&err) => {
+                    return None;
+                }
+                Ok(Err(err)) if is_ubus_missing(&err) => {}
+                Ok(Err(err)) => {
+                    warn!(wire_id = %wire_id, %err, "headwire.fabric update_wires failed on connect");
+                }
+                Err(_) => {
+                    warn!(wire_id = %wire_id, "headwire.fabric update_wires timed out on connect");
+                }
+            }
+        }
+        Err(err) if err.downcast_ref::<registry::NoListError>().is_some() => {}
+        Err(err) => {
+            warn!(wire_id = %wire_id, %err, "failed to read wires.signed on connect");
+        }
+    }
+
+    // 2. Pull any pending peers already observed by headwire-fabric.
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        client.call("headwire.fabric", "pending", Map::new()),
+    )
+    .await
+    {
+        Ok(Ok(reply)) => {
+            if let Some(Value::Array(items)) = reply.get("pending") {
+                for item in items {
+                    if let Some(obj) = item.as_object() {
+                        ingest_pending_peer(&inner.registry, &wire_id, obj);
+                    }
+                }
+            }
+        }
+        Ok(Err(err)) if is_ubus_not_found(&err) => {
+            return None;
+        }
+        Ok(Err(err)) if is_ubus_missing(&err) => {}
+        Ok(Err(err)) => {
+            warn!(wire_id = %wire_id, %err, "headwire.fabric pending failed on connect");
+        }
+        Err(_) => {
+            warn!(wire_id = %wire_id, "headwire.fabric pending timed out on connect");
+        }
+    }
+
+    // 3. Subscribe to live headwire.fabric notifications (pending_wire, alert).
+    let mut rx = match tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        client.subscribe("headwire.fabric"),
+    )
+    .await
+    {
+        Ok(Ok(rx)) => rx,
+        Ok(Err(err)) if is_ubus_missing(&err) => return None,
+        Ok(Err(err)) => {
+            warn!(wire_id = %wire_id, %err, "subscribe headwire.fabric failed");
+            return None;
+        }
+        Err(_) => {
+            warn!(wire_id = %wire_id, "subscribe headwire.fabric timed out");
+            return None;
+        }
+    };
+
+    let handle = tokio::spawn(async move {
+        while let Some(note) = rx.recv().await {
+            match note.method.as_str() {
+                "pending_wire" => {
+                    ingest_pending_peer(&inner.registry, &wire_id, &note.data);
+                }
+                "alert" => {
+                    let message = note
+                        .data
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                        .unwrap_or_else(|| Value::Object(note.data.clone()).to_string());
+                    warn!(wire_id = %wire_id, alert = %message, "fabric alert");
+                    inner.push_alert(wire_id.clone(), message);
+                }
+                _ => {}
+            }
+        }
+    });
+    Some(handle)
+}
+
+fn ingest_pending_peer(registry: &registry::Registry, reported_by: &str, obj: &Map<String, Value>) {
+    let Some(pubkey_hex) = obj.get("pubkey").and_then(Value::as_str) else {
+        warn!(wire_id = %reported_by, "pending_wire payload missing pubkey");
+        return;
+    };
+    let port = obj.get("port").and_then(Value::as_str).unwrap_or("");
+    let Ok(pubkey_bytes) = hex::decode(pubkey_hex.trim()) else {
+        warn!(wire_id = %reported_by, pubkey = %pubkey_hex, "invalid hex pubkey in pending_wire");
+        return;
+    };
+    if pubkey_bytes.len() != 32 {
+        warn!(
+            wire_id = %reported_by,
+            len = pubkey_bytes.len(),
+            "pending_wire pubkey length != 32"
+        );
+        return;
+    }
+    match registry.report_pending(&pubkey_bytes, reported_by, port) {
+        Ok(Some(p)) => {
+            info!(
+                reported_by = %reported_by,
+                pending_wire_id = %p.wire_id,
+                port = %p.observed_port,
+                "recorded pending wire"
+            );
+        }
+        Ok(None) => {}
+        Err(err) => {
+            warn!(
+                reported_by = %reported_by,
+                port = %port,
+                %err,
+                "failed to record pending wire"
+            );
+        }
+    }
+}
+
+fn is_ubus_not_found(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause
+            .downcast_ref::<ubus::StatusError>()
+            .is_some_and(|st| st.code == ubus::STATUS_NOT_FOUND)
+    })
 }
 
 fn cleanup_session(inner: &ControllerInner, ws: &Arc<WireSession>) {
@@ -1799,6 +2200,151 @@ pub(crate) mod tests {
                 }
             }
         }
+
+        pub(crate) async fn serve_mock_ubus_with_fabric<F>(
+            mut self,
+            mut notify_rx: mpsc::Receiver<(String, Map<String, Value>)>,
+            mut handler: F,
+        ) where
+            F: FnMut(&str, &str, Option<&Map<String, Value>>) -> (Option<Map<String, Value>>, bool),
+        {
+            const UBUS_MSG_HELLO: u8 = 0;
+            const UBUS_MSG_STATUS: u8 = 1;
+            const UBUS_MSG_DATA: u8 = 2;
+            const UBUS_MSG_LOOKUP: u8 = 4;
+            const UBUS_MSG_INVOKE: u8 = 5;
+            const UBUS_MSG_ADD_OBJECT: u8 = 6;
+            const UBUS_MSG_SUBSCRIBE: u8 = 8;
+
+            const ATTR_STATUS: u8 = 1;
+            const ATTR_OBJ_PATH: u8 = 2;
+            const ATTR_OBJ_ID: u8 = 3;
+            const ATTR_METHOD: u8 = 4;
+            const ATTR_DATA: u8 = 7;
+
+            const SAFETY_OBJ_ID: u32 = 0x1234_5678;
+            const DEVICE_OBJ_ID: u32 = 0x1234_5679;
+            const TAILSCALE_OBJ_ID: u32 = 0x1234_567a;
+            const FABRIC_OBJ_ID: u32 = 0x1234_567b;
+            const SUB_OBJ_ID: u32 = 0x2000_0001;
+
+            self.write_ubus_msg(UBUS_MSG_HELLO, 0, 1, &[]);
+
+            let mut subscribed = false;
+            let mut queued_notes: VecDeque<(String, Map<String, Value>)> = VecDeque::new();
+            let mut note_seq: u16 = 1;
+
+            let send_note = |mw: &Self, seq: &mut u16, method: &str, data: &Map<String, Value>| {
+                if let Ok(enc) = ubus::encode_msg(data) {
+                    let mut inv = Vec::new();
+                    put_plain_attr_u32(&mut inv, ATTR_OBJ_ID, SUB_OBJ_ID);
+                    put_plain_attr_string(&mut inv, ATTR_METHOD, method);
+                    put_plain_attr(&mut inv, ATTR_DATA, &enc);
+                    let s = *seq;
+                    *seq = seq.wrapping_add(1);
+                    mw.write_ubus_msg(UBUS_MSG_INVOKE, s, FABRIC_OBJ_ID, &inv);
+                }
+            };
+
+            loop {
+                tokio::select! {
+                    biased;
+                    msg = self.read_ubus_msg() => {
+                        let Ok((typ, seq, _peer, body)) = msg else {
+                            break;
+                        };
+                        let attrs = parse_plain_attrs(&body);
+                        match typ {
+                            UBUS_MSG_LOOKUP => {
+                                let path = attrs
+                                    .get(&ATTR_OBJ_PATH)
+                                    .and_then(|raw| raw.strip_suffix(&[0]))
+                                    .map(|b| String::from_utf8_lossy(b).into_owned())
+                                    .unwrap_or_default();
+                                for (name, id) in [
+                                    ("headwire.safety", SAFETY_OBJ_ID),
+                                    ("headwire.device", DEVICE_OBJ_ID),
+                                    ("headwire.tailscale", TAILSCALE_OBJ_ID),
+                                    ("headwire.fabric", FABRIC_OBJ_ID),
+                                ] {
+                                    if path.is_empty() || path == name {
+                                        let mut data = Vec::new();
+                                        put_plain_attr_string(&mut data, ATTR_OBJ_PATH, name);
+                                        put_plain_attr_u32(&mut data, ATTR_OBJ_ID, id);
+                                        self.write_ubus_msg(UBUS_MSG_DATA, seq, 0, &data);
+                                    }
+                                }
+                                let mut st = Vec::new();
+                                put_plain_attr_u32(&mut st, ATTR_STATUS, 0);
+                                self.write_ubus_msg(UBUS_MSG_STATUS, seq, 0, &st);
+                            }
+                            UBUS_MSG_ADD_OBJECT => {
+                                let mut data = Vec::new();
+                                put_plain_attr_u32(&mut data, ATTR_OBJ_ID, SUB_OBJ_ID);
+                                self.write_ubus_msg(UBUS_MSG_DATA, seq, 0, &data);
+                                let mut st = Vec::new();
+                                put_plain_attr_u32(&mut st, ATTR_STATUS, 0);
+                                self.write_ubus_msg(UBUS_MSG_STATUS, seq, 0, &st);
+                            }
+                            UBUS_MSG_SUBSCRIBE => {
+                                subscribed = true;
+                                let mut st = Vec::new();
+                                put_plain_attr_u32(&mut st, ATTR_STATUS, 0);
+                                self.write_ubus_msg(UBUS_MSG_STATUS, seq, 0, &st);
+                                while let Some((m, d)) = queued_notes.pop_front() {
+                                    send_note(&self, &mut note_seq, &m, &d);
+                                }
+                            }
+                            UBUS_MSG_INVOKE => {
+                                let obj_id = attrs
+                                    .get(&ATTR_OBJ_ID)
+                                    .filter(|raw| raw.len() >= 4)
+                                    .map(|raw| u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]))
+                                    .unwrap_or(SAFETY_OBJ_ID);
+                                let obj_name = match obj_id {
+                                    DEVICE_OBJ_ID => "headwire.device",
+                                    TAILSCALE_OBJ_ID => "headwire.tailscale",
+                                    FABRIC_OBJ_ID => "headwire.fabric",
+                                    _ => "headwire.safety",
+                                };
+                                let method = attrs
+                                    .get(&ATTR_METHOD)
+                                    .and_then(|raw| raw.strip_suffix(&[0]))
+                                    .map(|b| String::from_utf8_lossy(b).into_owned())
+                                    .unwrap_or_default();
+                                let args = attrs
+                                    .get(&ATTR_DATA)
+                                    .and_then(|raw| ubus::decode_msg(raw).ok());
+
+                                let (reply, drop_conn) = handler(obj_name, &method, args.as_ref());
+                                if drop_conn {
+                                    self.close();
+                                    return;
+                                }
+                                if let Some(reply_map) = reply {
+                                    if let Ok(enc) = ubus::encode_msg(&reply_map) {
+                                        let mut resp = Vec::new();
+                                        put_plain_attr(&mut resp, ATTR_DATA, &enc);
+                                        self.write_ubus_msg(UBUS_MSG_DATA, seq, obj_id, &resp);
+                                    }
+                                }
+                                let mut st = Vec::new();
+                                put_plain_attr_u32(&mut st, ATTR_STATUS, 0);
+                                self.write_ubus_msg(UBUS_MSG_STATUS, seq, obj_id, &st);
+                            }
+                            _ => {}
+                        }
+                    }
+                    Some((method, data)) = notify_rx.recv() => {
+                        if subscribed {
+                            send_note(&self, &mut note_seq, &method, &data);
+                        } else {
+                            queued_notes.push_back((method, data));
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fn put_plain_attr(buf: &mut Vec<u8>, id: u8, payload: &[u8]) {
@@ -2307,6 +2853,293 @@ pub(crate) mod tests {
             res.is_ok(),
             "serve returned error on clean shutdown: {res:?}"
         );
+        ctrl.close();
+    }
+
+    #[tokio::test]
+    async fn test_controller_fabric_sync_pending_notify_approve_and_revoke() {
+        const SITE_ID: &str = "fabric-ctrl-site";
+        let state_dir = TempDir::new().unwrap();
+
+        let ctrl = Controller::open(Config {
+            state_dir: state_dir.path().to_path_buf(),
+            site_id: SITE_ID.to_string(),
+            device: None,
+            device_for: None,
+            disable_discovery: true,
+        })
+        .expect("Controller::open");
+
+        let site8 = registry::site_id8(SITE_ID);
+        let verify_key = ctrl.registry.verify_key();
+
+        // Enroll wire A and wire B so both can connect.
+        let key_a = gateway::generate_keypair();
+        let pa = ctrl
+            .registry
+            .report_pending(&key_a.public, "seed", "cli")
+            .unwrap()
+            .unwrap();
+        ctrl.registry.approve(&pa.wire_id, "tester").unwrap();
+
+        let key_b = gateway::generate_keypair();
+        let pb = ctrl
+            .registry
+            .report_pending(&key_b.public, "seed", "cli")
+            .unwrap()
+            .unwrap();
+        let (v_initial, _) = ctrl.registry.approve(&pb.wire_id, "tester").unwrap();
+
+        // Key C will be reported via initial `headwire.fabric pending` poll on connect.
+        let key_c = gateway::generate_keypair();
+        let id_c = hex::encode(registry::wire_id(&key_c.public));
+        // Key D will be reported live via `pending_wire` ubus notification.
+        let key_d = gateway::generate_keypair();
+        let id_d = hex::encode(registry::wire_id(&key_d.public));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let gw = Arc::clone(&ctrl.gateway);
+        tokio::spawn(async move {
+            let _ = gw.serve(listener, shutdown_rx).await;
+        });
+
+        // Wire A mock with fabric support.
+        let (a_wires_tx, mut a_wires_rx) = mpsc::channel::<Vec<u8>>(8);
+        let (a_note_tx, a_note_rx) = mpsc::channel::<(String, Map<String, Value>)>(8);
+        let mw_a = MockWire::dial(addr, &key_a, &ctrl.static_key.public, SITE_ID).await;
+        let mw_a_close = mw_a.close_tx.clone();
+        let key_c_hex = hex::encode(key_c.public);
+        let id_c_for_a = id_c.clone();
+        tokio::spawn(async move {
+            mw_a.serve_mock_ubus_with_fabric(a_note_rx, move |obj, method, args| {
+                match (obj, method) {
+                    ("headwire.fabric", "update_wires") => {
+                        if let Some(b64) =
+                            args.and_then(|a| a.get("blob_b64")).and_then(Value::as_str)
+                        {
+                            if let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(b64) {
+                                let _ = a_wires_tx.try_send(raw);
+                            }
+                        }
+                        let mut m = Map::new();
+                        m.insert("updated".to_string(), json!(true));
+                        (Some(m), false)
+                    }
+                    ("headwire.fabric", "pending") => {
+                        let mut m = Map::new();
+                        m.insert(
+                            "pending".to_string(),
+                            json!([{
+                                "wire_id": id_c_for_a,
+                                "pubkey": key_c_hex,
+                                "fingerprint": "0000-0000-0000",
+                                "port": "lan2"
+                            }]),
+                        );
+                        (Some(m), false)
+                    }
+                    ("headwire.fabric", "status") => {
+                        let mut m = Map::new();
+                        m.insert("is_root".to_string(), json!(true));
+                        (Some(m), false)
+                    }
+                    ("headwire.fabric", "arm_port") => {
+                        let mut m = Map::new();
+                        m.insert("armed".to_string(), json!(true));
+                        if let Some(p) = args.and_then(|a| a.get("port")) {
+                            m.insert("port".to_string(), p.clone());
+                        }
+                        (Some(m), false)
+                    }
+                    ("headwire.safety", "status") => {
+                        let mut m = Map::new();
+                        m.insert("generation".to_string(), json!(0));
+                        m.insert("confirm_pending".to_string(), json!(false));
+                        (Some(m), false)
+                    }
+                    _ => (None, false),
+                }
+            })
+            .await;
+        });
+
+        // 1. On connect, wire A receives initial wires.signed (v_initial).
+        let pushed_init = tokio::time::timeout(Duration::from_secs(5), a_wires_rx.recv())
+            .await
+            .expect("timed out waiting for initial wires.signed push")
+            .expect("channel closed");
+        let (entries, ver) = registry::verify_wires(&pushed_init, &verify_key, site8, 0).unwrap();
+        assert_eq!(ver, v_initial);
+        assert_eq!(entries.len(), 2);
+
+        // 2. Initial `pending` poll ingested key C into registry.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if ctrl
+                    .registry
+                    .pending_list()
+                    .unwrap()
+                    .iter()
+                    .any(|p| p.wire_id == id_c && p.observed_port == "lan2")
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("initial pending peer C was not ingested");
+
+        // 3. Live `pending_wire` and `alert` notifications via ubus subscription.
+        let mut p_note = Map::new();
+        p_note.insert("wire_id".to_string(), json!(id_d));
+        p_note.insert("pubkey".to_string(), json!(hex::encode(key_d.public)));
+        p_note.insert("port".to_string(), json!("lan3"));
+        a_note_tx
+            .send(("pending_wire".to_string(), p_note))
+            .await
+            .unwrap();
+
+        let mut alert_note = Map::new();
+        alert_note.insert("message".to_string(), json!("rogue dhcp on lan1"));
+        a_note_tx
+            .send(("alert".to_string(), alert_note))
+            .await
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let has_d = ctrl
+                    .registry
+                    .pending_list()
+                    .unwrap()
+                    .iter()
+                    .any(|p| p.wire_id == id_d && p.observed_port == "lan3");
+                let has_alert = ctrl
+                    .inner
+                    .alerts
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|a| a.wire_id == pa.wire_id && a.message == "rogue dhcp on lan1");
+                if has_d && has_alert {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("live pending_wire / alert notifications not ingested");
+
+        // Connect wire B as well so we can test revoke closing wire B while pushing to wire A.
+        let (b_wires_tx, mut b_wires_rx) = mpsc::channel::<Vec<u8>>(8);
+        let (_b_note_tx, b_note_rx) = mpsc::channel::<(String, Map<String, Value>)>(8);
+        let mw_b = MockWire::dial(addr, &key_b, &ctrl.static_key.public, SITE_ID).await;
+        let mw_b_close = mw_b.close_tx.clone();
+        tokio::spawn(async move {
+            mw_b.serve_mock_ubus_with_fabric(b_note_rx, move |obj, method, args| {
+                match (obj, method) {
+                    ("headwire.fabric", "update_wires") => {
+                        if let Some(b64) =
+                            args.and_then(|a| a.get("blob_b64")).and_then(Value::as_str)
+                        {
+                            if let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(b64) {
+                                let _ = b_wires_tx.try_send(raw);
+                            }
+                        }
+                        let mut m = Map::new();
+                        m.insert("updated".to_string(), json!(true));
+                        (Some(m), false)
+                    }
+                    ("headwire.fabric", "pending") => {
+                        let mut m = Map::new();
+                        m.insert("pending".to_string(), json!([]));
+                        (Some(m), false)
+                    }
+                    ("headwire.fabric", "status") => {
+                        let mut m = Map::new();
+                        m.insert("is_root".to_string(), json!(false));
+                        (Some(m), false)
+                    }
+                    ("headwire.safety", "status") => {
+                        let mut m = Map::new();
+                        m.insert("generation".to_string(), json!(0));
+                        m.insert("confirm_pending".to_string(), json!(false));
+                        (Some(m), false)
+                    }
+                    _ => (None, false),
+                }
+            })
+            .await;
+        });
+
+        // Wait for wire B's initial connect push.
+        let _ = tokio::time::timeout(Duration::from_secs(5), b_wires_rx.recv())
+            .await
+            .expect("wire B initial push timed out")
+            .unwrap();
+
+        // 4. approve_wire pushes new wires.signed live to both connected WIREs.
+        let (v_after_approve, _) = ctrl.approve_wire(&id_d, "operator").await.unwrap();
+        assert!(v_after_approve > v_initial);
+
+        let pushed_a = tokio::time::timeout(Duration::from_secs(5), a_wires_rx.recv())
+            .await
+            .expect("wire A approve push timed out")
+            .unwrap();
+        let (entries_a, ver_a) =
+            registry::verify_wires(&pushed_a, &verify_key, site8, v_initial).unwrap();
+        assert_eq!(ver_a, v_after_approve);
+        assert!(entries_a.iter().any(|e| e.pub_key == key_d.public));
+
+        let pushed_b = tokio::time::timeout(Duration::from_secs(5), b_wires_rx.recv())
+            .await
+            .expect("wire B approve push timed out")
+            .unwrap();
+        let (_, ver_b) = registry::verify_wires(&pushed_b, &verify_key, site8, v_initial).unwrap();
+        assert_eq!(ver_b, v_after_approve);
+
+        // 5. arm_port forwards to headwire.fabric arm_port on wire A.
+        let armed = ctrl.arm_port(&pa.wire_id, "lan4", Some(120)).await.unwrap();
+        assert_eq!(armed["armed"], true);
+        assert_eq!(armed["port"], "lan4");
+
+        // 6. fabric_status reports version, pending, approved, connected statuses, alerts.
+        let snap = ctrl.fabric_status().await.unwrap();
+        assert_eq!(snap.wires_version, Some(v_after_approve));
+        assert!(snap.pending.iter().any(|p| p.wire_id == id_c));
+        assert!(snap.approved.iter().any(|a| a.wire_id == id_d));
+        assert_eq!(snap.wires[&pa.wire_id]["is_root"], true);
+        assert_eq!(snap.wires[&pb.wire_id]["is_root"], false);
+        assert!(snap
+            .alerts
+            .iter()
+            .any(|a| a.message == "rogue dhcp on lan1"));
+
+        // 7. revoke_wire closes wire B's session and pushes updated wires.signed to wire A.
+        let sess_b = ctrl.gateway.session(&pb.wire_id).expect("wire B session");
+        let (v_after_revoke, _) = ctrl.revoke_wire(&pb.wire_id, "operator").await.unwrap();
+        assert!(v_after_revoke > v_after_approve);
+        assert!(sess_b.is_closed(), "revoked wire B session was not closed");
+        assert!(!ctrl.connected_wires().contains(&pb.wire_id));
+
+        let pushed_rev = tokio::time::timeout(Duration::from_secs(5), a_wires_rx.recv())
+            .await
+            .expect("wire A revoke push timed out")
+            .unwrap();
+        let (entries_rev, ver_rev) =
+            registry::verify_wires(&pushed_rev, &verify_key, site8, v_after_approve).unwrap();
+        assert_eq!(ver_rev, v_after_revoke);
+        assert!(
+            !entries_rev.iter().any(|e| e.pub_key == key_b.public),
+            "revoked wire B key still present in pushed wires.signed"
+        );
+
+        let _ = mw_a_close.send(true);
+        let _ = mw_b_close.send(true);
+        let _ = shutdown_tx.send(true);
         ctrl.close();
     }
 }

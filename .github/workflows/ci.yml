@@ -27,10 +27,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: shellcheck test/safety/run.sh test/interop/run.sh test/serve/run.sh feed/sdk-build.sh deploy/feed/build-feed.sh site/scripts/build-frontend.sh
+      - run: shellcheck test/safety/run.sh test/interop/run.sh test/serve/run.sh test/fabric/run.sh feed/sdk-build.sh deploy/feed/build-feed.sh site/scripts/build-frontend.sh feed/headwire-fabric/files/headwire-promote feed/headwire-fabric/files/headwire-demote feed/headwire-fabric/files/headwire-degrade
 
   cross-device:
-    name: Cross-compile headwire (aarch64 musl)
+    name: Cross-compile device binaries (aarch64 musl)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -38,16 +38,18 @@ jobs:
         with:
           targets: aarch64-unknown-linux-musl
       - uses: Swatinem/rust-cache@v2
-      - name: Build static headwire binary
+      - name: Build static device binaries
         env:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: rust-lld
         run: |
-          cargo build --profile release-device --target aarch64-unknown-linux-musl -p headwire --bin headwire
-          ls -lh target/aarch64-unknown-linux-musl/release-device/headwire
-          file target/aarch64-unknown-linux-musl/release-device/headwire
+          cargo build --profile release-device --target aarch64-unknown-linux-musl \
+            -p headwire --bin headwire \
+            -p headwire-fabric --bin headwire-fabric
+          ls -lh target/aarch64-unknown-linux-musl/release-device/headwire target/aarch64-unknown-linux-musl/release-device/headwire-fabric
+          file target/aarch64-unknown-linux-musl/release-device/headwire target/aarch64-unknown-linux-musl/release-device/headwire-fabric
 
   host-e2e:
-    name: Host E2E (ubusd + interop, serve, safety)
+    name: Host E2E (ubusd + interop, serve, safety, fabric)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -91,3 +93,5 @@ jobs:
         run: sh test/serve/run.sh
       - name: Run safety test
         run: sh test/safety/run.sh
+      - name: Run fabric test
+        run: sh test/fabric/run.sh

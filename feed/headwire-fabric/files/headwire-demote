@@ -1,0 +1,56 @@
+#!/bin/sh
+#
+# headwire-demote — demote this WIRE from elected site gateway/root (§5.9).
+#
+# Exact reverse order (§5.9) — address service off first:
+#   1. Disable dnsmasq DHCP pools and RA/DHCPv6 per VLAN
+#   2. Restore non-gateway fw4 ruleset
+#   3. Bring down WAN proto (DHCPv6-PD + IPv4)
+#   4. Remove gateway.active marker
+#
+# Respects HW_PREFIX so host tests run without touching /etc or live services.
+
+set -eu
+
+PREFIX="${HW_PREFIX:-}"
+PREFIX="${PREFIX%/}"
+
+RUNNING_CFG="${PREFIX}/etc/headwire/config/running/config"
+ETC_CONFIG="${PREFIX}/etc/config"
+RUN_DIR="${PREFIX}/var/run/headwire"
+
+mkdir -p "$ETC_CONFIG" "$RUN_DIR"
+
+# 1. Address service off first (DHCPv4 + RA + DHCPv6).
+if [ -f "$RUNNING_CFG/dhcp" ]; then
+	cp "$RUNNING_CFG/dhcp" "$ETC_CONFIG/dhcp"
+else
+	echo "headwire-demote: warning: $RUNNING_CFG/dhcp missing" >&2
+fi
+if [ -z "$PREFIX" ]; then
+	if [ -x /etc/init.d/odhcpd ]; then
+		/etc/init.d/odhcpd reload || /etc/init.d/odhcpd restart || true
+	fi
+	if [ -x /etc/init.d/dnsmasq ]; then
+		/etc/init.d/dnsmasq reload || /etc/init.d/dnsmasq restart || true
+	fi
+fi
+
+# 2. Restore non-gateway fw4 ruleset.
+if [ -f "$RUNNING_CFG/firewall" ]; then
+	cp "$RUNNING_CFG/firewall" "$ETC_CONFIG/firewall"
+else
+	echo "headwire-demote: warning: $RUNNING_CFG/firewall missing" >&2
+fi
+if [ -z "$PREFIX" ] && command -v fw4 >/dev/null 2>&1; then
+	fw4 reload || echo "headwire-demote: warning: fw4 reload failed" >&2
+fi
+
+# 3. Bring down WAN proto.
+if [ -z "$PREFIX" ] && command -v ifdown >/dev/null 2>&1; then
+	ifdown wan6 || echo "headwire-demote: warning: ifdown wan6 failed" >&2
+	ifdown wan || echo "headwire-demote: warning: ifdown wan failed" >&2
+fi
+
+# 4. Clear active marker.
+rm -f "$RUN_DIR/gateway.active"

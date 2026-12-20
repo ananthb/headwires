@@ -368,6 +368,8 @@ fn render_network(it: &Intent, w: &Wire, mgmt: Ipv6Addr, s: &Scope, sole_gateway
     f.option("name", "br-fabric");
     f.option("type", "bridge");
     f.option_bool("vlan_filtering", true);
+    f.option_bool("stp", true);
+    f.option_int("priority", if is_gateway(w) { 4096 } else { 32768 });
 
     let mut vlan_ids = Vec::with_capacity(1 + s.vlans.len());
     vlan_ids.push(it.site.mgmt_vlan);
@@ -1107,6 +1109,13 @@ fn render_headwire(it: &Intent, w: &Wire, gen: i64, s: &Scope) -> Vec<u8> {
 
     if !s.ports {
         return f.into_bytes();
+    }
+
+    let mut vlan_ids: Vec<i32> = s.vlans.iter().map(|v| v.id).collect();
+    vlan_ids.sort_unstable();
+    vlan_ids.dedup();
+    for id in vlan_ids {
+        f.list("vlan", &id.to_string());
     }
 
     // w.ports is a BTreeMap, so iteration is already sorted by port name.
@@ -2113,5 +2122,65 @@ mod tests {
         assert!(dev.board.is_empty());
         assert!(dev.ports.is_empty());
         assert_eq!(dev.radios.len(), 1);
+    }
+
+    #[test]
+    fn test_fabric_stp_priority_and_headwire_vlans() {
+        let mut it = test_intent();
+        it.wires.push(Wire {
+            wire_id: "b1b2c3d4e5f6".to_string(),
+            pubkey: "k2".to_string(),
+            name: "leaf-ap".to_string(),
+            wan_port: String::new(),
+            uplinks: vec![],
+            meshing: None,
+            ports: BTreeMap::new(),
+        });
+
+        // Gateway WIRE gets stp=1, priority=4096, and sorted list vlan in config/headwire.
+        let gw_files = render(&it, &it.wires[0], &test_device(), 5).unwrap();
+        let gw_net = as_str(&gw_files, "config/network");
+        assert!(
+            gw_net.contains("option stp '1'"),
+            "br-fabric missing option stp '1'"
+        );
+        assert!(
+            gw_net.contains("option priority '4096'"),
+            "gateway br-fabric missing priority 4096"
+        );
+        let gw_hw = as_str(&gw_files, "config/headwire");
+        let pos_v10 = gw_hw
+            .find("list vlan '10'")
+            .expect("missing list vlan '10' in config/headwire");
+        let pos_v20 = gw_hw
+            .find("list vlan '20'")
+            .expect("missing list vlan '20' in config/headwire");
+        let pos_port = gw_hw
+            .find("config port")
+            .expect("missing config port in config/headwire");
+        assert!(
+            pos_v10 < pos_v20 && pos_v20 < pos_port,
+            "list vlan entries must be sorted inside config headwire 'main' before config port"
+        );
+        assert!(
+            !as_str(&gw_files, "bootstrap/config/headwire").contains("list vlan"),
+            "bootstrap/config/headwire should not emit list vlan"
+        );
+
+        // Leaf WIRE gets stp=1 and priority=32768.
+        let leaf_files = render(&it, &it.wires[1], &test_device(), 5).unwrap();
+        let leaf_net = as_str(&leaf_files, "config/network");
+        assert!(
+            leaf_net.contains("option stp '1'"),
+            "leaf br-fabric missing option stp '1'"
+        );
+        assert!(
+            leaf_net.contains("option priority '32768'"),
+            "leaf br-fabric missing priority 32768"
+        );
+        assert!(
+            !leaf_net.contains("option priority '4096'"),
+            "leaf br-fabric must not get gateway priority"
+        );
     }
 }

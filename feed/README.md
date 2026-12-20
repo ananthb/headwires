@@ -7,17 +7,21 @@ branches, per design §3.
 
 ```bash
 nix develop --command cargo test --workspace
-nix develop --command cargo build --profile release-device -p headwire --bin headwire
+nix develop --command cargo build --profile release-device -p headwire --bin headwire -p headwire-fabric --bin headwire-fabric
 ```
 
-The on-device daemon (`headwire`) is a single pure Rust binary sharing
-`headwire-proto` with `head/`, speaking the OpenWrt `ubus` wire protocol
-directly over `/var/run/ubus/ubus.sock` with zero C FFI. It combines the
+The on-device daemons (`headwire` and `headwire-fabric`) are pure Rust binaries
+sharing `headwire-proto` with `head/`, speaking the OpenWrt `ubus` wire protocol
+directly over `/var/run/ubus/ubus.sock` with zero C FFI. `headwire` combines the
 commit-confirm watchdog (`headwire.safety`), the `sysupgrade` verification and
-trigger control plane (`headwire.upgrade`), and the Noise XX management
-transport + `ubusd` relay. The dev shell also carries a host `ubusd`
-(`ubus-as-root`) for the end-to-end integration suites (`test/safety/run.sh`,
-`test/interop/run.sh`, `test/serve/run.sh`).
+trigger control plane (`headwire.upgrade`), hardware discovery (`headwire.device`),
+Tailscale status (`headwire.tailscale`), Wi-Fi scanning (`headwire.wifi`), and
+the Noise XX management transport + `ubusd` relay. `headwire-fabric` owns
+`br-fabric` quarantine-before-bridging, raw `0x8899` announcements and Noise XX
+link authentication, `wires.signed` gossip, and multi-WIRE root election
+(`headwire.fabric`). The dev shell also carries a host `ubusd` (`ubus-as-root`)
+for the end-to-end integration suites (`test/safety/run.sh`,
+`test/interop/run.sh`, `test/serve/run.sh`, `test/fabric/run.sh`).
 
 ## Building for a target
 
@@ -51,8 +55,8 @@ builds use `src-git` pinned to a tag.
 |---|---|---|
 | `headwire` | Unified daemon: commit-confirm watchdog, boot counter, `sysupgrade` verifier/trigger, Noise transport, ubus relay (§3, §6.1, §6.2, §6.4, §8) | 1–2 — implemented |
 | `headwire-base` | Meta-package, uci-defaults, upgrade-preserved paths | 0 — implemented |
-| `headwire-fabric` | Announcements, port roles, uplink election (§5) | 3 — skeleton |
-| `headwire-wifi` | hostapd/wpa_supplicant glue, backhaul vifs (§5.4, §5.10) | 3 — skeleton |
+| `headwire-fabric` | Quarantine-before-bridging, `0x8899` announcements & Noise XX link auth, `wires.signed` gossip, multi-WIRE root election (§2.2, §5.1–§5.3, §5.9–§5.11) | 3 — implemented |
+| `headwire-wifi` | hostapd/wpa_supplicant glue, backhaul vifs (§5.4, §5.10) | 4 — skeleton |
 
 The skeletons declare their metadata and dependencies and build to nothing.
 They exist so the feed indexes and the image profile resolves before the code
