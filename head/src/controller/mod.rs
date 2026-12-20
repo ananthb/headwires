@@ -1365,9 +1365,7 @@ impl Controller {
         let mut join_set = JoinSet::new();
         for ws in list {
             join_set.spawn(async move {
-                let Some(client) = wait_session_ready(&ws).await else {
-                    return None;
-                };
+                let client = wait_session_ready(&ws).await?;
                 match tokio::time::timeout(
                     std::time::Duration::from_secs(5),
                     client.call("headwire.fabric", "status", Map::new()),
@@ -1431,9 +1429,7 @@ impl Controller {
         let mut join_set = JoinSet::new();
         for ws in list {
             join_set.spawn(async move {
-                let Some(client) = wait_session_ready(&ws).await else {
-                    return None;
-                };
+                let client = wait_session_ready(&ws).await?;
                 match tokio::time::timeout(
                     std::time::Duration::from_secs(5),
                     client.call("headwire.backhaul", "status", Map::new()),

@@ -85,11 +85,9 @@ fn decode_hex6(s: &str) -> Option<[u8; 6]> {
 pub fn link_cost(rssi_dbm: i32, phy_rate_mbps: u32) -> u32 {
     let clamped_rssi = rssi_dbm.clamp(-95, -30);
     let rssi_penalty = ((-30 - clamped_rssi) as u32).saturating_mul(4);
-    let rate_penalty = if phy_rate_mbps == 0 {
-        400
-    } else {
-        (12_000u32 / phy_rate_mbps).min(400)
-    };
+    let rate_penalty = 12_000u32
+        .checked_div(phy_rate_mbps)
+        .map_or(400, |v| v.min(400));
     rssi_penalty.saturating_add(rate_penalty)
 }
 
@@ -315,6 +313,7 @@ mod tests {
     const P2: [u8; 6] = [0x01, 0x02, 0x03, 0x04, 0x05, 0x02];
     const P3: [u8; 6] = [0x01, 0x02, 0x03, 0x04, 0x05, 0x03];
 
+    #[allow(clippy::too_many_arguments)]
     fn make_candidate(
         wire_id: [u8; 6],
         site_id: [u8; 8],
@@ -457,7 +456,7 @@ mod tests {
         let p3_standby = make_candidate(P3, SITE, FLAG_PARENT_ELIGIBLE, 550, 0, &[P3], -70, 300, 0);
 
         // Initial pick: P2 has slightly lower score so start with P1 alone.
-        let init = sel.update(&[p1_initial.clone()], t0).unwrap();
+        let init = sel.update(std::slice::from_ref(&p1_initial), t0).unwrap();
         assert_eq!(init.wire_id, hex::encode(P1));
 
         // Challenger within margin does NOT trigger switch even after 10 s.

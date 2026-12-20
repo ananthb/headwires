@@ -120,7 +120,7 @@ pub fn verify_wires(
     }
 
     let mut entries = Vec::with_capacity(count);
-    for chunk in body.chunks_exact(ENTRY_LEN) {
+    for chunk in body.as_chunks::<ENTRY_LEN>().0 {
         let mut wire_id = [0u8; 6];
         wire_id.copy_from_slice(&chunk[0..6]);
         let flags = u16::from_be_bytes([chunk[6], chunk[7]]);

@@ -680,12 +680,15 @@ pub fn parse_board_lan_ports(raw: &str, wan_port: Option<&str>) -> Vec<String> {
     lan_ports.into_iter().collect()
 }
 
+/// Map of approved `wire_id` -> X25519 static public key from `wires.signed`.
+pub type WireKeyMap = BTreeMap<[u8; 6], [u8; 32]>;
+
 /// Verified, monotonically versioned `wires.signed` store (§5.10).
 #[derive(Debug, Clone, Default)]
 pub struct WiresStore {
     pub raw: Vec<u8>,
     pub version: u64,
-    pub entries: BTreeMap<[u8; 6], [u8; 32]>,
+    pub entries: WireKeyMap,
 }
 
 impl WiresStore {
@@ -732,7 +735,7 @@ impl WiresStore {
         blob: &[u8],
         head_verify: &[u8; 32],
         site8: [u8; 8],
-    ) -> Result<Option<(u64, BTreeMap<[u8; 6], [u8; 32]>)>> {
+    ) -> Result<Option<(u64, WireKeyMap)>> {
         if self.version > 0 && blob == self.raw.as_slice() {
             return Ok(None);
         }
@@ -742,7 +745,7 @@ impl WiresStore {
     }
 
     /// Atomically replaces the in-memory store after verification succeeds.
-    pub fn commit(&mut self, blob: Vec<u8>, version: u64, entries: BTreeMap<[u8; 6], [u8; 32]>) {
+    pub fn commit(&mut self, blob: Vec<u8>, version: u64, entries: WireKeyMap) {
         self.raw = blob;
         self.version = version;
         self.entries = entries;

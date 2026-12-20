@@ -97,14 +97,16 @@ impl AfPacketTransport {
                 *dst = b as libc::c_char;
             }
 
-            let rc_idx = unsafe { libc::ioctl(fd, libc::SIOCGIFINDEX, &mut ifr) };
+            #[allow(clippy::unnecessary_cast)]
+            let rc_idx = unsafe { libc::ioctl(fd, libc::SIOCGIFINDEX as libc::Ioctl, &mut ifr) };
             if rc_idx < 0 {
                 return Err(std::io::Error::last_os_error())
                     .with_context(|| format!("SIOCGIFINDEX {port}"));
             }
             let ifindex = unsafe { ifr.ifr_ifru.ifru_ifindex };
 
-            let rc_mac = unsafe { libc::ioctl(fd, libc::SIOCGIFHWADDR, &mut ifr) };
+            #[allow(clippy::unnecessary_cast)]
+            let rc_mac = unsafe { libc::ioctl(fd, libc::SIOCGIFHWADDR as libc::Ioctl, &mut ifr) };
             if rc_mac < 0 {
                 return Err(std::io::Error::last_os_error())
                     .with_context(|| format!("SIOCGIFHWADDR {port}"));
