@@ -16,6 +16,7 @@ pub const HW_TARBALL_MAX: usize = 512 * 1024;
 /// All filesystem paths owned or invoked by `headwire`, rooted at `HW_PREFIX`.
 #[derive(Debug, Clone)]
 pub struct Paths {
+    pub prefix: String,
     pub root: PathBuf,
     pub config_dir: PathBuf,
     pub gen_dir: PathBuf,
@@ -32,6 +33,7 @@ pub struct Paths {
     pub sysupgrade_bin: PathBuf,
     pub board_name: PathBuf,
     pub board_json: PathBuf,
+    pub meminfo: PathBuf,
     pub wireless_config: PathBuf,
     pub ieee80211_dir: PathBuf,
     pub tar_bin: PathBuf,
@@ -52,9 +54,10 @@ impl Paths {
     }
 
     pub fn new(prefix: &str) -> Self {
-        let p = prefix.trim_end_matches('/');
+        let p = prefix.trim_end_matches('/').to_string();
         let join = |rel: &str| PathBuf::from(format!("{p}{rel}"));
         Self {
+            prefix: p.clone(),
             root: join("/etc/headwire"),
             config_dir: join("/etc/headwire/config"),
             gen_dir: join("/etc/headwire/config/gen"),
@@ -71,6 +74,7 @@ impl Paths {
             sysupgrade_bin: join("/sbin/sysupgrade"),
             board_name: join("/tmp/sysinfo/board_name"),
             board_json: join("/etc/board.json"),
+            meminfo: join("/proc/meminfo"),
             wireless_config: join("/etc/config/wireless"),
             ieee80211_dir: join("/sys/class/ieee80211"),
             tar_bin: join("/bin/tar"),
@@ -86,6 +90,11 @@ impl Paths {
             },
             ubus_sock: join("/var/run/ubus/ubus.sock"),
         }
+    }
+
+    /// True when running under a non-empty `HW_PREFIX` sandbox/test root.
+    pub fn is_prefixed(&self) -> bool {
+        !self.prefix.is_empty()
     }
 }
 

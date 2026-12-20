@@ -86,4 +86,9 @@ reload_config || {
 	exit 1
 }
 
+if command -v ubus >/dev/null 2>&1; then
+	ubus call headwire.fabric reload >/dev/null 2>&1 || true
+	ubus call headwire.backhaul reload >/dev/null 2>&1 || true
+fi
+
 exit 0

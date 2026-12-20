@@ -54,6 +54,10 @@ pub struct Device {
     pub ports: Vec<Port>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub radios: Vec<Radio>,
+    #[serde(default)]
+    pub degraded: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memtotal_kb: Option<u64>,
 }
 
 /// Manifest identifies a rendered set: which intent generation, for which
@@ -115,12 +119,34 @@ pub fn is_sole_gateway(it: &Intent, w: &Wire) -> bool {
     is_gateway(w) && it.wires.len() == 1 && it.wires.iter().filter(|x| is_gateway(x)).count() == 1
 }
 
+/// Optional RF planning (§7.1) and site-wide roaming (§7.2) context supplied
+/// when rendering a WIRE's active configuration. Bootstrap renders always use
+/// [`RenderContext::default`].
+#[derive(Default, Clone, Copy)]
+pub struct RenderContext<'a> {
+    pub rf_plan: Option<&'a crate::rf::RfPlan>,
+    pub roaming: Option<&'a crate::rf::WireRoamingConfig>,
+}
+
 /// Produces the tarball contents for one WIRE: `config/*` applied wholesale to
 /// `/etc/config`, `gateway/*` pre-staged for promotion (§5.9) — plus
 /// `gateway/active` when `w` is the sole gateway in a single-WIRE site —
 /// `bootstrap/config/*` as the WIRE's last-resort fallback (§6.4), and
 /// `manifest.json`. Deterministic byte-for-byte.
 pub fn render(it: &Intent, w: &Wire, dev: &Device, gen: i64) -> Result<BTreeMap<String, Vec<u8>>> {
+    render_with_context(it, w, dev, gen, RenderContext::default())
+}
+
+/// Like [`render`], applying optional site-wide RF channel assignments and
+/// 802.11r/k/v + `usteer` roaming config to the active `config/*` outputs
+/// while keeping `bootstrap/config/*` clean.
+pub fn render_with_context(
+    it: &Intent,
+    w: &Wire,
+    dev: &Device,
+    gen: i64,
+    ctx: RenderContext<'_>,
+) -> Result<BTreeMap<String, Vec<u8>>> {
     it.validate()
         .context("refusing to render an invalid intent")?;
     let mgmt = mgmt_addr(&it.site.site_id, it.site.mgmt_vlan, &w.wire_id)?;
@@ -145,8 +171,11 @@ pub fn render(it: &Intent, w: &Wire, dev: &Device, gen: i64) -> Result<BTreeMap<
     );
     files.insert(
         "config/wireless".to_string(),
-        render_wireless(it, w, dev, &full),
+        render_wireless(it, w, dev, &full, ctx),
     );
+    if let Some(roaming) = ctx.roaming.filter(|r| r.usteer_enabled) {
+        files.insert("config/usteer".to_string(), render_usteer(roaming));
+    }
     files.insert("config/dhcp".to_string(), render_dhcp(it, w, &full, false));
     files.insert(
         "config/firewall".to_string(),
@@ -154,7 +183,7 @@ pub fn render(it: &Intent, w: &Wire, dev: &Device, gen: i64) -> Result<BTreeMap<
     );
     files.insert(
         "config/headwire".to_string(),
-        render_headwire(it, w, gen, &full),
+        render_headwire(it, w, gen, &full, ctx),
     );
     files.insert("gateway/dhcp".to_string(), render_dhcp(it, w, &full, true));
     files.insert(
@@ -191,7 +220,7 @@ pub fn render(it: &Intent, w: &Wire, dev: &Device, gen: i64) -> Result<BTreeMap<
     );
     files.insert(
         "bootstrap/config/wireless".to_string(),
-        render_wireless(it, w, dev, &boot),
+        render_wireless(it, w, dev, &boot, RenderContext::default()),
     );
     files.insert(
         "bootstrap/config/dhcp".to_string(),
@@ -203,7 +232,7 @@ pub fn render(it: &Intent, w: &Wire, dev: &Device, gen: i64) -> Result<BTreeMap<
     );
     files.insert(
         "bootstrap/config/headwire".to_string(),
-        render_headwire(it, w, gen, &boot),
+        render_headwire(it, w, gen, &boot, RenderContext::default()),
     );
 
     let mut manifest_files = BTreeMap::new();
@@ -506,7 +535,13 @@ fn render_network(it: &Intent, w: &Wire, mgmt: Ipv6Addr, s: &Scope, sole_gateway
     f.into_bytes()
 }
 
-fn render_wireless(it: &Intent, w: &Wire, dev: &Device, s: &Scope) -> Vec<u8> {
+fn render_wireless(
+    it: &Intent,
+    w: &Wire,
+    dev: &Device,
+    s: &Scope,
+    ctx: RenderContext<'_>,
+) -> Vec<u8> {
     let mut f = UciFile::new();
 
     f.comment("client SSIDs only; backhaul vifs are created by headwire-wifi with");
@@ -520,7 +555,17 @@ fn render_wireless(it: &Intent, w: &Wire, dev: &Device, s: &Scope) -> Vec<u8> {
         f.option("type", "mac80211");
         f.option("path", &r.path);
         f.option("band", &r.band);
-        f.option("channel", "auto");
+        if let Some(assign) = ctx
+            .rf_plan
+            .and_then(|p| p.assignments.get(&w.wire_id))
+            .and_then(|m| m.get(&r.name))
+        {
+            f.option("channel", &assign.channel.to_string());
+            f.option("htmode", &assign.htmode);
+            f.option("txpower", &assign.txpower_dbm.to_string());
+        } else {
+            f.option("channel", "auto");
+        }
         f.option("country", &it.site.country);
         f.option_bool("disabled", false);
     }
@@ -543,6 +588,37 @@ fn render_wireless(it: &Intent, w: &Wire, dev: &Device, s: &Scope) -> Vec<u8> {
             f.option("network", &vlan_ifname(net));
             if ssid.isolate {
                 f.option_bool("isolate", true);
+            }
+            if let Some(bss) = ctx
+                .roaming
+                .and_then(|rm| rm.bss.get(&r.name))
+                .and_then(|m| m.get(&ssid.name))
+            {
+                f.option("macaddr", &bss.macaddr);
+                // 802.11r (§7.2)
+                f.option_bool("ieee80211r", true);
+                f.option("mobility_domain", &bss.mobility_domain);
+                f.option_bool("ft_psk_generate_local", false);
+                f.option_bool("ft_over_ds", false);
+                f.option("reassociation_deadline", "20000");
+                f.option("nasid", &bss.nasid);
+                f.option("wpa_key_mgmt", &bss.wpa_key_mgmt);
+                for entry in &bss.r0kh {
+                    f.list("r0kh", entry);
+                }
+                for entry in &bss.r1kh {
+                    f.list("r1kh", entry);
+                }
+                // 802.11k (§7.2)
+                f.option_bool("ieee80211k", true);
+                f.option_bool("rrm_neighbor_report", true);
+                f.option_bool("rrm_beacon_report", true);
+                for entry in &bss.rrm_neighbors {
+                    f.list("rrm_neighbor", entry);
+                }
+                // 802.11v (§7.2)
+                f.option_bool("ieee80211v", true);
+                f.option_bool("bss_transition", true);
             }
         }
     }
@@ -569,6 +645,34 @@ fn render_wireless(it: &Intent, w: &Wire, dev: &Device, s: &Scope) -> Vec<u8> {
         }
     }
 
+    f.into_bytes()
+}
+
+fn render_usteer(roaming: &crate::rf::WireRoamingConfig) -> Vec<u8> {
+    let mut f = UciFile::new();
+    f.section("usteer", "");
+    f.option("network", "mgmt");
+    f.option_bool("syslog", true);
+    f.option_bool("local_mode", false);
+    f.option_bool("ipv6", true);
+    f.option("band_steering_interval", "120000");
+    f.option("band_steering_min_snr", "-60");
+    f.option("roam_scan_snr", "-65");
+    f.option("roam_trigger_snr", "-70");
+    f.option("roam_scan_interval", "10000");
+    f.option("min_snr", "-80");
+    f.option("signal_diff_threshold", "10");
+    f.option_bool("assoc_steering", true);
+    let mut ssids = roaming.usteer_ssids.clone();
+    ssids.sort();
+    for ssid in &ssids {
+        f.list("ssid_list", ssid);
+    }
+    let mut peers = roaming.usteer_peer_addrs.clone();
+    peers.sort();
+    for addr in &peers {
+        f.list("peer_addr", addr);
+    }
     f.into_bytes()
 }
 
@@ -1083,14 +1187,20 @@ fn render_https_dns_proxy(dns: &DnsConfig) -> Vec<u8> {
     f.into_bytes()
 }
 
-fn render_headwire(it: &Intent, w: &Wire, gen: i64, s: &Scope) -> Vec<u8> {
+fn render_headwire(it: &Intent, w: &Wire, gen: i64, s: &Scope, ctx: RenderContext<'_>) -> Vec<u8> {
     let mut f = UciFile::new();
 
     f.section("headwire", "main");
     f.option("generation", &gen.to_string());
     f.option("site_id", &it.site.site_id);
     f.option_int("mgmt_vlan", it.site.mgmt_vlan);
-    f.option_bool("meshing", it.meshing_for(w));
+    let meshing = it.meshing_for(w);
+    f.option_bool("meshing", meshing);
+    if meshing && s.ports {
+        if let Some(ch) = ctx.rf_plan.and_then(|p| p.backhaul_channel) {
+            f.option("backhaul_channel", &ch.to_string());
+        }
+    }
     let adoption = if it.site.adoption.is_empty() {
         "open"
     } else {
@@ -1277,6 +1387,7 @@ mod tests {
                     band: "5g".to_string(),
                 },
             ],
+            ..Default::default()
         }
     }
 
@@ -2120,6 +2231,15 @@ mod tests {
         assert!(dev.board.is_empty());
         assert!(dev.ports.is_empty());
         assert_eq!(dev.radios.len(), 1);
+        assert!(!dev.degraded);
+        assert_eq!(dev.memtotal_kb, None);
+
+        let low_ram: Device = serde_json::from_str(
+            r#"{"board":"tiny","ports":[],"radios":[],"memtotal_kb":32768,"degraded":true}"#,
+        )
+        .unwrap();
+        assert_eq!(low_ram.memtotal_kb, Some(32_768));
+        assert!(low_ram.degraded);
     }
 
     #[test]
@@ -2180,5 +2300,207 @@ mod tests {
             !leaf_net.contains("option priority '4096'"),
             "leaf br-fabric must not get gateway priority"
         );
+    }
+
+    #[test]
+    fn test_render_with_context_rf_roaming_usteer_and_isolation() {
+        let wa = "010203040501";
+        let wb = "010203040502";
+        let wc = "010203040503"; // degraded
+        let mut it = test_intent();
+        it.site.meshing = true;
+        it.wires = vec![
+            Wire {
+                wire_id: wa.to_string(),
+                pubkey: "k1".to_string(),
+                name: "ap-a".to_string(),
+                uplinks: vec![Uplink {
+                    name: "wwan".to_string(),
+                    kind: UplinkKind::WifiSta,
+                    device: "5g".to_string(),
+                    ssid: "UpstreamHotel".to_string(),
+                    security: "psk2".to_string(),
+                    passphrase: "hotel-password".to_string(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            Wire {
+                wire_id: wb.to_string(),
+                pubkey: "k2".to_string(),
+                name: "ap-b".to_string(),
+                meshing: Some(false),
+                ..Default::default()
+            },
+            Wire {
+                wire_id: wc.to_string(),
+                pubkey: "k3".to_string(),
+                name: "ap-c".to_string(),
+                ..Default::default()
+            },
+        ];
+
+        let dev_normal = test_device();
+        let mut dev_degraded = test_device();
+        dev_degraded.degraded = true;
+        dev_degraded.memtotal_kb = Some(32_768);
+
+        let mut devices = BTreeMap::new();
+        devices.insert(wa.to_string(), dev_normal.clone());
+        devices.insert(wb.to_string(), dev_normal.clone());
+        devices.insert(wc.to_string(), dev_degraded.clone());
+
+        let rf_plan = crate::rf::plan(&it, &devices, &[], None, true);
+        let master = [0x5au8; 32];
+        let roaming = crate::rf::generate_site_roaming(&it, &devices, Some(&rf_plan), &master);
+
+        let ctx_a = RenderContext {
+            rf_plan: Some(&rf_plan),
+            roaming: roaming.wires.get(wa),
+        };
+        let files_a1 = render_with_context(&it, &it.wires[0], &dev_normal, 9, ctx_a).unwrap();
+        let files_a2 = render_with_context(&it, &it.wires[0], &dev_normal, 9, ctx_a).unwrap();
+        assert_eq!(
+            files_a1, files_a2,
+            "RF/roaming render must be deterministic"
+        );
+
+        // Planned channel, htmode, and txpower appear on wifi-device sections.
+        let wireless_a = as_str(&files_a1, "config/wireless");
+        let assign_a0 = &rf_plan.assignments[wa]["radio0"];
+        let assign_a1 = &rf_plan.assignments[wa]["radio1"];
+        assert!(wireless_a.contains(&format!("option channel '{}'", assign_a0.channel)));
+        assert!(wireless_a.contains(&format!("option htmode '{}'", assign_a0.htmode)));
+        assert!(wireless_a.contains(&format!("option txpower '{}'", assign_a0.txpower_dbm)));
+        assert!(wireless_a.contains(&format!("option channel '{}'", assign_a1.channel)));
+        assert!(wireless_a.contains(&format!("option htmode '{}'", assign_a1.htmode)));
+        assert!(wireless_a.contains(&format!("option txpower '{}'", assign_a1.txpower_dbm)));
+        assert!(!wireless_a.contains("option channel 'auto'"));
+
+        // 802.11r/k/v options appear on client wifi-iface sections.
+        let bss_a = &roaming.wires[wa].bss["radio1"]["Example"];
+        assert!(wireless_a.contains(&format!("option macaddr '{}'", bss_a.macaddr)));
+        assert!(wireless_a.contains("option ieee80211r '1'"));
+        assert!(wireless_a.contains(&format!(
+            "option mobility_domain '{}'",
+            bss_a.mobility_domain
+        )));
+        assert!(wireless_a.contains("option ft_psk_generate_local '0'"));
+        assert!(wireless_a.contains("option ft_over_ds '0'"));
+        assert!(wireless_a.contains("option reassociation_deadline '20000'"));
+        assert!(wireless_a.contains(&format!("option nasid '{}'", wa)));
+        assert!(wireless_a.contains(&format!("option wpa_key_mgmt '{}'", bss_a.wpa_key_mgmt)));
+        for entry in &bss_a.r0kh {
+            assert!(wireless_a.contains(&format!("list r0kh '{}'", entry)));
+        }
+        for entry in &bss_a.r1kh {
+            assert!(wireless_a.contains(&format!("list r1kh '{}'", entry)));
+        }
+        assert!(wireless_a.contains("option ieee80211k '1'"));
+        assert!(wireless_a.contains("option rrm_neighbor_report '1'"));
+        assert!(wireless_a.contains("option rrm_beacon_report '1'"));
+        for entry in &bss_a.rrm_neighbors {
+            assert!(wireless_a.contains(&format!("list rrm_neighbor '{}'", entry)));
+        }
+        assert!(wireless_a.contains("option ieee80211v '1'"));
+        assert!(wireless_a.contains("option bss_transition '1'"));
+
+        // wifi_sta uplink must not receive macaddr or 802.11r/k/v roaming options.
+        let sta_block = wireless_a
+            .split("config wifi-iface 'sta_wwan'")
+            .nth(1)
+            .unwrap();
+        for forbidden in [
+            "macaddr",
+            "ieee80211r",
+            "mobility_domain",
+            "ft_psk_generate_local",
+            "ft_over_ds",
+            "reassociation_deadline",
+            "nasid",
+            "wpa_key_mgmt",
+            "r0kh",
+            "r1kh",
+            "ieee80211k",
+            "rrm_neighbor",
+            "rrm_beacon_report",
+            "ieee80211v",
+            "bss_transition",
+        ] {
+            assert!(
+                !sta_block.contains(forbidden),
+                "wifi_sta leaked roaming option {forbidden}: {sta_block}"
+            );
+        }
+
+        // Bootstrap config stays clean with channel 'auto' and no roaming/backhaul_channel.
+        let boot_wifi = as_str(&files_a1, "bootstrap/config/wireless");
+        assert!(boot_wifi.contains("option channel 'auto'"));
+        assert!(!boot_wifi.contains("option htmode"));
+        assert!(!boot_wifi.contains("option txpower"));
+        assert!(!boot_wifi.contains("wifi-iface"));
+        assert!(!boot_wifi.contains("ieee80211r"));
+        let boot_hw = as_str(&files_a1, "bootstrap/config/headwire");
+        assert!(!boot_hw.contains("backhaul_channel"));
+        assert!(!files_a1.contains_key("bootstrap/config/usteer"));
+
+        // backhaul_channel emitted iff meshing is enabled for the WIRE.
+        let bh_ch = rf_plan.backhaul_channel.expect("backhaul channel planned");
+        let hw_a = as_str(&files_a1, "config/headwire");
+        assert!(hw_a.contains(&format!("option backhaul_channel '{}'", bh_ch)));
+
+        // config/usteer emitted on normal WIRE with sorted peers (excluding degraded WIRE C),
+        // and hashed in manifest.json.
+        let usteer_a = as_str(&files_a1, "config/usteer");
+        let ip_b = mgmt_addr(&it.site.site_id, it.site.mgmt_vlan, wb)
+            .unwrap()
+            .to_string();
+        let ip_c = mgmt_addr(&it.site.site_id, it.site.mgmt_vlan, wc)
+            .unwrap()
+            .to_string();
+        assert!(usteer_a.contains("option network 'mgmt'"));
+        assert!(usteer_a.contains("option syslog '1'"));
+        assert!(usteer_a.contains("option local_mode '0'"));
+        assert!(usteer_a.contains("option ipv6 '1'"));
+        assert!(usteer_a.contains("option band_steering_interval '120000'"));
+        assert!(usteer_a.contains("option band_steering_min_snr '-60'"));
+        assert!(usteer_a.contains("option roam_scan_snr '-65'"));
+        assert!(usteer_a.contains("option roam_trigger_snr '-70'"));
+        assert!(usteer_a.contains("option roam_scan_interval '10000'"));
+        assert!(usteer_a.contains("option min_snr '-80'"));
+        assert!(usteer_a.contains("option signal_diff_threshold '10'"));
+        assert!(usteer_a.contains("option assoc_steering '1'"));
+        assert!(usteer_a.contains("list ssid_list 'Example'"));
+        assert!(usteer_a.contains("list ssid_list 'Example Guest'"));
+        assert!(usteer_a.contains(&format!("list peer_addr '{}'", ip_b)));
+        assert!(!usteer_a.contains(&ip_c));
+        assert!(as_str(&files_a1, "manifest.json").contains(r#""config/usteer""#));
+
+        // Symmetric pairwise r0kh/r1kh across WIRE A and WIRE B.
+        let ctx_b = RenderContext {
+            rf_plan: Some(&rf_plan),
+            roaming: roaming.wires.get(wb),
+        };
+        let files_b = render_with_context(&it, &it.wires[1], &dev_normal, 9, ctx_b).unwrap();
+        let wireless_b = as_str(&files_b, "config/wireless");
+        let bss_b = &roaming.wires[wb].bss["radio1"]["Example"];
+        let k_ab = crate::rf::pairwise_ft_key(&master, &it.site.site_id, "Example", wa, wb);
+        assert!(wireless_b.contains(&format!("list r0kh '{},{},{}'", bss_a.macaddr, wa, k_ab)));
+        assert!(wireless_a.contains(&format!(
+            "list r1kh '{},{},{}'",
+            bss_b.macaddr, bss_b.macaddr, k_ab
+        )));
+        // WIRE B has meshing=false override, so no backhaul_channel.
+        assert!(!as_str(&files_b, "config/headwire").contains("backhaul_channel"));
+
+        // Degraded WIRE C omits config/usteer (and manifest.json does not reference it).
+        let ctx_c = RenderContext {
+            rf_plan: Some(&rf_plan),
+            roaming: roaming.wires.get(wc),
+        };
+        let files_c = render_with_context(&it, &it.wires[2], &dev_degraded, 9, ctx_c).unwrap();
+        assert!(!files_c.contains_key("config/usteer"));
+        assert!(!as_str(&files_c, "manifest.json").contains("config/usteer"));
+        assert!(as_str(&files_c, "config/wireless").contains("option ieee80211r '1'"));
     }
 }

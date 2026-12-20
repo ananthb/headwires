@@ -7,4 +7,5 @@ pub mod http;
 pub mod intent;
 pub mod registry;
 pub mod render;
+pub mod rf;
 pub mod ubus;

@@ -259,11 +259,12 @@ pub fn load_dpp_credentials(paths: &WifiPaths) -> Option<DppCredentials> {
     })
 }
 
-/// Parsed `/etc/config/headwire` fields relevant to `headwire-wifi` (§5.8).
+/// Parsed `/etc/config/headwire` fields relevant to `headwire-wifi` (§5.8, §7.1).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WifiUciConfig {
     pub meshing: bool,
     pub site_id: Option<String>,
+    pub backhaul_channel: Option<u32>,
 }
 
 fn parse_bool_uci(val: &str) -> bool {
@@ -273,7 +274,7 @@ fn parse_bool_uci(val: &str) -> bool {
     )
 }
 
-/// Parses `/etc/config/headwire` for `meshing` and `site_id`.
+/// Parses `/etc/config/headwire` for `meshing`, `site_id`, and `backhaul_channel`.
 pub fn parse_headwire_uci(raw: &str) -> WifiUciConfig {
     let mut cfg = WifiUciConfig::default();
     let mut in_main = false;
@@ -291,6 +292,10 @@ pub fn parse_headwire_uci(raw: &str) -> WifiUciConfig {
                 "meshing" => cfg.meshing = parse_bool_uci(&tokens[2]),
                 "site_id" if !tokens[2].trim().is_empty() => {
                     cfg.site_id = Some(tokens[2].trim().to_string());
+                }
+                "backhaul_channel" => {
+                    cfg.backhaul_channel =
+                        tokens[2].trim().parse::<u32>().ok().filter(|&ch| ch > 0);
                 }
                 _ => {}
             },
@@ -362,6 +367,31 @@ pub fn default_freq_for_radio(radio: &RadioDesc) -> u32 {
         "2g" => 2412,
         _ => 5180,
     }
+}
+
+/// Resolves `(channel, freq_mhz)` for `bh-ap`, honoring an explicit
+/// `backhaul_channel` from `/etc/config/headwire` (§7.1) when valid for
+/// `radio`, and otherwise falling back to `default_freq_for_radio(radio)`.
+pub fn resolve_backhaul_channel_and_freq(
+    radio: &RadioDesc,
+    backhaul_channel: Option<u32>,
+) -> (u32, u32) {
+    if let Some(ch) = backhaul_channel {
+        if let Some(freq) = channel_to_freq_mhz(&radio.band, ch) {
+            return (ch, freq);
+        }
+        if radio.band.is_empty() {
+            let inferred = resolve_band(None, Some(ch), None);
+            if let Some(freq) = channel_to_freq_mhz(&inferred, ch) {
+                return (ch, freq);
+            }
+        }
+    }
+    let freq_mhz = default_freq_for_radio(radio);
+    let channel = radio
+        .channel
+        .unwrap_or_else(|| freq_mhz_to_channel(freq_mhz));
+    (channel, freq_mhz)
 }
 
 fn resolve_band(band: Option<&str>, channel: Option<u32>, hwmode: Option<&str>) -> String {
@@ -743,5 +773,70 @@ config port 'p1'
         let verified = creds.verify_for_site("site-abc").unwrap();
         assert_eq!(verified.roles, vec!["ap", "sta"]);
         assert!(creds.verify_for_site("other-site").is_err());
+    }
+
+    #[test]
+    fn headwire_uci_backhaul_channel_parsing_and_frequency_resolution() {
+        let uci = parse_headwire_uci(
+            r#"
+config headwire 'main'
+    option site_id 'site-rf'
+    option meshing '1'
+    option backhaul_channel '149'
+config port 'p1'
+    option backhaul_channel '36'
+"#,
+        );
+        assert_eq!(uci.backhaul_channel, Some(149));
+
+        let auto_uci = parse_headwire_uci(
+            r#"
+config headwire 'main'
+    option backhaul_channel 'auto'
+"#,
+        );
+        assert_eq!(auto_uci.backhaul_channel, None);
+
+        let zero_uci = parse_headwire_uci(
+            r#"
+config headwire 'main'
+    option backhaul_channel '0'
+"#,
+        );
+        assert_eq!(zero_uci.backhaul_channel, None);
+
+        let r5 = RadioDesc {
+            name: "radio1".to_string(),
+            path: "platform/1".to_string(),
+            band: "5g".to_string(),
+            channel: Some(36),
+            freq_mhz: Some(5180),
+        };
+        assert_eq!(
+            resolve_backhaul_channel_and_freq(&r5, Some(149)),
+            (149, 5745)
+        );
+        assert_eq!(resolve_backhaul_channel_and_freq(&r5, Some(44)), (44, 5220));
+        assert_eq!(resolve_backhaul_channel_and_freq(&r5, None), (36, 5180));
+        // Invalid channel for 5g falls back to radio default.
+        assert_eq!(resolve_backhaul_channel_and_freq(&r5, Some(6)), (36, 5180));
+
+        let r6 = RadioDesc {
+            name: "radio2".to_string(),
+            path: "pci0/2".to_string(),
+            band: "6g".to_string(),
+            channel: Some(5),
+            freq_mhz: Some(5975),
+        };
+        assert_eq!(resolve_backhaul_channel_and_freq(&r6, Some(37)), (37, 6135));
+
+        let r2 = RadioDesc {
+            name: "radio0".to_string(),
+            path: "platform/0".to_string(),
+            band: "2g".to_string(),
+            channel: Some(1),
+            freq_mhz: Some(2412),
+        };
+        assert_eq!(resolve_backhaul_channel_and_freq(&r2, Some(11)), (11, 2462));
     }
 }

@@ -18,9 +18,9 @@ use headwire_proto::ubus::{
     STATUS_METHOD_NOT_FOUND, STATUS_OK, STATUS_UNKNOWN_ERROR,
 };
 use headwire_wifi::config::{
-    default_freq_for_radio, fast_timers_enabled, freq_mhz_to_channel, load_bootstrap,
-    load_dpp_credentials, load_headwire_uci, load_radios, load_wire_id, mac_from_wire_id,
-    select_backhaul_radio, DppCredentials, RadioDesc, WifiPaths,
+    fast_timers_enabled, load_bootstrap, load_dpp_credentials, load_headwire_uci, load_radios,
+    load_wire_id, mac_from_wire_id, resolve_backhaul_channel_and_freq, select_backhaul_radio,
+    DppCredentials, RadioDesc, WifiPaths, WifiUciConfig,
 };
 use headwire_wifi::parent::{ParentSelector, SelectedParent};
 use headwire_wifi::wpa::{
@@ -212,6 +212,7 @@ struct DaemonState {
     sta_ifname: String,
     ap_ifname: String,
     radio: RadioDesc,
+    uci: WifiUciConfig,
     site_id: String,
     site8: [u8; 8],
     wire_id: [u8; 6],
@@ -229,6 +230,8 @@ struct DaemonState {
     ap_downstream_count: u32,
     ap_connector: String,
     ap_ssid: String,
+    ap_channel: u32,
+    ap_freq_mhz: u32,
     sta_active: bool,
     sta_associated: bool,
     sta_target: Option<SelectedParent>,
@@ -263,6 +266,7 @@ impl DaemonState {
         let radio = select_backhaul_radio(&radios, radio_override.as_deref());
         let dpp_creds = load_dpp_credentials(&paths);
         let selector = ParentSelector::from_env(wire_id, site8, paths.is_prefixed());
+        let meshing = uci.meshing;
 
         Self {
             paths,
@@ -270,13 +274,14 @@ impl DaemonState {
             sta_ifname,
             ap_ifname: "bh-ap".to_string(),
             radio,
+            uci,
             site_id,
             site8,
             wire_id,
             wire_id_hex,
             local_mac,
             ssid,
-            meshing: uci.meshing,
+            meshing,
             vendor_ie_hex: String::new(),
             downstream_count: 0,
             deny_macs: Vec::new(),
@@ -287,6 +292,8 @@ impl DaemonState {
             ap_downstream_count: 0,
             ap_connector: String::new(),
             ap_ssid: String::new(),
+            ap_channel: 0,
+            ap_freq_mhz: 0,
             sta_active: false,
             sta_associated: false,
             sta_target: None,
@@ -328,6 +335,7 @@ impl DaemonState {
         let radios = load_radios(&self.paths);
         self.radio = select_backhaul_radio(&radios, self.radio_override.as_deref());
         self.meshing = uci.meshing;
+        self.uci = uci;
         self.dpp_creds = load_dpp_credentials(&self.paths);
         self.state_dirty = true;
     }
@@ -386,14 +394,26 @@ impl DaemonState {
     }
 
     fn snapshot(&self) -> BackhaulStateSnapshot {
-        let freq_mhz = default_freq_for_radio(&self.radio);
+        let (resolved_channel, resolved_freq_mhz) =
+            resolve_backhaul_channel_and_freq(&self.radio, self.uci.backhaul_channel);
+        let ap_channel = if self.ap_channel > 0 {
+            self.ap_channel
+        } else {
+            resolved_channel
+        };
+        let ap_freq_mhz = if self.ap_freq_mhz > 0 {
+            self.ap_freq_mhz
+        } else {
+            resolved_freq_mhz
+        };
         let bh_ap = self.ap_active.then(|| {
             json!({
                 "active": true,
                 "ifname": self.ap_ifname,
                 "ssid": self.ap_ssid,
                 "bssid": self.local_mac,
-                "freq_mhz": freq_mhz,
+                "channel": ap_channel,
+                "freq_mhz": ap_freq_mhz,
                 "vendor_ie_hex": self.ap_vendor_ie,
                 "deny_macs": self.deny_macs,
                 "downstream_count": self.ap_downstream_count,
@@ -407,7 +427,7 @@ impl DaemonState {
                 "ifname": self.sta_ifname,
                 "ssid": self.ssid,
                 "bssid": t.map(|p| p.bssid.as_str()).unwrap_or(""),
-                "freq_mhz": t.map(|p| p.freq_mhz).unwrap_or(freq_mhz),
+                "freq_mhz": t.map(|p| p.freq_mhz).unwrap_or(resolved_freq_mhz),
                 "target_wire_id": t.map(|p| p.wire_id.as_str()).unwrap_or(""),
             })
         });
@@ -418,6 +438,7 @@ impl DaemonState {
             radio: self.radio.name.clone(),
             meshing: self.meshing,
             ssid: self.ssid.clone(),
+            backhaul_channel: self.uci.backhaul_channel,
             vendor_ie_hex: self.vendor_ie_hex.clone(),
             incumbent_parent: self.selector.incumbent().cloned(),
             standby_parents: self.selector.standby().to_vec(),
@@ -601,6 +622,8 @@ fn reconcile_ap_sta(
             state.ap_downstream_count = 0;
             state.ap_connector.clear();
             state.ap_ssid.clear();
+            state.ap_channel = 0;
+            state.ap_freq_mhz = 0;
             state.state_dirty = true;
         }
         if state.sta_active || state.sta_associated || state.selector.incumbent().is_some() {
@@ -622,6 +645,8 @@ fn reconcile_ap_sta(
         if state.ap_active {
             let _ = backend.apply_ap(None);
             state.ap_active = false;
+            state.ap_channel = 0;
+            state.ap_freq_mhz = 0;
             state.state_dirty = true;
         }
         if state.sta_active || state.sta_associated {
@@ -638,15 +663,14 @@ fn reconcile_ap_sta(
     };
 
     // Maintain bh-ap + live vendor_ie_hex.
-    let freq_mhz = default_freq_for_radio(&state.radio);
-    let channel = state
-        .radio
-        .channel
-        .unwrap_or_else(|| freq_mhz_to_channel(freq_mhz));
+    let (channel, freq_mhz) =
+        resolve_backhaul_channel_and_freq(&state.radio, state.uci.backhaul_channel);
     let need_full_ap = !state.ap_active
         || state.ap_ssid != state.ssid
         || state.ap_connector != creds.connector
-        || state.ap_downstream_count != state.downstream_count;
+        || state.ap_downstream_count != state.downstream_count
+        || state.ap_channel != channel
+        || state.ap_freq_mhz != freq_mhz;
 
     if need_full_ap {
         let ap_cfg = BackhaulApConfig {
@@ -670,6 +694,8 @@ fn reconcile_ap_sta(
                 state.ap_connector = ap_cfg.dpp_connector;
                 state.ap_vendor_ie = ap_cfg.vendor_ie_hex;
                 state.ap_downstream_count = ap_cfg.downstream_count;
+                state.ap_channel = ap_cfg.channel;
+                state.ap_freq_mhz = ap_cfg.freq_mhz;
                 state.state_dirty = true;
             }
             Err(e) => {
@@ -864,6 +890,10 @@ fn handle_invoke(
             );
             out.insert("meshing".to_string(), json!(state.meshing));
             out.insert("ssid".to_string(), json!(state.ssid));
+            out.insert(
+                "backhaul_channel".to_string(),
+                json!(state.uci.backhaul_channel),
+            );
             conn.reply_data(req, &out)?;
             conn.reply_status(req, STATUS_OK)?;
         }
@@ -1127,4 +1157,139 @@ fn main() -> ExitCode {
     }
 
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use headwire_proto::dpp::{sign_connector, DppKeypair};
+    use headwire_wifi::parent::ScanCandidate;
+    use std::fs;
+
+    #[derive(Default)]
+    struct RecordingBackend {
+        ap_calls: Vec<Option<BackhaulApConfig>>,
+    }
+
+    impl WifiBackend for RecordingBackend {
+        fn apply_ap(&mut self, cfg: Option<&BackhaulApConfig>) -> Result<()> {
+            self.ap_calls.push(cfg.cloned());
+            Ok(())
+        }
+        fn update_vendor_ie(&mut self, _vendor_ie_hex: &str) -> Result<()> {
+            Ok(())
+        }
+        fn update_deny_macs(&mut self, _macs: &[String]) -> Result<()> {
+            Ok(())
+        }
+        fn apply_sta(&mut self, _cfg: Option<&BackhaulStaConfig>) -> Result<()> {
+            Ok(())
+        }
+        fn scan(&mut self) -> Result<Vec<ScanCandidate>> {
+            Ok(Vec::new())
+        }
+        fn poll_sta_events(&mut self) -> Result<Vec<StaNetdevEvent>> {
+            Ok(Vec::new())
+        }
+        fn send_dpp_relay(
+            &mut self,
+            _enrollee_mac: &str,
+            _freq_mhz: u32,
+            _frame_type: u8,
+            _payload_b64: &str,
+        ) -> Result<()> {
+            Ok(())
+        }
+        fn write_state(&self, _snap: &BackhaulStateSnapshot) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn backhaul_channel_reapplies_bh_ap_and_appears_in_status() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = WifiPaths::new(dir.path().to_str().unwrap());
+        fs::create_dir_all(&paths.identity_dir).unwrap();
+        fs::create_dir_all(paths.headwire_uci.parent().unwrap()).unwrap();
+
+        fs::write(&paths.bootstrap, r#"{"site_id":"site-rf"}"#).unwrap();
+        fs::write(&paths.static_pub, [0x42u8; 32]).unwrap();
+        fs::write(
+            &paths.wireless_uci,
+            "config wifi-device 'radio1'\n\toption band '5g'\n\toption channel '36'\n",
+        )
+        .unwrap();
+        fs::write(
+            &paths.headwire_uci,
+            "config headwire 'main'\n\toption site_id 'site-rf'\n\toption meshing '1'\n\toption backhaul_channel '44'\n",
+        )
+        .unwrap();
+
+        let cfg = DppKeypair::generate();
+        let dev = DppKeypair::generate();
+        let conn = sign_connector(&cfg, "site-rf", &dev.public_spki_hex(), &["ap", "sta"]).unwrap();
+        fs::write(&paths.dpp_netaccesskey, dev.private_pkcs8_hex()).unwrap();
+        fs::write(&paths.dpp_netaccesskey_pub, dev.public_spki_hex()).unwrap();
+        fs::write(&paths.dpp_csign, cfg.public_spki_hex()).unwrap();
+        fs::write(&paths.dpp_connector, conn).unwrap();
+
+        let mut state = DaemonState::load(paths.clone(), None, "bh-sta".to_string());
+        let mut backend = RecordingBackend::default();
+        let mut fabric_cli = None;
+        let mut reg = None;
+
+        reconcile_ap_sta(
+            &mut state,
+            &mut backend,
+            &mut fabric_cli,
+            &paths.ubus_sock,
+            &mut reg,
+            false,
+        );
+        assert_eq!(backend.ap_calls.len(), 1);
+        let first = backend.ap_calls[0].as_ref().unwrap();
+        assert_eq!(first.channel, 44);
+        assert_eq!(first.freq_mhz, 5220);
+
+        let status = state.status_map();
+        assert_eq!(status.get("backhaul_channel"), Some(&json!(44)));
+        assert_eq!(status["bh-ap"]["channel"], json!(44));
+        assert_eq!(status["bh-ap"]["freq_mhz"], json!(5220));
+
+        // Reconcile again with same channel: no redundant apply_ap.
+        reconcile_ap_sta(
+            &mut state,
+            &mut backend,
+            &mut fabric_cli,
+            &paths.ubus_sock,
+            &mut reg,
+            false,
+        );
+        assert_eq!(backend.ap_calls.len(), 1);
+
+        // Update backhaul_channel in UCI, reload, and reconcile -> re-applies bh-ap on ch 149 (5745 MHz).
+        fs::write(
+            &paths.headwire_uci,
+            "config headwire 'main'\n\toption site_id 'site-rf'\n\toption meshing '1'\n\toption backhaul_channel '149'\n",
+        )
+        .unwrap();
+        state.reload_disk();
+        reconcile_ap_sta(
+            &mut state,
+            &mut backend,
+            &mut fabric_cli,
+            &paths.ubus_sock,
+            &mut reg,
+            false,
+        );
+        assert_eq!(backend.ap_calls.len(), 2);
+        let second = backend.ap_calls[1].as_ref().unwrap();
+        assert_eq!(second.channel, 149);
+        assert_eq!(second.freq_mhz, 5745);
+
+        let status2 = state.status_map();
+        assert_eq!(status2.get("backhaul_channel"), Some(&json!(149)));
+        assert_eq!(status2["bh-ap"]["channel"], json!(149));
+        assert_eq!(status2["bh-ap"]["freq_mhz"], json!(5745));
+    }
 }
