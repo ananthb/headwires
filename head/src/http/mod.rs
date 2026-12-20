@@ -139,6 +139,25 @@ struct CellularUpdateRequest {
     metric: Option<u32>,
 }
 
+#[derive(Debug, Deserialize)]
+struct WireActionRequest {
+    wire_id: String,
+    by: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ArmPortRequest {
+    wire_id: String,
+    port: String,
+    duration_s: Option<i32>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MeshingRequest {
+    enabled: bool,
+    wire_id: Option<String>,
+}
+
 /// Builds the axum [`Router`] for the local HEAD HTTP UI/API.
 pub fn router(ctrl: Arc<Controller>) -> Router {
     Router::new()
@@ -153,6 +172,12 @@ pub fn router(ctrl: Arc<Controller>) -> Router {
             get(tailscale_status).post(tailscale_update),
         )
         .route("/api/uplinks/cellular", post(cellular_update))
+        .route("/api/fabric", get(fabric_status))
+        .route("/api/backhaul", get(backhaul_status))
+        .route("/api/wires/approve", post(wire_approve))
+        .route("/api/wires/revoke", post(wire_revoke))
+        .route("/api/fabric/arm-port", post(fabric_arm_port))
+        .route("/api/fabric/meshing", post(fabric_meshing))
         .with_state(ctrl)
 }
 
@@ -326,6 +351,92 @@ async fn cellular_update(
     Ok(Json(json!({ "generation": gen, "enabled": req.enabled })))
 }
 
+async fn fabric_status(State(ctrl): State<Arc<Controller>>) -> Result<impl IntoResponse, ApiError> {
+    let snap = ctrl
+        .fabric_status()
+        .await
+        .map_err(|e| ApiError::from_anyhow(e, StatusCode::INTERNAL_SERVER_ERROR))?;
+    Ok(Json(snap))
+}
+
+async fn wire_approve(
+    State(ctrl): State<Arc<Controller>>,
+    Json(req): Json<WireActionRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let wire_id = req.wire_id.trim().to_string();
+    let by = req
+        .by
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("local-ui");
+    let (ver, _) = ctrl
+        .approve_wire(&wire_id, by)
+        .await
+        .map_err(|e| ApiError::from_anyhow(e, StatusCode::BAD_REQUEST))?;
+    Ok(Json(json!({ "wire_id": wire_id, "wires_version": ver })))
+}
+
+async fn wire_revoke(
+    State(ctrl): State<Arc<Controller>>,
+    Json(req): Json<WireActionRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let wire_id = req.wire_id.trim().to_string();
+    let by = req
+        .by
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("local-ui");
+    let (ver, _) = ctrl
+        .revoke_wire(&wire_id, by)
+        .await
+        .map_err(|e| ApiError::from_anyhow(e, StatusCode::BAD_REQUEST))?;
+    Ok(Json(json!({ "wire_id": wire_id, "wires_version": ver })))
+}
+
+async fn fabric_arm_port(
+    State(ctrl): State<Arc<Controller>>,
+    Json(req): Json<ArmPortRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let wire_id = req.wire_id.trim();
+    let result = ctrl
+        .arm_port(wire_id, &req.port, req.duration_s)
+        .await
+        .map_err(|e| ApiError::from_anyhow(e, StatusCode::BAD_REQUEST))?;
+    Ok(Json(result))
+}
+
+async fn backhaul_status(
+    State(ctrl): State<Arc<Controller>>,
+) -> Result<impl IntoResponse, ApiError> {
+    let snap = ctrl
+        .backhaul_status()
+        .await
+        .map_err(|e| ApiError::from_anyhow(e, StatusCode::INTERNAL_SERVER_ERROR))?;
+    Ok(Json(snap))
+}
+
+async fn fabric_meshing(
+    State(ctrl): State<Arc<Controller>>,
+    Json(req): Json<MeshingRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let wire_id = req
+        .wire_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let gen = ctrl
+        .set_meshing(req.enabled, wire_id)
+        .await
+        .map_err(|e| ApiError::from_anyhow(e, StatusCode::BAD_REQUEST))?;
+    Ok(Json(json!({
+        "generation": gen,
+        "enabled": req.enabled,
+        "wire_id": wire_id,
+    })))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -333,6 +444,7 @@ mod tests {
     use std::sync::Mutex as StdMutex;
     use std::time::Duration;
 
+    use base64::Engine as _;
     use serde_json::{Map, Value};
     use tempfile::TempDir;
     use tokio::sync::mpsc;
@@ -987,5 +1099,502 @@ mod tests {
 
         let _ = shutdown_tx.send(true);
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn http_fabric_status_approve_revoke_and_arm_port() {
+        const SITE_ID: &str = "http-fabric-site";
+        let dir = TempDir::new().unwrap();
+        let ctrl = Arc::new(
+            Controller::open(Config {
+                state_dir: dir.path().to_path_buf(),
+                site_id: SITE_ID.to_string(),
+                device: None,
+                device_for: None,
+                disable_discovery: true,
+            })
+            .unwrap(),
+        );
+
+        let dev_a = gateway::generate_keypair();
+        let pa = ctrl
+            .registry
+            .report_pending(&dev_a.public, "seed", "cli")
+            .unwrap()
+            .unwrap();
+        let (v1, _) = ctrl.registry.approve(&pa.wire_id, "tester").unwrap();
+
+        let dev_b = gateway::generate_keypair();
+        let pb = ctrl
+            .registry
+            .report_pending(&dev_b.public, &pa.wire_id, "lan2")
+            .unwrap()
+            .unwrap();
+
+        let gw_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gw_addr = gw_listener.local_addr().unwrap();
+        let (gw_shutdown, gw_rx) = watch::channel(false);
+        let gw = Arc::clone(&ctrl.gateway);
+        tokio::spawn(async move {
+            let _ = gw.serve(gw_listener, gw_rx).await;
+        });
+
+        let (base, http_shutdown, http_server) = spawn_http(Arc::clone(&ctrl)).await;
+        let client = reqwest::Client::new();
+
+        // arm-port returns 503 when target WIRE is not connected.
+        let arm_503 = client
+            .post(format!("{base}/api/fabric/arm-port"))
+            .json(&json!({
+                "wire_id": pa.wire_id,
+                "port": "lan2",
+                "duration_s": 60
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(arm_503.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        // Connect mock WIRE A with headwire.fabric.
+        let (wires_tx, mut wires_rx) = mpsc::channel::<Vec<u8>>(8);
+        let (_note_tx, note_rx) = mpsc::channel::<(String, Map<String, Value>)>(8);
+        let mw = MockWire::dial(gw_addr, &dev_a, &ctrl.static_key.public, SITE_ID).await;
+        let mw_close = mw.close_tx.clone();
+        tokio::spawn(async move {
+            mw.serve_mock_ubus_with_fabric(note_rx, move |obj, method, args| match (obj, method) {
+                ("headwire.fabric", "update_wires") => {
+                    if let Some(b64) = args.and_then(|a| a.get("blob_b64")).and_then(Value::as_str)
+                    {
+                        if let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(b64) {
+                            let _ = wires_tx.try_send(raw);
+                        }
+                    }
+                    let mut m = Map::new();
+                    m.insert("updated".to_string(), json!(true));
+                    (Some(m), false)
+                }
+                ("headwire.fabric", "pending") => {
+                    let mut m = Map::new();
+                    m.insert("pending".to_string(), json!([]));
+                    (Some(m), false)
+                }
+                ("headwire.fabric", "status") => {
+                    let mut m = Map::new();
+                    m.insert("is_root".to_string(), json!(true));
+                    m.insert("wires_version".to_string(), json!(v1));
+                    (Some(m), false)
+                }
+                ("headwire.fabric", "arm_port") => {
+                    let mut m = Map::new();
+                    m.insert("armed".to_string(), json!(true));
+                    m.insert(
+                        "port".to_string(),
+                        args.and_then(|a| a.get("port"))
+                            .cloned()
+                            .unwrap_or(json!("")),
+                    );
+                    if let Some(d) = args.and_then(|a| a.get("duration_s")) {
+                        m.insert("duration_s".to_string(), d.clone());
+                    }
+                    (Some(m), false)
+                }
+                ("headwire.safety", "status") => {
+                    let mut m = Map::new();
+                    m.insert("generation".to_string(), json!(0));
+                    m.insert("confirm_pending".to_string(), json!(false));
+                    (Some(m), false)
+                }
+                _ => (None, false),
+            })
+            .await;
+        });
+
+        // Wait for initial connect push.
+        let _ = tokio::time::timeout(Duration::from_secs(5), wires_rx.recv())
+            .await
+            .expect("initial connect wires push timed out")
+            .unwrap();
+
+        // GET /api/fabric returns version, pending, approved, and connected wire status.
+        let fab: Value = client
+            .get(format!("{base}/api/fabric"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(fab["wires_version"], v1);
+        assert_eq!(fab["pending"].as_array().unwrap().len(), 1);
+        assert_eq!(fab["pending"][0]["wire_id"], pb.wire_id);
+        assert_eq!(fab["approved"].as_array().unwrap().len(), 1);
+        assert_eq!(fab["wires"][&pa.wire_id]["is_root"], true);
+
+        // POST /api/fabric/arm-port succeeds on connected WIRE.
+        let arm = client
+            .post(format!("{base}/api/fabric/arm-port"))
+            .json(&json!({
+                "wire_id": pa.wire_id,
+                "port": "lan3",
+                "duration_s": 180
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(arm.status(), StatusCode::OK);
+        let arm_body: Value = arm.json().await.unwrap();
+        assert_eq!(arm_body["armed"], true);
+        assert_eq!(arm_body["port"], "lan3");
+        assert_eq!(arm_body["duration_s"], 180);
+
+        // POST /api/wires/approve approves pending wire B and pushes wires.signed to wire A.
+        let appr = client
+            .post(format!("{base}/api/wires/approve"))
+            .json(&json!({
+                "wire_id": pb.wire_id,
+                "by": "admin"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(appr.status(), StatusCode::OK);
+        let appr_body: Value = appr.json().await.unwrap();
+        assert_eq!(appr_body["wire_id"], pb.wire_id);
+        let v2 = appr_body["wires_version"].as_u64().unwrap();
+        assert!(v2 > v1);
+
+        let _ = tokio::time::timeout(Duration::from_secs(5), wires_rx.recv())
+            .await
+            .expect("approve wires push timed out")
+            .unwrap();
+
+        // Approving a non-pending wire returns 400.
+        let bad_appr = client
+            .post(format!("{base}/api/wires/approve"))
+            .json(&json!({ "wire_id": "deadbeef0000" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_appr.status(), StatusCode::BAD_REQUEST);
+
+        // POST /api/wires/revoke revokes wire B and pushes updated wires.signed to wire A.
+        let rev = client
+            .post(format!("{base}/api/wires/revoke"))
+            .json(&json!({ "wire_id": pb.wire_id }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(rev.status(), StatusCode::OK);
+        let rev_body: Value = rev.json().await.unwrap();
+        assert_eq!(rev_body["wire_id"], pb.wire_id);
+        let v3 = rev_body["wires_version"].as_u64().unwrap();
+        assert!(v3 > v2);
+
+        let _ = tokio::time::timeout(Duration::from_secs(5), wires_rx.recv())
+            .await
+            .expect("revoke wires push timed out")
+            .unwrap();
+
+        // Revoking an unknown wire returns 400.
+        let bad_rev = client
+            .post(format!("{base}/api/wires/revoke"))
+            .json(&json!({ "wire_id": pb.wire_id }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_rev.status(), StatusCode::BAD_REQUEST);
+
+        let _ = mw_close.send(true);
+        let _ = gw_shutdown.send(true);
+        let _ = http_shutdown.send(true);
+        http_server.await.unwrap();
+        ctrl.close();
+    }
+
+    #[tokio::test]
+    async fn http_backhaul_dpp_delivery_relay_deny_macs_and_meshing_toggle() {
+        const SITE_ID: &str = "http-backhaul-site";
+        let dir = TempDir::new().unwrap();
+        let ctrl = Arc::new(
+            Controller::open(Config {
+                state_dir: dir.path().to_path_buf(),
+                site_id: SITE_ID.to_string(),
+                device: None,
+                device_for: None,
+                disable_discovery: true,
+            })
+            .unwrap(),
+        );
+
+        let dev_a = gateway::generate_keypair();
+        let dev_a_dpp = headwire_proto::dpp::DppKeypair::generate();
+        let pa = ctrl
+            .registry
+            .report_pending(&dev_a.public, "seed", "cli")
+            .unwrap()
+            .unwrap();
+        ctrl.registry.approve(&pa.wire_id, "tester").unwrap();
+
+        let dev_b = gateway::generate_keypair();
+        let pb = ctrl
+            .registry
+            .report_pending(&dev_b.public, &pa.wire_id, "lan2")
+            .unwrap()
+            .unwrap();
+        ctrl.registry.approve(&pb.wire_id, "tester").unwrap();
+        ctrl.registry
+            .record_revoked_mac("02:aa:bb:cc:dd:ee", &pb.wire_id)
+            .unwrap();
+
+        let it = Intent {
+            site: Site {
+                site_id: SITE_ID.to_string(),
+                name: "MeshSite".to_string(),
+                domain: "lan".to_string(),
+                country: "US".to_string(),
+                mgmt_vlan: 99,
+                meshing: false,
+                ..Default::default()
+            },
+            wires: vec![Wire {
+                wire_id: pa.wire_id.clone(),
+                pubkey: hex::encode(dev_a.public),
+                name: "ap-a".to_string(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let gen1 = ctrl.intent.propose(&it, "tester", "initial").unwrap();
+
+        let gw_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gw_addr = gw_listener.local_addr().unwrap();
+        let (gw_shutdown, gw_rx) = watch::channel(false);
+        let gw = Arc::clone(&ctrl.gateway);
+        tokio::spawn(async move {
+            let _ = gw.serve(gw_listener, gw_rx).await;
+        });
+
+        let (base, http_shutdown, http_server) = spawn_http(Arc::clone(&ctrl)).await;
+        let client = reqwest::Client::new();
+
+        let (installed_tx, mut installed_rx) = mpsc::channel::<(String, String, String)>(4);
+        let (reload_tx, mut reload_rx) = mpsc::channel::<()>(4);
+        let (deny_tx, mut deny_rx) = mpsc::channel::<Vec<String>>(4);
+        let (note_tx, note_rx) = mpsc::channel::<(String, String, Map<String, Value>)>(8);
+
+        let dpp_pub_a = dev_a_dpp.public_spki_hex();
+        let mut running_gen = gen1;
+        let mw = MockWire::dial(gw_addr, &dev_a, &ctrl.static_key.public, SITE_ID).await;
+        let mw_close = mw.close_tx.clone();
+        tokio::spawn(async move {
+            mw.serve_mock_ubus_with_backhaul(note_rx, move |obj, method, args| {
+                match (obj, method) {
+                    ("headwire.device", "info") => {
+                        let mut m = Map::new();
+                        m.insert("board".to_string(), json!("glinet,gl-mt3000"));
+                        m.insert("ports".to_string(), json!([]));
+                        m.insert(
+                            "radios".to_string(),
+                            json!([
+                                { "name": "radio0", "path": "soc/w0", "band": "2g" },
+                                { "name": "radio1", "path": "soc/w1", "band": "5g" }
+                            ]),
+                        );
+                        m.insert("dpp_netaccesskey_pub".to_string(), json!(dpp_pub_a));
+                        (Some(m), false)
+                    }
+                    ("headwire.device", "install_dpp") => {
+                        let conn = args
+                            .and_then(|a| a.get("connector"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        let csign = args
+                            .and_then(|a| a.get("csign"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        let site = args
+                            .and_then(|a| a.get("site_id"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        let _ = installed_tx.try_send((conn, csign, site));
+                        let mut m = Map::new();
+                        m.insert("installed".to_string(), json!(true));
+                        (Some(m), false)
+                    }
+                    ("headwire.backhaul", "reload") => {
+                        let _ = reload_tx.try_send(());
+                        let mut m = Map::new();
+                        m.insert("reloaded".to_string(), json!(true));
+                        (Some(m), false)
+                    }
+                    ("headwire.backhaul", "status") => {
+                        let mut m = Map::new();
+                        m.insert("meshing".to_string(), json!(true));
+                        m.insert(
+                            "ssid".to_string(),
+                            json!(headwire_proto::dpp::backhaul_ssid(SITE_ID)),
+                        );
+                        (Some(m), false)
+                    }
+                    ("headwire.backhaul", "set_deny_macs") => {
+                        let macs = args
+                            .and_then(|a| a.get("macs"))
+                            .and_then(Value::as_array)
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(Value::as_str)
+                                    .map(str::to_string)
+                                    .collect::<Vec<_>>()
+                            })
+                            .unwrap_or_default();
+                        let _ = deny_tx.try_send(macs);
+                        let mut m = Map::new();
+                        m.insert("ok".to_string(), json!(true));
+                        (Some(m), false)
+                    }
+                    ("headwire.fabric", "update_wires") => {
+                        let mut m = Map::new();
+                        m.insert("updated".to_string(), json!(true));
+                        (Some(m), false)
+                    }
+                    ("headwire.fabric", "pending") => {
+                        let mut m = Map::new();
+                        m.insert("pending".to_string(), json!([]));
+                        (Some(m), false)
+                    }
+                    ("headwire.safety", "status") => {
+                        let mut m = Map::new();
+                        m.insert("generation".to_string(), json!(running_gen));
+                        m.insert("confirm_pending".to_string(), json!(false));
+                        (Some(m), false)
+                    }
+                    ("headwire.safety", "apply") => {
+                        running_gen += 1;
+                        let mut m = Map::new();
+                        m.insert("ok".to_string(), json!(true));
+                        (Some(m), false)
+                    }
+                    ("headwire.safety", "confirm") => {
+                        let mut m = Map::new();
+                        m.insert("ok".to_string(), json!(true));
+                        (Some(m), false)
+                    }
+                    _ => (None, false),
+                }
+            })
+            .await;
+        });
+
+        // 1. Verify install_dpp delivered a valid connector signed by HEAD's csign + triggered reload.
+        let (conn, csign, site) = tokio::time::timeout(Duration::from_secs(5), installed_rx.recv())
+            .await
+            .expect("install_dpp not called on connect")
+            .unwrap();
+        assert_eq!(site, SITE_ID);
+        assert_eq!(csign, ctrl.registry.dpp_csign_hex());
+        let verified = headwire_proto::dpp::verify_connector(&conn, &csign, SITE_ID).unwrap();
+        assert_eq!(verified.pub_spki_hex, dev_a_dpp.public_spki_hex());
+        assert_eq!(verified.roles, vec!["ap", "sta"]);
+
+        tokio::time::timeout(Duration::from_secs(5), reload_rx.recv())
+            .await
+            .expect("headwire.backhaul reload not called after install_dpp")
+            .unwrap();
+
+        // 2. Emit dpp_relay_rx notification and verify GET /api/backhaul reports it.
+        let mut frame = Map::new();
+        frame.insert("enrollee_mac".to_string(), json!("aa:bb:cc:11:22:33"));
+        frame.insert("freq_mhz".to_string(), json!(5180));
+        frame.insert("frame_type".to_string(), json!(0));
+        frame.insert("bootstrap_method".to_string(), json!("qr"));
+        frame.insert("payload_b64".to_string(), json!("AQID"));
+        note_tx
+            .send((
+                "headwire.backhaul".to_string(),
+                "dpp_relay_rx".to_string(),
+                frame,
+            ))
+            .await
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let bh: Value = client
+                    .get(format!("{base}/api/backhaul"))
+                    .send()
+                    .await
+                    .unwrap()
+                    .json()
+                    .await
+                    .unwrap();
+                if bh["dpp_relay_events"]
+                    .as_array()
+                    .is_some_and(|a| !a.is_empty())
+                {
+                    assert_eq!(bh["dpp_csign"], ctrl.registry.dpp_csign_hex());
+                    assert_eq!(bh["meshing"], false);
+                    assert_eq!(bh["wires"][&pa.wire_id]["meshing"], true);
+                    assert_eq!(
+                        bh["dpp_relay_events"][0]["frame"]["enrollee_mac"],
+                        "aa:bb:cc:11:22:33"
+                    );
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("dpp_relay_rx not observed in GET /api/backhaul");
+
+        // 3. POST /api/fabric/meshing toggles site-level and per-WIRE override.
+        let m_site = client
+            .post(format!("{base}/api/fabric/meshing"))
+            .json(&json!({ "enabled": true }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(m_site.status(), StatusCode::OK);
+        let (cur, g2) = ctrl.intent.current().unwrap();
+        assert!(g2 > gen1);
+        assert!(cur.site.meshing);
+
+        let bh_on: Value = client
+            .get(format!("{base}/api/backhaul"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(bh_on["meshing"], true);
+
+        let m_wire = client
+            .post(format!("{base}/api/fabric/meshing"))
+            .json(&json!({ "enabled": false, "wire_id": pa.wire_id }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(m_wire.status(), StatusCode::OK);
+        let (cur3, g3) = ctrl.intent.current().unwrap();
+        assert!(g3 > g2);
+        assert!(cur3.site.meshing);
+        assert_eq!(cur3.wires[0].meshing, Some(false));
+
+        // 4. revoke_wire pushes recorded revoked_macs via headwire.backhaul set_deny_macs.
+        ctrl.revoke_wire(&pb.wire_id, "tester").await.unwrap();
+        let denied = tokio::time::timeout(Duration::from_secs(5), deny_rx.recv())
+            .await
+            .expect("set_deny_macs not pushed on revoke_wire")
+            .unwrap();
+        assert_eq!(denied, vec!["02:aa:bb:cc:dd:ee".to_string()]);
+
+        let _ = mw_close.send(true);
+        let _ = gw_shutdown.send(true);
+        let _ = http_shutdown.send(true);
+        http_server.await.unwrap();
+        ctrl.close();
     }
 }

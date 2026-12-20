@@ -370,19 +370,27 @@ tunnel runs over the fabric the WIRE is responsible for forming.
 - Upgrade sequencing
 - Everything policy-shaped
 
-**On-device implementation.** All on-device daemons (`headwire`, and the
-fabric/wifi daemons) are pure Rust, sharing `headwire-proto` with the HEAD.
-`headwire` unifies commit-confirm safety (`headwire.safety`), `sysupgrade`
-verification and trigger (`headwire.upgrade`), hardware discovery
+**On-device implementation.** All on-device daemons (`headwire`,
+`headwire-fabric`, and the Wi-Fi daemon) are pure Rust, sharing `headwire-proto`
+with the HEAD. `headwire` unifies commit-confirm safety (`headwire.safety`),
+`sysupgrade` verification and trigger (`headwire.upgrade`), hardware discovery
 (`headwire.device.info`, reading `/etc/board.json`, `/etc/config/wireless`, and
-falling back to `/sys/class/ieee80211/phy*`), and the Noise XX management
-transport + `ubusd` relay in one binary. The HEAD calls `headwire.device.info`
-on first reconcile when no static device description is configured and caches
-the result per `wire_id`. They speak the OpenWrt `ubus` binary
-wire protocol directly over `/var/run/ubus/ubus.sock` with zero C FFI, and are
-cross-compiled as stripped static musl binaries (`--profile release-device`)
-targeting Tier-2 musl architectures (`aarch64`, `armv7`, `x86_64`). There is no
-SSH (`dropbear`) and no inbound listener on any WIRE.
+falling back to `/sys/class/ieee80211/phy*`), Tailscale status
+(`headwire.tailscale`), Wi-Fi scanning (`headwire.wifi`), and the Noise XX
+management transport + `ubusd` relay in one binary. `headwire-fabric` owns
+`br-fabric` port membership, raw `0x8899` announcements and Noise XX link
+authentication, `wires.signed` peer gossip, multi-WIRE root election
+(`headwire-promote`, `headwire-demote`, `headwire-degrade`), and exposes
+`headwire.fabric` on ubus (methods `status`, `update_wires`, `arm_port`,
+`pending`, `reload`, and `set_wireless`; notifications `pending_wire`,
+`port_change`, `role_change`, `wires_updated`, and `alert`). The HEAD calls
+`headwire.device.info` on first reconcile when no static device description is
+configured and caches the result per `wire_id`. All daemons speak the OpenWrt
+`ubus` binary wire protocol directly over `/var/run/ubus/ubus.sock` with zero C
+FFI, and are cross-compiled as stripped static musl binaries
+(`--profile release-device`) targeting Tier-2 musl architectures (`aarch64`,
+`armv7`, `x86_64`). There is no SSH (`dropbear`) and no inbound listener on any
+WIRE.
 
 ---
 
@@ -403,9 +411,9 @@ One VLAN-filtering bridge, `br-fabric`, per WIRE.
 RSTP via `ustp`, OpenWrt's userspace STP daemon — the kernel bridge implements
 802.1D-1998 STP, whose convergence timers are far too slow. netifd hands a
 bridge with `option stp '1'` to ustpd rather than the kernel. Bridge priorities
-are assigned by the HEAD (gateway lowest, leaves highest) and rendered as the
-bridge device's `priority` option, so convergence is deterministic rather than
-dependent on MAC ordering.
+are assigned deterministically by the HEAD and rendered as the bridge device's
+`priority` option (`4096` for gateways, `32768` for leaves), so convergence is
+deterministic rather than dependent on MAC ordering.
 
 Unconditionally on the backhaul ports:
 
@@ -446,11 +454,18 @@ struct hw_announce {
 }
 ```
 
-- **Wired transport** — raw ethertype `0x8899` (local experimental) to a
-  link-local multicast group, 1 s interval. Not LLDP: LLDP's timing is wrong for
-  sub-second decisions and its TLV framing buys nothing here.
-- **Wireless transport** — vendor-specific IE in the backhaul SSID's beacon and
-  probe responses. This is what makes parent selection possible *before*
+- **Wired transport** — raw ethertype `0x8899` (local experimental) addressed to
+  the link-local nearest-bridge multicast MAC `01:80:c2:00:00:0e` (never
+  forwarded by compliant switches), 1 s interval. Frames on `0x8899` are
+  demultiplexed by their 4-byte magic: `"HWFA"` carries the 62-byte
+  unauthenticated `hw_announce` payload, while `"HWNL"` carries Noise link
+  authentication handshake and encrypted transport frames (§5.10). Not LLDP:
+  LLDP's timing is wrong for sub-second decisions and its TLV framing buys
+  nothing here.
+- **Wireless transport** — 68-byte vendor-specific IE in the backhaul SSID's
+  beacon and probe responses: element ID `0xdd`, length byte `66`,
+  locally-administered OUI `02:48:57`, subtype `0x01`, followed by the 62-byte
+  `hw_announce` payload. This is what makes parent selection possible *before*
   associating, from scan results alone.
 
 `lldpd` still runs, but for operator-facing neighbour visibility, not for
@@ -522,11 +537,21 @@ Both vifs live on the backhaul radio: `bh-ap` (hostapd, hidden, DPP key
 management) and `bh-sta` (wpa_supplicant, 4-addr). On a three-radio device the backhaul radio is
 dedicated; on two-radio devices it is 5 GHz, shared with clients.
 
-**Parent selection** — from scan results, scoring the vendor IE:
+**Parent selection** — from scan results, scoring the 68-byte vendor IE:
 
 ```
+WIRED_HOP_COST        = 10
+WIRELESS_HOP_COST     = 1000
+REPARENT_SCORE_MARGIN = 150
+
+link_cost(rssi_dbm, phy_rate_mbps) =
+  ((-30 - clamp(rssi_dbm, -95, -30)) * 4)
+  + (400 if phy_rate_mbps == 0 else min(12000 / phy_rate_mbps, 400))
+
+load_penalty(downstream_count) = downstream_count * 50
+
 score = path_cost
-      + link_cost(rssi, negotiated_phy_rate)
+      + link_cost(rssi_dbm, phy_rate_mbps)
       + load_penalty(downstream_count)
 ```
 
@@ -537,13 +562,21 @@ Two rules keep this safe without any consensus protocol:
 - **A WIRE with no path to the gateway advertises `path_cost = 0xFFFFFFFF`**, so
   orphaned islands cannot form a parasitic subtree around each other.
 
-Candidates without `parent_eligible` (§2.2) are excluded outright, before
-scoring. A WIRE too small to run concurrent hostapd and wpa_supplicant reliably
-still joins as a leaf; it just never becomes something another WIRE depends on.
+Candidates without `parent_eligible` (§2.2) or already at `hop_count >= 2` are
+excluded outright, before scoring. A WIRE too small to run concurrent hostapd
+and wpa_supplicant reliably still joins as a leaf; it just never becomes
+something another WIRE depends on.
 
-Re-parenting requires the candidate to beat the incumbent by a margin, sustained
-for 10 s. Without hysteresis the tree reshuffles whenever someone walks past an
-AP.
+Re-parenting requires the candidate to beat the incumbent by
+`REPARENT_SCORE_MARGIN` (150), sustained for 10 s. Without hysteresis the tree
+reshuffles whenever someone walks past an AP.
+
+`headwire-wifi` registers the ubus object `headwire.backhaul` (leaving
+`headwire.wifi` owned by `headwire` for `scan`):
+
+- **Methods:** `status`, `set_deny_macs` (`macs`), `reload`, `dpp_relay_tx`
+  (`enrollee_mac`, `freq_mhz`, `frame_type`, `payload_b64`).
+- **Notifications:** `parent_change`, `dpp_relay_rx`.
 
 **Hot standby.** When meshing is enabled the STA stays *associated at all times*,
 but is bridged only when there is no wired path. Association, DPP Network
@@ -744,8 +777,12 @@ No IP required, which matters because there is no IP yet.
 XX rather than IK, despite IK's one fewer round trip: XX requires no prior
 knowledge of the peer's static key, so known peers and brand-new unenrolled
 WIREs take the identical code path. The extra message costs microseconds on a
-link-up event that happens once. Bind the Noise prologue to
-`site_id ‖ port_ifname ‖ both node_ids` so a captured handshake cannot be
+link-up event that happens once. Between two peers on a link, the peer with the
+lexicographically lower `wire_id` initiates the handshake, preventing
+simultaneous-open races. Bind the Noise prologue to
+`"headwire-link-1:" ‖ site_id[8] ‖ sorted (wire_id, port_ifname)` endpoint pairs
+(each pair length-prefixed and ordered canonically so both ends derive the
+identical prologue regardless of role), ensuring a captured handshake cannot be
 replayed onto a different site or a different port.
 
 ChaCha20-Poly1305 rather than AES: no AES-NI on these SoCs, and it is fast and
@@ -756,8 +793,8 @@ handshake, then check the peer's static key against `wires.signed`:
 
 | Outcome | Action |
 |---|---|
-| Key in list | Bridge as trunk, all site VLANs |
-| Key unknown | Bridge mgmt VLAN only, report as pending adoption |
+| Key in list | Bridge as trunk, tagged in `mgmt_vlan` and all site VLANs (`isolated off`) |
+| Key unknown | Under `open` adoption (or an armed port), bridge `mgmt_vlan` only with `bridge link set dev <port> isolated on` and report as pending adoption; under `strict` adoption, leave quarantined until armed |
 | Handshake fails | Do not bridge at all; log and alert |
 
 Completing a handshake with an unknown peer is safe — it reveals nothing and
@@ -780,9 +817,14 @@ the port and returns it to quarantine. Rekey hourly.
 **Wireless: DPP connectors.** SAE protects nothing here anymore — the backhaul
 BSS uses Wi-Fi Easy Connect (DPP) key management instead of any password at all.
 The HEAD is the DPP **configurator**. Every WIRE carries three things: a
-`dpp_connector` (a JWS signed by the configurator, binding its network access
-public key to a group), its `dpp_netaccesskey`, and `dpp_csign`, the
-configurator's signing public key.
+`dpp_connector` (a compact JWS signed by the configurator, binding its network
+access public key to a group), its `dpp_netaccesskey`, and `dpp_csign`, the
+configurator's signing public key. Keys use **NIST P-384 (`secp384r1`)** —
+`dpp_netaccesskey` as hex-encoded PKCS#8 DER, `dpp_csign` and
+`dpp_netaccesskey.pub` as hex-encoded SPKI DER. Connectors are signed with
+**`ES384`** (`typ = "dppCon"`, `kid = base64url(SHA-256(0x04 ‖ x ‖ y))` over
+the uncompressed 97-byte P-384 `dpp_csign` point to match `hostap`, raw 96-byte
+IEEE P1363 signature, P-384 JWK `netAccessKey`, and no `expiry` claim).
 
 Two WIREs holding connectors from the same configurator run **DPP Network
 Introduction** at association and derive a PMK directly. No password is
@@ -876,11 +918,13 @@ Ed25519 signature is what makes relaying safe without trusting the relay.
 
 Revocation is deleting a line and bumping the version. Because the list is
 signed rather than merely transported securely, any WIRE can relay it: WIREs
-advertise `wires_version` in their announcements, and a WIRE seeing a higher
-version than its own requests the list from that peer over the established Noise
-session. **Revocation therefore propagates across the fabric with the HEAD
-down**, which matters, since the HEAD being unreachable is a plausible
-correlate of the incident that motivated the revocation.
+advertise `wires_version` in their announcements and link heartbeats, and a WIRE
+seeing a higher version than its own requests the list from that peer over the
+established Noise session (`WiresRequest` / chunked `WiresChunk` frames sized to
+1200-byte payloads so transfers fit within standard Ethernet MTU, verified
+atomically before persistence). **Revocation therefore propagates across the
+fabric with the HEAD down**, which matters, since the HEAD being unreachable is
+a plausible correlate of the incident that motivated the revocation.
 
 ### 5.11 Adoption
 
@@ -1136,9 +1180,15 @@ Because the device dials out, there is **no inbound listener anywhere on the
 WIRE**.
 
 **Subscribe, don't poll.** `ubus subscribe` on `network.interface`, `hostapd.*`,
-and the fabric daemon's own object gives event-driven link, station, and
-topology updates. Polling a few hundred WIREs for station lists will melt the
-HEAD and the airtime alike.
+and `headwire.fabric` gives event-driven link, station, and topology updates.
+On session connect, the HEAD pushes the latest `wires.signed` via
+`headwire.fabric update_wires`, pulls any queued `pending` peers, and subscribes
+to `headwire.fabric` notifications (`pending_wire`, `port_change`,
+`role_change`, `wires_updated`, `alert`). Operator actions such as arming a port
+under `strict` adoption (`headwire.fabric arm_port`) and querying live fabric
+state (`headwire.fabric status`, `reload`) travel over the same ubus tunnel.
+Polling a few hundred WIREs for station lists will melt the HEAD and the airtime
+alike.
 
 ### 6.3 Config application
 
@@ -1672,8 +1722,9 @@ a cluster that did not exist when its image was built.
 - **Hot-standby association stability.** An STA associated but idle for days —
   confirm parents don't age it out, and that adding the port to the bridge is
   genuinely sub-100 ms rather than triggering a re-key.
-- **Beacon IE size headroom.** `hw_announce` is ~60 bytes; confirm hostapd
-  accepts it alongside RSN, FT, and WPS elements without truncation.
+- **Beacon IE size headroom.** The `hw_announce` vendor IE is 68 bytes;
+  confirm hostapd accepts it alongside RSN, FT, and WPS elements without
+  truncation.
 - **Announcement interval cost.** 1 s on wired is free. Confirm the beacon IE
   adds no measurable airtime at typical beacon intervals.
 - **procd OOM score support.** Confirm the parameter name and that procd
@@ -1741,6 +1792,9 @@ a cluster that did not exist when its image was built.
      crypto-controlled devices means this wants the real target silicon, not
      whatever is on the bench.
   3. *All three together*, only once 1 and 2 pass.
+  Use `test/bench/verify-dpp-4addr.sh` to run this 3-step P-384/ES384 DPP +
+  4-addr + hidden BSS sequence across two OpenWrt WIREs built against
+  `wpad-openssl`.
 - **DPP Network Introduction timing.** Measure the PMK derivation cost on the
   weakest target; it is EC work on every association, and a re-parenting storm
   after a gateway failure will run many at once.
