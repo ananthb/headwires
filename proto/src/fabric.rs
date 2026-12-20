@@ -56,6 +56,20 @@ pub const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
 pub const HEARTBEAT_MISSED_LIMIT: u32 = 3;
 /// Link session rekey interval (§5.10).
 pub const LINK_REKEY_INTERVAL: Duration = Duration::from_secs(3600);
+/// Time to wait in BOOT for a finite wired path cost before entering CLAIM (§5.5).
+pub const BOOT_WIRED_WAIT: Duration = Duration::from_secs(5);
+/// Continuous finite wired cost required before failing back from WIRELESS to WIRED (§5.5).
+pub const WIRELESS_FAILBACK_STABLE: Duration = Duration::from_secs(30);
+/// Per-rank deferral step in the wired-segment claim protocol (§5.6).
+pub const CLAIM_RANK_STEP: Duration = Duration::from_millis(200);
+/// Hysteresis duration before re-parenting to a better wireless parent (§5.4).
+pub const REPARENT_HYSTERESIS: Duration = Duration::from_secs(10);
+/// Additive path cost for one authenticated wired hop (§5.5).
+pub const WIRED_HOP_COST: u32 = 10;
+/// Additive path cost for one wireless backhaul hop (§5.5, §5.6).
+pub const WIRELESS_HOP_COST: u32 = 1000;
+/// Score margin a candidate wireless parent must sustain over the incumbent (§5.4).
+pub const REPARENT_SCORE_MARGIN: u32 = 150;
 
 // Announcement flag bits (§5.2).
 pub const FLAG_WIRED_UPLINK: u16 = 1 << 0;

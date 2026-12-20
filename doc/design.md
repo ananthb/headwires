@@ -462,8 +462,10 @@ struct hw_announce {
   authentication handshake and encrypted transport frames (§5.10). Not LLDP:
   LLDP's timing is wrong for sub-second decisions and its TLV framing buys
   nothing here.
-- **Wireless transport** — vendor-specific IE in the backhaul SSID's beacon and
-  probe responses. This is what makes parent selection possible *before*
+- **Wireless transport** — 68-byte vendor-specific IE in the backhaul SSID's
+  beacon and probe responses: element ID `0xdd`, length byte `66`,
+  locally-administered OUI `02:48:57`, subtype `0x01`, followed by the 62-byte
+  `hw_announce` payload. This is what makes parent selection possible *before*
   associating, from scan results alone.
 
 `lldpd` still runs, but for operator-facing neighbour visibility, not for
@@ -535,11 +537,21 @@ Both vifs live on the backhaul radio: `bh-ap` (hostapd, hidden, DPP key
 management) and `bh-sta` (wpa_supplicant, 4-addr). On a three-radio device the backhaul radio is
 dedicated; on two-radio devices it is 5 GHz, shared with clients.
 
-**Parent selection** — from scan results, scoring the vendor IE:
+**Parent selection** — from scan results, scoring the 68-byte vendor IE:
 
 ```
+WIRED_HOP_COST        = 10
+WIRELESS_HOP_COST     = 1000
+REPARENT_SCORE_MARGIN = 150
+
+link_cost(rssi_dbm, phy_rate_mbps) =
+  ((-30 - clamp(rssi_dbm, -95, -30)) * 4)
+  + (400 if phy_rate_mbps == 0 else min(12000 / phy_rate_mbps, 400))
+
+load_penalty(downstream_count) = downstream_count * 50
+
 score = path_cost
-      + link_cost(rssi, negotiated_phy_rate)
+      + link_cost(rssi_dbm, phy_rate_mbps)
       + load_penalty(downstream_count)
 ```
 
@@ -550,13 +562,21 @@ Two rules keep this safe without any consensus protocol:
 - **A WIRE with no path to the gateway advertises `path_cost = 0xFFFFFFFF`**, so
   orphaned islands cannot form a parasitic subtree around each other.
 
-Candidates without `parent_eligible` (§2.2) are excluded outright, before
-scoring. A WIRE too small to run concurrent hostapd and wpa_supplicant reliably
-still joins as a leaf; it just never becomes something another WIRE depends on.
+Candidates without `parent_eligible` (§2.2) or already at `hop_count >= 2` are
+excluded outright, before scoring. A WIRE too small to run concurrent hostapd
+and wpa_supplicant reliably still joins as a leaf; it just never becomes
+something another WIRE depends on.
 
-Re-parenting requires the candidate to beat the incumbent by a margin, sustained
-for 10 s. Without hysteresis the tree reshuffles whenever someone walks past an
-AP.
+Re-parenting requires the candidate to beat the incumbent by
+`REPARENT_SCORE_MARGIN` (150), sustained for 10 s. Without hysteresis the tree
+reshuffles whenever someone walks past an AP.
+
+`headwire-wifi` registers the ubus object `headwire.backhaul` (leaving
+`headwire.wifi` owned by `headwire` for `scan`):
+
+- **Methods:** `status`, `set_deny_macs` (`macs`), `reload`, `dpp_relay_tx`
+  (`enrollee_mac`, `freq_mhz`, `frame_type`, `payload_b64`).
+- **Notifications:** `parent_change`, `dpp_relay_rx`.
 
 **Hot standby.** When meshing is enabled the STA stays *associated at all times*,
 but is bridged only when there is no wired path. Association, DPP Network
@@ -797,9 +817,14 @@ the port and returns it to quarantine. Rekey hourly.
 **Wireless: DPP connectors.** SAE protects nothing here anymore — the backhaul
 BSS uses Wi-Fi Easy Connect (DPP) key management instead of any password at all.
 The HEAD is the DPP **configurator**. Every WIRE carries three things: a
-`dpp_connector` (a JWS signed by the configurator, binding its network access
-public key to a group), its `dpp_netaccesskey`, and `dpp_csign`, the
-configurator's signing public key.
+`dpp_connector` (a compact JWS signed by the configurator, binding its network
+access public key to a group), its `dpp_netaccesskey`, and `dpp_csign`, the
+configurator's signing public key. Keys use **NIST P-384 (`secp384r1`)** —
+`dpp_netaccesskey` as hex-encoded PKCS#8 DER, `dpp_csign` and
+`dpp_netaccesskey.pub` as hex-encoded SPKI DER. Connectors are signed with
+**`ES384`** (`typ = "dppCon"`, `kid = base64url(SHA-256(0x04 ‖ x ‖ y))` over
+the uncompressed 97-byte P-384 `dpp_csign` point to match `hostap`, raw 96-byte
+IEEE P1363 signature, P-384 JWK `netAccessKey`, and no `expiry` claim).
 
 Two WIREs holding connectors from the same configurator run **DPP Network
 Introduction** at association and derive a PMK directly. No password is
@@ -1697,8 +1722,9 @@ a cluster that did not exist when its image was built.
 - **Hot-standby association stability.** An STA associated but idle for days —
   confirm parents don't age it out, and that adding the port to the bridge is
   genuinely sub-100 ms rather than triggering a re-key.
-- **Beacon IE size headroom.** `hw_announce` is ~60 bytes; confirm hostapd
-  accepts it alongside RSN, FT, and WPS elements without truncation.
+- **Beacon IE size headroom.** The `hw_announce` vendor IE is 68 bytes;
+  confirm hostapd accepts it alongside RSN, FT, and WPS elements without
+  truncation.
 - **Announcement interval cost.** 1 s on wired is free. Confirm the beacon IE
   adds no measurable airtime at typical beacon intervals.
 - **procd OOM score support.** Confirm the parameter name and that procd
@@ -1766,6 +1792,9 @@ a cluster that did not exist when its image was built.
      crypto-controlled devices means this wants the real target silicon, not
      whatever is on the bench.
   3. *All three together*, only once 1 and 2 pass.
+  Use `test/bench/verify-dpp-4addr.sh` to run this 3-step P-384/ES384 DPP +
+  4-addr + hidden BSS sequence across two OpenWrt WIREs built against
+  `wpad-openssl`.
 - **DPP Network Introduction timing.** Measure the PMK derivation cost on the
   weakest target; it is EC work on every association, and a re-parenting storm
   after a gateway failure will run many at once.

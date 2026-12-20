@@ -16,6 +16,7 @@ use std::sync::Mutex;
 use anyhow::{bail, Context, Result};
 use chrono::{SecondsFormat, Utc};
 use ed25519_dalek::{SigningKey, VerifyingKey};
+use headwire_proto::dpp::{sign_connector, DppKeypair};
 use rand::RngCore;
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
@@ -49,11 +50,12 @@ pub struct Approved {
     pub approved_by: String,
 }
 
-/// Registry holds device identities and issues the signed lists.
+/// Registry holds device identities, the DPP configurator signing key, and
+/// issues the signed lists.
 pub struct Registry {
     db: Mutex<Connection>,
     key: SigningKey,
-    #[allow(dead_code)]
+    dpp_key: DppKeypair,
     site_id: String,
     site8: [u8; 8],
 }
@@ -94,15 +96,22 @@ CREATE TABLE IF NOT EXISTS events (
 	actor   TEXT NOT NULL,
 	detail  TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS revoked_macs (
+	mac        TEXT PRIMARY KEY,
+	wire_id    TEXT NOT NULL,
+	revoked_at TEXT NOT NULL
+);
 "#;
 
 impl Registry {
     /// Loads or creates the registry: SQLite at `dir/registry.db`, Ed25519
-    /// signing key at `dir/signing.key`.
+    /// signing key at `dir/signing.key`, and DPP configurator key at
+    /// `dir/dpp_csign.key`.
     pub fn open(dir: &Path, site_id: &str) -> Result<Self> {
         create_dir_0700(dir)?;
 
         let key = load_or_create_key(&dir.join("signing.key"))?;
+        let dpp_key = load_or_create_dpp_key(&dir.join("dpp_csign.key"))?;
         let conn = Connection::open(dir.join("registry.db"))?;
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
@@ -114,6 +123,7 @@ impl Registry {
         Ok(Self {
             db: Mutex::new(conn),
             key,
+            dpp_key,
             site_id: site_id.to_owned(),
             site8: site_id8(site_id),
         })
@@ -122,6 +132,49 @@ impl Registry {
     /// Public half of the signing key — `head_verify` in the seed (§3).
     pub fn verify_key(&self) -> VerifyingKey {
         self.key.verifying_key()
+    }
+
+    /// Public DPP configurator signing key (`dpp_csign`, SPKI DER hex, §5.10).
+    pub fn dpp_csign_hex(&self) -> String {
+        self.dpp_key.public_spki_hex()
+    }
+
+    /// Signs a non-expiring DPP connector granting `["ap", "sta"]` membership
+    /// in this registry's site for `device_pub_spki_hex` (§5.10).
+    pub fn sign_dpp_connector(&self, device_pub_spki_hex: &str) -> Result<String> {
+        sign_connector(
+            &self.dpp_key,
+            &self.site_id,
+            device_pub_spki_hex,
+            &["ap", "sta"],
+        )
+    }
+
+    /// Records a revoked device's wireless MAC for `deny_mac_file` distribution (§5.10).
+    pub fn record_revoked_mac(&self, mac: &str, wire_id: &str) -> Result<()> {
+        let norm_mac = mac.trim().to_ascii_lowercase();
+        if norm_mac.is_empty() {
+            bail!("revoked MAC must not be empty");
+        }
+        let conn = self.db.lock().expect("registry mutex poisoned");
+        conn.execute(
+            "INSERT INTO revoked_macs (mac, wire_id, revoked_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT (mac) DO UPDATE SET wire_id = excluded.wire_id, revoked_at = excluded.revoked_at",
+            params![&norm_mac, wire_id.trim(), now()],
+        )?;
+        Ok(())
+    }
+
+    /// Lists all recorded revoked MAC addresses sorted ascending (§5.10).
+    pub fn revoked_macs(&self) -> Result<Vec<String>> {
+        let conn = self.db.lock().expect("registry mutex poisoned");
+        let mut stmt = conn.prepare("SELECT mac FROM revoked_macs ORDER BY mac")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
     }
 
     /// Records a device a neighbour observed and handshook (§5.11 step 2).
@@ -532,6 +585,19 @@ fn load_or_create_key(path: &Path) -> Result<SigningKey> {
     }
 }
 
+fn load_or_create_dpp_key(path: &Path) -> Result<DppKeypair> {
+    match fs::read_to_string(path) {
+        Ok(raw) => DppKeypair::from_pkcs8_hex(&raw)
+            .with_context(|| format!("invalid DPP configurator key at {}", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let kp = DppKeypair::generate();
+            write_file_0600(path, kp.private_pkcs8_hex().as_bytes())?;
+            Ok(kp)
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
 fn create_dir_0700(dir: &Path) -> Result<()> {
     #[cfg(unix)]
     {
@@ -759,5 +825,50 @@ mod tests {
             "signing key changed across restart; every seeded device just lost its trust anchor"
         );
         verify_wires(&blob, &r2.verify_key(), site_id8("example-site"), 0).unwrap();
+    }
+
+    #[test]
+    fn test_dpp_configurator_key_persistence_connector_and_revoked_macs() {
+        let dir = TempDir::new().unwrap();
+        let r1 = Registry::open(dir.path(), "example-site").unwrap();
+        let csign1 = r1.dpp_csign_hex();
+        assert!(!csign1.is_empty());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(dir.path().join("dpp_csign.key"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let dev = DppKeypair::generate();
+        let conn = r1.sign_dpp_connector(&dev.public_spki_hex()).unwrap();
+        let verified =
+            headwire_proto::dpp::verify_connector(&conn, &csign1, "example-site").unwrap();
+        assert_eq!(verified.site_id, "example-site");
+        assert_eq!(verified.roles, vec!["ap", "sta"]);
+        assert_eq!(verified.pub_spki_hex, dev.public_spki_hex());
+
+        r1.record_revoked_mac("AA:BB:CC:DD:EE:02", "010203040502")
+            .unwrap();
+        r1.record_revoked_mac("aa:bb:cc:dd:ee:01", "010203040501")
+            .unwrap();
+        r1.record_revoked_mac("aa:bb:cc:dd:ee:02", "010203040502")
+            .unwrap();
+        drop(r1);
+
+        let r2 = Registry::open(dir.path(), "example-site").unwrap();
+        assert_eq!(r2.dpp_csign_hex(), csign1);
+        assert_eq!(
+            r2.revoked_macs().unwrap(),
+            vec![
+                "aa:bb:cc:dd:ee:01".to_string(),
+                "aa:bb:cc:dd:ee:02".to_string()
+            ]
+        );
     }
 }

@@ -1,20 +1,24 @@
 //! Deterministic fabric state machine: port roles, quarantine-before-bridging,
 //! Noise_XX link authentication, `wires.signed` gossip, heartbeats, hourly rekey,
-//! multi-WIRE root election, rogue DHCP guard, and Phase 4 wireless hook
-//! (design §2.2, §5.2, §5.3, §5.9, §5.10, §5.11).
+//! multi-WIRE root election, rogue DHCP guard, and Phase 4 wireless backhaul,
+//! uplink selection, claim protocol, hot-standby `bh-sta`, and per-STA 4-addr
+//! netdevs (design §2.2, §5.2–§5.11).
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::Ipv6Addr;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Result};
+use headwire_proto::dpp::encode_vendor_ie_hex;
 use headwire_proto::fabric::{
     is_handshake_initiator, split_wires_chunks, FabricHandshake, FabricTransport, HwAnnounce,
-    LinkFrame, LinkMsg, WiresReassembler, ANNOUNCE_INTERVAL, DEFAULT_WIRES_CHUNK_SIZE,
-    FLAG_GATEWAY_ELIGIBLE, FLAG_MESHING_ENABLED, FLAG_PARENT_ELIGIBLE, FLAG_SERVING_DHCP,
-    FLAG_WAN_PRESENT, FLAG_WIRED_UPLINK, FLAG_WIRELESS_UPLINK, HANDSHAKE_RATE_LIMIT,
-    HEARTBEAT_INTERVAL, HEARTBEAT_MISSED_LIMIT, LINK_REKEY_INTERVAL, MAX_PATH_HOPS,
-    NEGATIVE_CACHE_TTL, PATH_COST_NONE, QUARANTINE_LISTEN_WINDOW, ROLE_CHANGE_HOLDDOWN,
+    LinkFrame, LinkMsg, WiresReassembler, ANNOUNCE_INTERVAL, BOOT_WIRED_WAIT, CLAIM_RANK_STEP,
+    DEFAULT_WIRES_CHUNK_SIZE, FLAG_CLAIMING, FLAG_GATEWAY_ELIGIBLE, FLAG_MESHING_ENABLED,
+    FLAG_PARENT_ELIGIBLE, FLAG_SERVING_DHCP, FLAG_WAN_PRESENT, FLAG_WIRED_UPLINK,
+    FLAG_WIRELESS_UPLINK, HANDSHAKE_RATE_LIMIT, HEARTBEAT_INTERVAL, HEARTBEAT_MISSED_LIMIT,
+    LINK_REKEY_INTERVAL, MAX_PATH_HOPS, MAX_WIRELESS_HOPS, NEGATIVE_CACHE_TTL, PATH_COST_NONE,
+    QUARANTINE_LISTEN_WINDOW, REPARENT_HYSTERESIS, ROLE_CHANGE_HOLDDOWN, WIRED_HOP_COST,
+    WIRELESS_FAILBACK_STABLE, WIRELESS_HOP_COST,
 };
 use headwire_proto::id::fingerprint;
 use serde::{Deserialize, Serialize};
@@ -23,10 +27,10 @@ use serde_json::{json, Map, Value};
 use crate::bridge::{BridgeControl, PortBridgeState};
 use crate::config::{mgmt_addr_for_wire, AdoptionPolicy, FabricConfig, WiresStore};
 
-/// Additive link cost for one authenticated wired hop (heavily favored over wireless).
-pub const WIRED_LINK_COST: u32 = 10;
-/// Additive link cost for a Phase 4 wireless backhaul hop.
-pub const WIRELESS_LINK_COST: u32 = 1000;
+/// Additive link cost for one authenticated wired hop (heavily favored over wireless, §5.5).
+pub const WIRED_LINK_COST: u32 = WIRED_HOP_COST;
+/// Additive link cost for a wireless backhaul hop (§5.5, §5.6).
+pub const WIRELESS_LINK_COST: u32 = WIRELESS_HOP_COST;
 /// Maximum retained alert entries (bounded memory on small devices, §2).
 const MAX_ALERTS: usize = 64;
 
@@ -44,10 +48,14 @@ pub struct FabricTimings {
     pub rekey_interval: Duration,
     pub handshake_timeout: Duration,
     pub default_arm_duration: Duration,
+    pub boot_wired_wait: Duration,
+    pub wireless_failback_stable: Duration,
+    pub claim_rank_step: Duration,
+    pub reparent_hysteresis: Duration,
 }
 
 impl FabricTimings {
-    /// Exact production timers from `doc/design.md` §5.2, §5.3, §5.10.
+    /// Exact production timers from `doc/design.md` §5.2–§5.6, §5.10.
     pub fn spec() -> Self {
         Self {
             announce_interval: ANNOUNCE_INTERVAL,
@@ -61,6 +69,10 @@ impl FabricTimings {
             rekey_interval: LINK_REKEY_INTERVAL,
             handshake_timeout: Duration::from_secs(5),
             default_arm_duration: Duration::from_secs(300),
+            boot_wired_wait: BOOT_WIRED_WAIT,
+            wireless_failback_stable: WIRELESS_FAILBACK_STABLE,
+            claim_rank_step: CLAIM_RANK_STEP,
+            reparent_hysteresis: REPARENT_HYSTERESIS,
         }
     }
 
@@ -79,6 +91,10 @@ impl FabricTimings {
             rekey_interval: LINK_REKEY_INTERVAL,
             handshake_timeout: Duration::from_secs(1),
             default_arm_duration: Duration::from_secs(300),
+            boot_wired_wait: Duration::from_millis(500),
+            wireless_failback_stable: Duration::from_secs(2),
+            claim_rank_step: Duration::from_millis(100),
+            reparent_hysteresis: Duration::from_secs(1),
         }
     }
 
@@ -91,7 +107,7 @@ impl FabricTimings {
     }
 }
 
-/// Logical port role managed by `headwire-fabric` (§5.3, §5.10, §5.11).
+/// Logical port role managed by `headwire-fabric` (§5.3, §5.4, §5.10, §5.11).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PortRole {
@@ -99,6 +115,7 @@ pub enum PortRole {
     Quarantined,
     Access,
     Pending,
+    Standby,
     Trunk,
     Failed,
 }
@@ -110,8 +127,47 @@ impl PortRole {
             PortRole::Quarantined => "quarantined",
             PortRole::Access => "access",
             PortRole::Pending => "pending",
+            PortRole::Standby => "standby",
             PortRole::Trunk => "trunk",
             PortRole::Failed => "failed",
+        }
+    }
+}
+
+/// Physical or dynamic wireless port classification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PortKind {
+    Wired,
+    WirelessSta,
+    WirelessApSta,
+}
+
+impl PortKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            PortKind::Wired => "wired",
+            PortKind::WirelessSta => "wireless_sta",
+            PortKind::WirelessApSta => "wireless_ap_sta",
+        }
+    }
+}
+
+/// Uplink selection & claim protocol state machine (§5.5, §5.6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UplinkState {
+    Boot { since: Instant },
+    Wired,
+    Claim { started: Instant, defer: Duration },
+    Wireless { wired_stable_since: Option<Instant> },
+}
+
+impl UplinkState {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            UplinkState::Boot { .. } => "boot",
+            UplinkState::Wired => "wired",
+            UplinkState::Claim { .. } => "claim",
+            UplinkState::Wireless { .. } => "wireless",
         }
     }
 }
@@ -131,6 +187,9 @@ pub struct WirelessStatus {
     pub associated: bool,
     pub parent_id: Option<[u8; 6]>,
     pub parent_cost: Option<u32>,
+    pub parent_hop_count: u8,
+    pub parent_path: Vec<[u8; 6]>,
+    pub root_id: Option<[u8; 6]>,
     pub sta_ifname: Option<String>,
 }
 
@@ -208,6 +267,7 @@ struct ActiveSession {
 }
 
 struct PortRuntime {
+    kind: PortKind,
     role: PortRole,
     carrier: bool,
     quarantine_deadline: Option<Instant>,
@@ -225,8 +285,9 @@ struct PortRuntime {
 }
 
 impl PortRuntime {
-    fn new(base_backoff: Duration) -> Self {
+    fn new_with_kind(base_backoff: Duration, kind: PortKind) -> Self {
         Self {
+            kind,
             role: PortRole::Down,
             carrier: false,
             quarantine_deadline: None,
@@ -268,6 +329,7 @@ struct RootCandidate {
     path_len: u8,
     is_self: bool,
     is_wired: bool,
+    upstream_peer_id: Option<[u8; 6]>,
 }
 
 /// Pure, deterministic fabric engine driven by explicit `Instant` timestamps.
@@ -289,7 +351,11 @@ pub struct FabricEngine {
     is_root: bool,
     serving_dhcp: bool,
     wired_uplink: bool,
+    uplink_state: UplinkState,
+    had_wired_uplink: bool,
+    upstream_peer_id: Option<[u8; 6]>,
     wireless: WirelessStatus,
+    sta_ifname: Option<String>,
     current_dns: Option<Ipv6Addr>,
     alerts: VecDeque<String>,
     rogue_dhcp_reported: BTreeSet<([u8; 6], String)>,
@@ -318,7 +384,10 @@ impl FabricEngine {
 
         let mut ports = BTreeMap::new();
         for p in &config.ports {
-            ports.insert(p.clone(), PortRuntime::new(timings.handshake_rate_limit));
+            ports.insert(
+                p.clone(),
+                PortRuntime::new_with_kind(timings.handshake_rate_limit, PortKind::Wired),
+            );
             // Invariant 3: every managed port starts quarantined before carrier/auth.
             let _ = bridge.quarantine(p);
         }
@@ -341,7 +410,11 @@ impl FabricEngine {
             is_root: false,
             serving_dhcp: false,
             wired_uplink: false,
+            uplink_state: UplinkState::Boot { since: now },
+            had_wired_uplink: false,
+            upstream_peer_id: None,
             wireless: WirelessStatus::default(),
+            sta_ifname: None,
             current_dns: None,
             alerts: VecDeque::new(),
             rogue_dhcp_reported: BTreeSet::new(),
@@ -381,8 +454,58 @@ impl FabricEngine {
         self.wired_uplink
     }
 
+    pub fn uplink_state(&self) -> UplinkState {
+        self.uplink_state
+    }
+
+    pub fn wireless_status(&self) -> &WirelessStatus {
+        &self.wireless
+    }
+
     pub fn port_role(&self, port: &str) -> Option<PortRole> {
         self.ports.get(port).map(|p| p.role)
+    }
+
+    /// Returns all currently managed ports (wired, hot-standby `bh-sta`, and
+    /// dynamic per-STA 4-addr netdevs) for L2 socket watching.
+    pub fn watched_ports(&self) -> Vec<String> {
+        self.ports.keys().cloned().collect()
+    }
+
+    /// Returns all active wired port names.
+    pub fn wired_ports(&self) -> Vec<String> {
+        self.ports
+            .iter()
+            .filter(|(_, pr)| pr.kind == PortKind::Wired)
+            .map(|(name, _)| name.clone())
+            .collect()
+    }
+
+    /// Returns all dynamic per-STA 4-addr AP netdev names.
+    pub fn sta_ports(&self) -> Vec<String> {
+        self.ports
+            .iter()
+            .filter(|(_, pr)| pr.kind == PortKind::WirelessApSta)
+            .map(|(name, _)| name.clone())
+            .collect()
+    }
+
+    /// Counts authenticated downstream trunk/STA peers (used for parent load penalty, §5.4).
+    pub fn downstream_count(&self) -> usize {
+        self.ports
+            .values()
+            .filter(|pr| {
+                pr.role == PortRole::Trunk
+                    && pr.session.is_some()
+                    && match pr.kind {
+                        PortKind::WirelessApSta => true,
+                        PortKind::Wired => {
+                            pr.session.as_ref().map(|s| s.peer_id) != self.upstream_peer_id
+                        }
+                        PortKind::WirelessSta => false,
+                    }
+            })
+            .count()
     }
 
     pub fn alerts(&self) -> &VecDeque<String> {
@@ -409,9 +532,9 @@ impl FabricEngine {
         let desired: BTreeSet<String> = self.config.ports.iter().cloned().collect();
         let removed: Vec<String> = self
             .ports
-            .keys()
-            .filter(|p| !desired.contains(*p))
-            .cloned()
+            .iter()
+            .filter(|(p, pr)| pr.kind == PortKind::Wired && !desired.contains(*p))
+            .map(|(p, _)| p.clone())
             .collect();
         for p in removed {
             self.ports.remove(&p);
@@ -421,20 +544,28 @@ impl FabricEngine {
             if !self.ports.contains_key(p) {
                 self.ports.insert(
                     p.clone(),
-                    PortRuntime::new(self.timings.handshake_rate_limit),
+                    PortRuntime::new_with_kind(self.timings.handshake_rate_limit, PortKind::Wired),
                 );
                 let _ = bridge.quarantine(p);
             }
         }
 
+        // §5.8: meshing toggle controls hot-standby bh-sta presence.
+        self.sync_sta_port_registration(false, bridge, &mut actions);
+
         // Re-evaluate ports so VLAN/profile/adoption changes take effect.
         self.re_evaluate_all_ports(now, bridge, &mut actions);
-        self.re_elect(now, &mut actions);
+        self.re_elect(now, bridge, &mut actions);
         actions
     }
 
-    /// Updates live WAN status and re-runs root election (§5.9).
-    pub fn set_wan_present(&mut self, wan_present: bool, now: Instant) -> EngineActions {
+    /// Updates live WAN status and re-runs uplink selection and root election (§5.5, §5.9).
+    pub fn set_wan_present<B: BridgeControl>(
+        &mut self,
+        wan_present: bool,
+        now: Instant,
+        bridge: &mut B,
+    ) -> EngineActions {
         let mut actions = EngineActions::default();
         if self.wan_present == wan_present {
             return actions;
@@ -443,21 +574,173 @@ impl FabricEngine {
         if !wan_present {
             self.ineligible_wan_alerted = false;
         }
-        self.re_elect(now, &mut actions);
+        self.re_elect(now, bridge, &mut actions);
         self.next_announce_at = now;
         actions
     }
 
-    /// Phase 4 hook for wireless backhaul parent association and cost (§5.4, §5.5).
-    pub fn set_wireless_status(&mut self, status: WirelessStatus, now: Instant) -> EngineActions {
+    /// Updates wireless backhaul parent association, cost, path vector, and
+    /// hot-standby `bh-sta` interface (§5.4, §5.5, §5.10).
+    // §12 UNVERIFIED: hot-standby Noise session survival
+    pub fn set_wireless_status<B: BridgeControl>(
+        &mut self,
+        status: WirelessStatus,
+        now: Instant,
+        bridge: &mut B,
+    ) -> EngineActions {
         let mut actions = EngineActions::default();
         if self.wireless == status {
             return actions;
         }
+        let parent_changed = self.wireless.parent_id != status.parent_id
+            && self.wireless.parent_id.is_some()
+            && status.associated;
         self.wireless = status;
-        self.re_elect(now, &mut actions);
+        self.sync_sta_port_registration(parent_changed, bridge, &mut actions);
+        self.re_elect(now, bridge, &mut actions);
         self.next_announce_at = now;
         actions
+    }
+
+    /// Registers a per-STA 4-addr netdev created by `hostapd` on `bh-ap` (§5.10).
+    /// Starts quarantined (never bridged before Noise XX + `wires.signed` auth).
+    // §12 UNVERIFIED: wds_sta with neither bridge nor wds_bridge
+    pub fn add_sta_port<B: BridgeControl>(
+        &mut self,
+        ifname: &str,
+        now: Instant,
+        bridge: &mut B,
+    ) -> Result<EngineActions> {
+        let name = ifname.trim();
+        if name.is_empty() {
+            bail!("sta port ifname must not be empty");
+        }
+        if let Some(existing) = self.ports.get(name) {
+            if existing.kind == PortKind::WirelessApSta {
+                return Ok(EngineActions::default());
+            }
+            bail!(
+                "port {name} is already managed as {}",
+                existing.kind.as_str()
+            );
+        }
+
+        let mut pr =
+            PortRuntime::new_with_kind(self.timings.handshake_rate_limit, PortKind::WirelessApSta);
+        pr.carrier = true;
+        pr.role = PortRole::Quarantined;
+        pr.quarantine_deadline = None;
+        self.ports.insert(name.to_string(), pr);
+        let _ = bridge.quarantine(name);
+
+        let mut actions = EngineActions::default();
+        self.emit_port_change(name, PortRole::Quarantined, "sta_added", &mut actions);
+        self.next_announce_at = now;
+        Ok(actions)
+    }
+
+    /// Removes a dynamic per-STA 4-addr netdev and immediately detaches it from `br-fabric`.
+    pub fn remove_sta_port<B: BridgeControl>(
+        &mut self,
+        ifname: &str,
+        _now: Instant,
+        bridge: &mut B,
+    ) -> Result<EngineActions> {
+        let name = ifname.trim();
+        if name.is_empty() {
+            bail!("sta port ifname must not be empty");
+        }
+        match self.ports.get(name) {
+            None => return Ok(EngineActions::default()),
+            Some(pr) if pr.kind != PortKind::WirelessApSta => {
+                bail!("port {name} is not a wireless AP STA port");
+            }
+            Some(_) => {}
+        }
+        let _ = bridge.quarantine(name);
+        self.ports.remove(name);
+
+        let mut actions = EngineActions::default();
+        self.emit_port_change(name, PortRole::Down, "sta_removed", &mut actions);
+        Ok(actions)
+    }
+
+    fn sync_sta_port_registration<B: BridgeControl>(
+        &mut self,
+        parent_changed: bool,
+        bridge: &mut B,
+        actions: &mut EngineActions,
+    ) {
+        let desired_sta = if self.config.meshing && self.wireless.associated {
+            self.wireless
+                .sta_ifname
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        } else {
+            None
+        };
+
+        if self.sta_ifname != desired_sta {
+            if let Some(old) = self.sta_ifname.take() {
+                let _ = bridge.quarantine(&old);
+                if self
+                    .ports
+                    .get(&old)
+                    .is_some_and(|pr| pr.kind == PortKind::WirelessSta)
+                {
+                    self.ports.remove(&old);
+                    self.emit_port_change(&old, PortRole::Down, "sta_detached", actions);
+                }
+            }
+
+            if let Some(new_sta) = desired_sta {
+                match self.ports.get(&new_sta) {
+                    Some(pr) if pr.kind == PortKind::WirelessSta => {
+                        self.sta_ifname = Some(new_sta);
+                    }
+                    Some(pr) => {
+                        self.push_alert(
+                            format!(
+                                "bh-sta {new_sta} collides with existing {} port",
+                                pr.kind.as_str()
+                            ),
+                            actions,
+                        );
+                    }
+                    None => {
+                        // §12 UNVERIFIED: hot-standby Noise session survival
+                        let mut pr = PortRuntime::new_with_kind(
+                            self.timings.handshake_rate_limit,
+                            PortKind::WirelessSta,
+                        );
+                        pr.carrier = true;
+                        pr.role = PortRole::Quarantined;
+                        pr.quarantine_deadline = None;
+                        self.ports.insert(new_sta.clone(), pr);
+                        let _ = bridge.quarantine(&new_sta);
+                        self.sta_ifname = Some(new_sta.clone());
+                        self.emit_port_change(
+                            &new_sta,
+                            PortRole::Quarantined,
+                            "sta_standby",
+                            actions,
+                        );
+                    }
+                }
+            }
+        } else if parent_changed {
+            if let Some(sta) = self.sta_ifname.clone() {
+                let _ = bridge.quarantine(&sta);
+                if let Some(pr) = self.ports.get_mut(&sta) {
+                    pr.clear_link_state();
+                    pr.role = PortRole::Quarantined;
+                    pr.handshake_backoff = self.timings.handshake_rate_limit;
+                }
+                self.emit_port_change(&sta, PortRole::Quarantined, "parent_changed", actions);
+            }
+        }
     }
 
     /// Arms a port for `strict` adoption for `duration` seconds (default 300s if `<= 0`).
@@ -527,7 +810,7 @@ impl FabricEngine {
             }),
         );
         self.re_evaluate_all_ports(now, bridge, &mut actions);
-        self.re_elect(now, &mut actions);
+        self.re_elect(now, bridge, &mut actions);
         self.next_announce_at = now;
         actions
     }
@@ -547,12 +830,17 @@ impl FabricEngine {
         if pr.carrier == up && (up || pr.role == PortRole::Down) {
             return actions;
         }
+        let is_wired = pr.kind == PortKind::Wired;
         pr.carrier = up;
         if up {
             // Invariant 3: carrier up always enters Quarantine (not bridged).
             pr.clear_link_state();
             pr.role = PortRole::Quarantined;
-            pr.quarantine_deadline = Some(now + self.timings.quarantine_listen);
+            pr.quarantine_deadline = if is_wired {
+                Some(now + self.timings.quarantine_listen)
+            } else {
+                None
+            };
             pr.last_error = None;
             let _ = bridge.quarantine(port);
             self.emit_port_change(port, PortRole::Quarantined, "carrier_up", &mut actions);
@@ -563,7 +851,7 @@ impl FabricEngine {
             pr.handshake_backoff = self.timings.handshake_rate_limit;
             let _ = bridge.quarantine(port);
             self.emit_port_change(port, PortRole::Down, "carrier_down", &mut actions);
-            self.re_elect(now, &mut actions);
+            self.re_elect(now, bridge, &mut actions);
         }
         actions
     }
@@ -573,8 +861,13 @@ impl FabricEngine {
         let mut flags = 0u16;
         if self.wired_uplink {
             flags |= FLAG_WIRED_UPLINK;
-        } else if self.wireless.associated && self.wireless.parent_cost.is_some() {
+        } else if matches!(self.uplink_state, UplinkState::Wireless { .. })
+            && self.path_cost != PATH_COST_NONE
+        {
             flags |= FLAG_WIRELESS_UPLINK;
+        }
+        if matches!(self.uplink_state, UplinkState::Claim { .. }) {
+            flags |= FLAG_CLAIMING;
         }
         if self.config.meshing {
             flags |= FLAG_MESHING_ENABLED;
@@ -625,7 +918,7 @@ impl FabricEngine {
         };
         match frame {
             LinkFrame::Announce(ann) => {
-                self.handle_announce(port, ann, now, &mut actions);
+                self.handle_announce(port, ann, now, bridge, &mut actions);
             }
             LinkFrame::Handshake {
                 session_id,
@@ -665,8 +958,9 @@ impl FabricEngine {
         actions
     }
 
-    /// Advances periodic timers (announcements, quarantine listen expiry, hold-downs,
-    /// handshake timeouts, heartbeats, hourly rekey, arm expiry).
+    /// Advances periodic timers (uplink selection / claim / failback, announcements,
+    /// quarantine listen expiry, hold-downs, handshake timeouts, heartbeats, hourly
+    /// rekey, arm expiry).
     pub fn tick<B: BridgeControl>(&mut self, now: Instant, bridge: &mut B) -> EngineActions {
         let mut actions = EngineActions::default();
 
@@ -674,19 +968,7 @@ impl FabricEngine {
         self.neg_cache_ids.retain(|_, exp| *exp > now);
         self.neg_cache_keys.retain(|_, exp| *exp > now);
 
-        // Periodic announcements on all carrier-up ports.
-        if now >= self.next_announce_at {
-            let encoded = self.build_announce().encode().to_vec();
-            for (port, pr) in &self.ports {
-                if pr.carrier {
-                    actions.tx_frames.push((port.clone(), encoded.clone()));
-                }
-            }
-            self.next_announce_at = now + self.timings.announce_interval;
-        }
-
         let port_names: Vec<String> = self.ports.keys().cloned().collect();
-        let mut need_reelect = false;
 
         for port in port_names {
             // 1. Strict adoption arm expiration while Pending.
@@ -723,10 +1005,11 @@ impl FabricEngine {
                 }
             }
 
-            // 3. Quarantine 2 s silence -> Access (§5.3).
+            // 3. Quarantine 2 s silence -> Access (wired ports only, §5.3).
             let promote_access = {
                 let pr = &self.ports[&port];
-                pr.role == PortRole::Quarantined
+                pr.kind == PortKind::Wired
+                    && pr.role == PortRole::Quarantined
                     && pr.carrier
                     && pr.last_announce.is_none()
                     && pr.handshake.is_none()
@@ -743,12 +1026,16 @@ impl FabricEngine {
                 self.emit_port_change(&port, PortRole::Access, "silence_window", &mut actions);
             }
 
-            // 4. Hold-down expiry for non-security role changes (§5.3).
+            // 4. Hold-down expiry for non-security role changes (wired ports only, §5.3).
             let apply_pending_role = {
                 let pr = &self.ports[&port];
-                pr.pending_role
-                    .filter(|(_, dl)| now >= *dl)
-                    .map(|(role, _)| role)
+                if pr.kind == PortKind::Wired {
+                    pr.pending_role
+                        .filter(|(_, dl)| now >= *dl)
+                        .map(|(role, _)| role)
+                } else {
+                    None
+                }
             };
             if let Some(target_role) = apply_pending_role {
                 if let Some(pr) = self.ports.get_mut(&port) {
@@ -757,7 +1044,6 @@ impl FabricEngine {
                 match target_role {
                     PortRole::Trunk | PortRole::Pending => {
                         self.re_evaluate_port(&port, now, bridge, &mut actions);
-                        need_reelect = true;
                     }
                     PortRole::Access => {
                         let pvid = self.config.pvid_for_port(&port);
@@ -837,12 +1123,21 @@ impl FabricEngine {
                     format!("port {port} returned to quarantine: {reason}"),
                     &mut actions,
                 );
-                need_reelect = true;
             }
         }
 
-        if need_reelect {
-            self.re_elect(now, &mut actions);
+        // Advance uplink selection / claim defer / wireless failback stability before announcing.
+        self.re_elect(now, bridge, &mut actions);
+
+        // Periodic announcements on all carrier-up ports.
+        if now >= self.next_announce_at {
+            let encoded = self.build_announce().encode().to_vec();
+            for (port, pr) in &self.ports {
+                if pr.carrier {
+                    actions.tx_frames.push((port.clone(), encoded.clone()));
+                }
+            }
+            self.next_announce_at = now + self.timings.announce_interval;
         }
 
         actions
@@ -857,6 +1152,26 @@ impl FabricEngine {
                 _ => t,
             });
         };
+
+        match self.uplink_state {
+            UplinkState::Boot { since } => {
+                if self.valid_wireless_candidate().is_some() {
+                    consider(since + self.timings.boot_wired_wait);
+                }
+            }
+            UplinkState::Claim { started, defer } => {
+                consider(started + defer);
+            }
+            UplinkState::Wireless {
+                wired_stable_since: Some(since),
+            } => {
+                consider(since + self.timings.wireless_failback_stable);
+            }
+            UplinkState::Wired
+            | UplinkState::Wireless {
+                wired_stable_since: None,
+            } => {}
+        }
 
         for pr in self.ports.values() {
             if let Some(dl) = pr.quarantine_deadline {
@@ -889,6 +1204,7 @@ impl FabricEngine {
                 None | Some(PortBridgeState::Quarantined)
             );
             let mut p = Map::new();
+            p.insert("kind".to_string(), json!(pr.kind.as_str()));
             p.insert("role".to_string(), json!(pr.role.as_str()));
             p.insert("carrier".to_string(), json!(pr.carrier));
             p.insert("bridged".to_string(), json!(bridged));
@@ -916,6 +1232,19 @@ impl FabricEngine {
         } else {
             hex::encode(self.root_id)
         };
+        let announce = self.build_announce();
+        let vendor_ie_hex = encode_vendor_ie_hex(&announce);
+        let parent_path_hex: Vec<String> =
+            self.wireless.parent_path.iter().map(hex::encode).collect();
+        let wireless_obj = json!({
+            "associated": self.wireless.associated,
+            "parent_id": self.wireless.parent_id.map(hex::encode).unwrap_or_default(),
+            "parent_cost": self.wireless.parent_cost,
+            "parent_hop_count": self.wireless.parent_hop_count,
+            "parent_path": parent_path_hex,
+            "root_id": self.wireless.root_id.map(hex::encode).unwrap_or_default(),
+            "sta_ifname": self.wireless.sta_ifname.clone().unwrap_or_default(),
+        });
 
         let mut out = Map::new();
         out.insert(
@@ -927,6 +1256,18 @@ impl FabricEngine {
         out.insert("path_cost".to_string(), json!(self.path_cost));
         out.insert("is_root".to_string(), json!(self.is_root));
         out.insert("serving_dhcp".to_string(), json!(self.serving_dhcp));
+        out.insert(
+            "uplink_state".to_string(),
+            json!(self.uplink_state.as_str()),
+        );
+        out.insert(
+            "downstream_count".to_string(),
+            json!(self.downstream_count()),
+        );
+        out.insert("meshing".to_string(), json!(self.config.meshing));
+        out.insert("vendor_ie_hex".to_string(), json!(vendor_ie_hex));
+        out.insert("wireless".to_string(), wireless_obj);
+        out.insert("sta_ports".to_string(), json!(self.sta_ports()));
         out.insert(
             "gateway_eligible".to_string(),
             json!(self.config.eligibility.gateway_eligible),
@@ -947,11 +1288,12 @@ impl FabricEngine {
         out
     }
 
-    fn handle_announce(
+    fn handle_announce<B: BridgeControl>(
         &mut self,
         port: &str,
         ann: HwAnnounce,
         now: Instant,
+        bridge: &mut B,
         actions: &mut EngineActions,
     ) {
         // §5.2: discard announcements from other sites or self-reflection.
@@ -972,7 +1314,7 @@ impl FabricEngine {
             }
             if let Some(ref sess) = pr.session {
                 if sess.peer_id == ann.wire_id {
-                    if pr.role == PortRole::Trunk {
+                    if pr.kind == PortKind::Wired && pr.role == PortRole::Trunk {
                         need_reelect = true;
                     }
                     if ann.wires_version as u64 > self.wires.version
@@ -999,7 +1341,7 @@ impl FabricEngine {
         }
 
         if need_reelect {
-            self.re_elect(now, actions);
+            self.re_elect(now, bridge, actions);
         }
 
         // Rogue DHCP guard (§5.9): alert if any non-root peer advertises FLAG_SERVING_DHCP.
@@ -1374,7 +1716,7 @@ impl FabricEngine {
         let from_access = self
             .ports
             .get(port)
-            .is_some_and(|pr| pr.role == PortRole::Access);
+            .is_some_and(|pr| pr.kind == PortKind::Wired && pr.role == PortRole::Access);
 
         if let Some(pr) = self.ports.get_mut(port) {
             pr.handshake_backoff = self.timings.handshake_rate_limit;
@@ -1407,7 +1749,7 @@ impl FabricEngine {
             }
         } else {
             self.re_evaluate_port(port, now, bridge, actions);
-            self.re_elect(now, actions);
+            self.re_elect(now, bridge, actions);
         }
 
         if peer_ann_ver > self.wires.version {
@@ -1489,7 +1831,7 @@ impl FabricEngine {
                 format!("transport decrypt failed on {port}; returned to quarantine"),
                 actions,
             );
-            self.re_elect(now, actions);
+            self.re_elect(now, bridge, actions);
             return;
         }
 
@@ -1638,12 +1980,12 @@ impl FabricEngine {
         bridge: &mut B,
         actions: &mut EngineActions,
     ) {
-        let (peer_info, prev_role, is_armed) = {
+        let (kind, peer_info, prev_role, is_armed) = {
             let Some(pr) = self.ports.get(port) else {
                 return;
             };
             let sess = pr.session.as_ref().map(|s| (s.peer_id, s.peer_pub));
-            (sess, pr.role, pr.is_armed(now))
+            (pr.kind, sess, pr.role, pr.is_armed(now))
         };
 
         let Some((peer_id, peer_pub)) = peer_info else {
@@ -1652,24 +1994,56 @@ impl FabricEngine {
 
         let authorized = self.wires.is_authorized(&peer_id, &peer_pub);
         if authorized {
-            let _ = bridge.set_trunk(port, &self.config.vlans, self.config.mgmt_vlan);
+            let target_role = match kind {
+                PortKind::Wired => {
+                    let _ = bridge.set_trunk(port, &self.config.vlans, self.config.mgmt_vlan);
+                    PortRole::Trunk
+                }
+                PortKind::WirelessApSta => {
+                    // §12 UNVERIFIED: multicast_to_unicast on 4-addr AP
+                    let _ = bridge.set_wireless_trunk(
+                        port,
+                        &self.config.vlans,
+                        self.config.mgmt_vlan,
+                        true,
+                    );
+                    PortRole::Trunk
+                }
+                PortKind::WirelessSta => {
+                    // §12 UNVERIFIED: hot-standby Noise session survival
+                    if matches!(self.uplink_state, UplinkState::Wireless { .. }) {
+                        let _ = bridge.set_wireless_trunk(
+                            port,
+                            &self.config.vlans,
+                            self.config.mgmt_vlan,
+                            false,
+                        );
+                        PortRole::Trunk
+                    } else {
+                        let _ = bridge.quarantine(port);
+                        PortRole::Standby
+                    }
+                }
+            };
             if let Some(pr) = self.ports.get_mut(port) {
-                pr.role = PortRole::Trunk;
+                pr.role = target_role;
                 pr.pending_peer = None;
                 pr.pending_role = None;
             }
-            if prev_role != PortRole::Trunk {
+            if prev_role != target_role {
                 let reason = if prev_role == PortRole::Pending {
                     "approved"
+                } else if target_role == PortRole::Standby {
+                    "standby"
                 } else {
                     "authorized"
                 };
-                self.emit_port_change(port, PortRole::Trunk, reason, actions);
+                self.emit_port_change(port, target_role, reason, actions);
             }
         } else {
             let allow_mgmt_bridge = self.config.adoption == AdoptionPolicy::Open || is_armed;
             if allow_mgmt_bridge {
-                // §5.10 L822–824: pending peers are ALWAYS isolated from each other.
+                // §5.10: pending peers are ALWAYS isolated from each other.
                 let _ = bridge.set_pending(port, self.config.mgmt_vlan, true);
             } else {
                 let _ = bridge.quarantine(port);
@@ -1721,7 +2095,11 @@ impl FabricEngine {
             pr.clear_link_state();
             if pr.carrier {
                 pr.role = PortRole::Quarantined;
-                pr.quarantine_deadline = Some(now + self.timings.quarantine_listen);
+                pr.quarantine_deadline = if pr.kind == PortKind::Wired {
+                    Some(now + self.timings.quarantine_listen)
+                } else {
+                    None
+                };
             } else {
                 pr.role = PortRole::Down;
             }
@@ -1735,13 +2113,175 @@ impl FabricEngine {
         self.emit_port_change(port, new_role, reason, actions);
     }
 
-    /// Multi-WIRE root election (§5.9):
-    /// - Eligible WIREs with active WAN advertise `(self, cost=0)`.
-    /// - Only authenticated `Trunk` peers feed election candidates.
-    /// - Lower `root_id` wins ties; for the same `root_id`, lower `path_cost` wins.
-    fn re_elect(&mut self, now: Instant, actions: &mut EngineActions) {
+    fn valid_wireless_candidate(&self) -> Option<RootCandidate> {
+        if !self.config.meshing || !self.wireless.associated {
+            return None;
+        }
         let my_id = self.config.identity.wire_id;
-        let mut best: Option<RootCandidate> = None;
+        let parent_id = self.wireless.parent_id?;
+        let parent_cost = self.wireless.parent_cost?;
+        if parent_cost == PATH_COST_NONE || parent_id == my_id {
+            return None;
+        }
+        // §5.4 / §5.7: reject any wireless parent whose path vector contains self.
+        if self.wireless.parent_path.iter().any(|h| h == &my_id) {
+            return None;
+        }
+        // §5.4: enforce MAX_WIRELESS_HOPS = 2.
+        if self.wireless.parent_hop_count >= MAX_WIRELESS_HOPS {
+            return None;
+        }
+        // Do not claim over a hot-standby link whose Noise auth failed or was revoked.
+        if let Some(ref sta) = self.sta_ifname {
+            if let Some(pr) = self.ports.get(sta) {
+                if matches!(pr.role, PortRole::Pending | PortRole::Failed) {
+                    return None;
+                }
+            }
+        }
+
+        let mut path = [[0u8; 6]; MAX_PATH_HOPS];
+        path[0] = my_id;
+        let copied = if self.wireless.parent_path.is_empty() {
+            path[1] = parent_id;
+            1usize
+        } else {
+            let n = self.wireless.parent_path.len().min(MAX_PATH_HOPS - 1);
+            path[1..1 + n].copy_from_slice(&self.wireless.parent_path[..n]);
+            n
+        };
+        let root_id = self
+            .wireless
+            .root_id
+            .filter(|r| *r != [0u8; 6])
+            .unwrap_or(parent_id);
+
+        Some(RootCandidate {
+            root_id,
+            cost: parent_cost.saturating_add(WIRELESS_HOP_COST),
+            hop_count: self.wireless.parent_hop_count.saturating_add(1),
+            path,
+            path_len: (1 + copied) as u8,
+            is_self: false,
+            is_wired: false,
+            upstream_peer_id: Some(parent_id),
+        })
+    }
+
+    /// Computes deterministic claim deferral rank among wired peers currently
+    /// advertising `FLAG_CLAIMING` or non-finite path cost (§5.6).
+    fn compute_claim_rank(&self) -> u32 {
+        let my_id = self.config.identity.wire_id;
+        let mut peers = BTreeSet::new();
+        for pr in self.ports.values() {
+            if pr.kind != PortKind::Wired || !pr.carrier {
+                continue;
+            }
+            if let Some((ann, _)) = pr.last_announce.as_ref() {
+                if ann.site_id == self.config.site8
+                    && ann.wire_id != my_id
+                    && (ann.has_flag(FLAG_CLAIMING) || !ann.is_finite_cost())
+                {
+                    peers.insert(ann.wire_id);
+                }
+            }
+        }
+        peers.iter().filter(|&&id| id < my_id).count() as u32
+    }
+
+    fn enter_wireless(&mut self, parent_id: Option<[u8; 6]>, actions: &mut EngineActions) {
+        self.uplink_state = UplinkState::Wireless {
+            wired_stable_since: None,
+        };
+        let parent_hex = parent_id.map(hex::encode).unwrap_or_default();
+        let sta = self.sta_ifname.as_deref().unwrap_or("bh-sta");
+        if self.had_wired_uplink {
+            // §9: always alert on wired -> wireless failover.
+            self.push_alert(
+                format!("wired_to_wireless: failed over to parent {parent_hex} on {sta}"),
+                actions,
+            );
+        } else {
+            self.push_alert(
+                format!("wireless_uplink: active via parent {parent_hex} on {sta}"),
+                actions,
+            );
+        }
+    }
+
+    fn enter_claim_or_wireless(
+        &mut self,
+        now: Instant,
+        parent_id: Option<[u8; 6]>,
+        actions: &mut EngineActions,
+    ) {
+        let rank = self.compute_claim_rank();
+        let defer = self.timings.claim_rank_step.saturating_mul(rank);
+        self.uplink_state = UplinkState::Claim {
+            started: now,
+            defer,
+        };
+        if defer.is_zero() {
+            self.enter_wireless(parent_id, actions);
+        }
+    }
+
+    fn sync_sta_bridge<B: BridgeControl>(&mut self, bridge: &mut B, actions: &mut EngineActions) {
+        let Some(sta) = self.sta_ifname.clone() else {
+            return;
+        };
+        let (peer_info, prev_role) = {
+            let Some(pr) = self.ports.get(&sta) else {
+                return;
+            };
+            if pr.kind != PortKind::WirelessSta {
+                return;
+            }
+            let sess = pr.session.as_ref().map(|s| (s.peer_id, s.peer_pub));
+            (sess, pr.role)
+        };
+        let Some((peer_id, peer_pub)) = peer_info else {
+            // Invariant 3: never bridge bh-sta before Noise XX auth completes.
+            let _ = bridge.quarantine(&sta);
+            return;
+        };
+        if !self.wires.is_authorized(&peer_id, &peer_pub) {
+            return;
+        }
+        // §12 UNVERIFIED: hot-standby Noise session survival
+        if matches!(self.uplink_state, UplinkState::Wireless { .. }) {
+            let _ =
+                bridge.set_wireless_trunk(&sta, &self.config.vlans, self.config.mgmt_vlan, false);
+            if prev_role != PortRole::Trunk {
+                if let Some(pr) = self.ports.get_mut(&sta) {
+                    pr.role = PortRole::Trunk;
+                }
+                self.emit_port_change(&sta, PortRole::Trunk, "wireless_failover", actions);
+            }
+        } else {
+            let _ = bridge.quarantine(&sta);
+            if prev_role != PortRole::Standby {
+                if let Some(pr) = self.ports.get_mut(&sta) {
+                    pr.role = PortRole::Standby;
+                }
+                self.emit_port_change(&sta, PortRole::Standby, "wireless_failback", actions);
+            }
+        }
+    }
+
+    /// Multi-WIRE root election and §5.5/§5.6 uplink state machine:
+    /// - Eligible WIREs with active WAN advertise `(self, cost=0)`.
+    /// - Only authenticated `PortKind::Wired` `Trunk` peers feed wired candidates.
+    /// - Lower `root_id` wins ties; for the same `root_id`, lower `path_cost` wins.
+    /// - Failover `WIRED -> CLAIM` is immediate; failback `WIRELESS -> WIRED` requires
+    ///   `wireless_failback_stable` (30 s) of continuous finite wired cost.
+    fn re_elect<B: BridgeControl>(
+        &mut self,
+        now: Instant,
+        bridge: &mut B,
+        actions: &mut EngineActions,
+    ) {
+        let my_id = self.config.identity.wire_id;
 
         let consider = |best: &mut Option<RootCandidate>, cand: RootCandidate| {
             let replace = match best {
@@ -1753,22 +2293,21 @@ impl FabricEngine {
             }
         };
 
+        let mut self_cand: Option<RootCandidate> = None;
         if self.wan_present {
             if self.config.eligibility.gateway_eligible {
                 let mut path = [[0u8; 6]; MAX_PATH_HOPS];
                 path[0] = my_id;
-                consider(
-                    &mut best,
-                    RootCandidate {
-                        root_id: my_id,
-                        cost: 0,
-                        hop_count: 0,
-                        path,
-                        path_len: 1,
-                        is_self: true,
-                        is_wired: false,
-                    },
-                );
+                self_cand = Some(RootCandidate {
+                    root_id: my_id,
+                    cost: 0,
+                    hop_count: 0,
+                    path,
+                    path_len: 1,
+                    is_self: true,
+                    is_wired: false,
+                    upstream_peer_id: None,
+                });
             } else if !self.ineligible_wan_alerted {
                 self.ineligible_wan_alerted = true;
                 self.push_alert(
@@ -1778,8 +2317,9 @@ impl FabricEngine {
             }
         }
 
+        let mut best_wired: Option<RootCandidate> = None;
         for pr in self.ports.values() {
-            if pr.role != PortRole::Trunk {
+            if pr.kind != PortKind::Wired || pr.role != PortRole::Trunk {
                 continue;
             }
             let (Some(sess), Some((ann, _))) = (pr.session.as_ref(), pr.last_announce.as_ref())
@@ -1797,45 +2337,113 @@ impl FabricEngine {
             let copy_len = (ann.path_len as usize).min(MAX_PATH_HOPS - 1);
             path[1..1 + copy_len].copy_from_slice(&ann.path[..copy_len]);
             consider(
-                &mut best,
+                &mut best_wired,
                 RootCandidate {
                     root_id: ann.root_id,
-                    cost: ann.path_cost.saturating_add(WIRED_LINK_COST),
+                    cost: ann.path_cost.saturating_add(WIRED_HOP_COST),
                     hop_count: ann.hop_count.saturating_add(1),
                     path,
                     path_len: (1 + copy_len) as u8,
                     is_self: false,
                     is_wired: true,
+                    upstream_peer_id: Some(sess.peer_id),
                 },
             );
         }
 
-        if let (true, Some(parent_id), Some(parent_cost)) = (
-            self.wireless.associated,
-            self.wireless.parent_id,
-            self.wireless.parent_cost,
-        ) {
-            if parent_cost != PATH_COST_NONE && parent_id != my_id {
-                let mut path = [[0u8; 6]; MAX_PATH_HOPS];
-                path[0] = my_id;
-                path[1] = parent_id;
-                consider(
-                    &mut best,
-                    RootCandidate {
-                        root_id: parent_id,
-                        cost: parent_cost.saturating_add(WIRELESS_LINK_COST),
-                        hop_count: 1,
-                        path,
-                        path_len: 2,
-                        is_self: false,
-                        is_wired: false,
-                    },
-                );
+        let mut best_non_wireless = self_cand.clone();
+        if let Some(wc) = best_wired.clone() {
+            consider(&mut best_non_wireless, wc);
+        }
+
+        let wireless_cand = self.valid_wireless_candidate();
+        let wireless_parent_id = wireless_cand.as_ref().and_then(|c| c.upstream_peer_id);
+        let prev_uplink = self.uplink_state;
+
+        match self.uplink_state {
+            UplinkState::Boot { since } => {
+                if best_non_wireless.is_some() {
+                    self.uplink_state = UplinkState::Wired;
+                    if best_wired.is_some() && self_cand.is_none() {
+                        self.had_wired_uplink = true;
+                    }
+                } else if wireless_cand.is_some() && now >= since + self.timings.boot_wired_wait {
+                    self.enter_claim_or_wireless(now, wireless_parent_id, actions);
+                }
+            }
+            UplinkState::Wired => {
+                if best_non_wireless.is_some() {
+                    if best_wired.is_some() && self_cand.is_none() {
+                        self.had_wired_uplink = true;
+                    }
+                } else if wireless_cand.is_some() {
+                    // Immediate failover (0 s) into CLAIM when wired cost drops (§5.5).
+                    self.enter_claim_or_wireless(now, wireless_parent_id, actions);
+                } else {
+                    self.uplink_state = UplinkState::Boot { since: now };
+                }
+            }
+            UplinkState::Claim { started, defer } => {
+                if best_non_wireless.is_some() {
+                    // Abort immediately to WIRED if a finite wired cost appears during defer (§5.6).
+                    self.uplink_state = UplinkState::Wired;
+                    if best_wired.is_some() && self_cand.is_none() {
+                        self.had_wired_uplink = true;
+                    }
+                } else if wireless_cand.is_none() {
+                    self.uplink_state = UplinkState::Boot { since: now };
+                } else if now >= started + defer {
+                    self.enter_wireless(wireless_parent_id, actions);
+                }
+            }
+            UplinkState::Wireless { wired_stable_since } => {
+                if self_cand.is_some() {
+                    self.uplink_state = UplinkState::Wired;
+                } else if best_wired.is_some() {
+                    if wireless_cand.is_none() {
+                        self.uplink_state = UplinkState::Wired;
+                        self.had_wired_uplink = true;
+                    } else {
+                        match wired_stable_since {
+                            None => {
+                                self.uplink_state = UplinkState::Wireless {
+                                    wired_stable_since: Some(now),
+                                };
+                            }
+                            Some(s) if now >= s + self.timings.wireless_failback_stable => {
+                                self.uplink_state = UplinkState::Wired;
+                                self.had_wired_uplink = true;
+                            }
+                            Some(_) => {}
+                        }
+                    }
+                } else if wireless_cand.is_some() {
+                    if wired_stable_since.is_some() {
+                        self.uplink_state = UplinkState::Wireless {
+                            wired_stable_since: None,
+                        };
+                    }
+                } else {
+                    self.uplink_state = UplinkState::Boot { since: now };
+                }
             }
         }
 
+        let uplink_disc_changed =
+            std::mem::discriminant(&self.uplink_state) != std::mem::discriminant(&prev_uplink);
+        if uplink_disc_changed {
+            self.sync_sta_bridge(bridge, actions);
+        }
+
+        let best = if matches!(self.uplink_state, UplinkState::Wireless { .. }) {
+            wireless_cand
+        } else {
+            best_non_wireless
+        };
+
         let prev_is_root = self.is_root;
         let prev_root = self.root_id;
+        let prev_cost = self.path_cost;
 
         match best {
             Some(c) => {
@@ -1847,6 +2455,7 @@ impl FabricEngine {
                 self.is_root = c.is_self;
                 self.serving_dhcp = c.is_self;
                 self.wired_uplink = c.is_wired;
+                self.upstream_peer_id = c.upstream_peer_id;
             }
             None => {
                 self.root_id = [0u8; 6];
@@ -1858,6 +2467,7 @@ impl FabricEngine {
                 self.is_root = false;
                 self.serving_dhcp = false;
                 self.wired_uplink = false;
+                self.upstream_peer_id = None;
             }
         }
 
@@ -1882,8 +2492,11 @@ impl FabricEngine {
                     "is_root": self.is_root,
                     "serving_dhcp": self.serving_dhcp,
                     "path_cost": self.path_cost,
+                    "uplink_state": self.uplink_state.as_str(),
                 }),
             );
+            self.next_announce_at = now;
+        } else if uplink_disc_changed || self.path_cost != prev_cost {
             self.next_announce_at = now;
         }
 
@@ -2518,11 +3131,15 @@ mod tests {
 
         // Both gain WAN -> both initially promote locally.
         assert_eq!(
-            a.engine.set_wan_present(true, t0).gateway_actions,
+            a.engine
+                .set_wan_present(true, t0, &mut a.bridge)
+                .gateway_actions,
             vec![GatewayAction::Promote]
         );
         assert_eq!(
-            b.engine.set_wan_present(true, t0).gateway_actions,
+            b.engine
+                .set_wan_present(true, t0, &mut b.bridge)
+                .gateway_actions,
             vec![GatewayAction::Promote]
         );
 
@@ -2585,7 +3202,9 @@ mod tests {
         }));
 
         // Low's WAN drops -> High takes over as root!
-        let a_drop = a.engine.set_wan_present(false, t0 + Duration::from_secs(2));
+        let a_drop = a
+            .engine
+            .set_wan_present(false, t0 + Duration::from_secs(2), &mut a.bridge);
         assert_eq!(a_drop.gateway_actions, vec![GatewayAction::Demote]);
         let t2 = t0 + Duration::from_secs(2);
         let ta2 = a.engine.tick(t2, &mut a.bridge);
@@ -2605,7 +3224,7 @@ mod tests {
 
         // Ineligible WIRE (<128 MiB) with WAN emits site fault and never self-elects.
         let mut small = make_node(&sk, "el", &["lan1"], AdoptionPolicy::Open, 65_536, None, t0);
-        let s_act = small.engine.set_wan_present(true, t0);
+        let s_act = small.engine.set_wan_present(true, t0, &mut small.bridge);
         assert!(!small.engine.is_root());
         assert!(s_act.gateway_actions.is_empty());
         assert!(s_act.notifications.iter().any(|e| e.method == "alert"));
@@ -2757,7 +3376,7 @@ mod tests {
             t0,
         );
         n.engine.config.sole_gateway_active = true;
-        let act = n.engine.set_wan_present(true, t0);
+        let act = n.engine.set_wan_present(true, t0, &mut n.bridge);
         assert!(n.engine.is_root());
         assert!(act.gateway_actions.is_empty());
     }
@@ -2854,11 +3473,66 @@ mod tests {
         assert_eq!(st["ports"]["lan1"]["bridged"], false);
     }
 
+    fn make_mesh_node(
+        sk: &SigningKey,
+        site: &str,
+        ports: &[&str],
+        adoption: AdoptionPolicy,
+        now: Instant,
+    ) -> Node {
+        let mut node = make_node(sk, site, ports, adoption, 262_144, None, now);
+        node.engine.config.meshing = true;
+        node
+    }
+
+    /// Pumps queued frames across multiple nodes connected on specified `(node_idx, port)` links.
+    fn pump_mesh(
+        nodes: &mut [&mut Node],
+        links: &[(usize, &str, usize, &str)],
+        mut queues: Vec<Vec<(String, Vec<u8>)>>,
+        now: Instant,
+    ) -> Vec<Vec<FabricEvent>> {
+        let mut events: Vec<Vec<FabricEvent>> = (0..nodes.len()).map(|_| Vec::new()).collect();
+        for _ in 0..60 {
+            if queues.iter().all(Vec::is_empty) {
+                break;
+            }
+            let cur: Vec<_> = queues.iter_mut().map(std::mem::take).collect();
+            for (src_idx, frames) in cur.into_iter().enumerate() {
+                for (src_port, frame) in frames {
+                    for &(a, pa, b, pb) in links {
+                        let dst = if a == src_idx && pa == src_port {
+                            Some((b, pb))
+                        } else if b == src_idx && pb == src_port {
+                            Some((a, pa))
+                        } else {
+                            None
+                        };
+                        if let Some((dst_idx, dst_port)) = dst {
+                            let act = nodes[dst_idx].engine.handle_frame(
+                                dst_port,
+                                &frame,
+                                now,
+                                &mut nodes[dst_idx].bridge,
+                            );
+                            queues[dst_idx].extend(act.tx_frames);
+                            events[dst_idx].extend(act.notifications);
+                        }
+                    }
+                }
+            }
+        }
+        events
+    }
+
     #[test]
-    fn wireless_hook_provides_fallback_root_and_flags_wireless_uplink() {
+    fn wireless_boot_waits_5s_and_requires_meshing() {
         let sk = SigningKey::from_bytes(&[0xa0; 32]);
         let t0 = Instant::now();
-        let mut n = make_node(
+        let parent = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66];
+
+        // With meshing disabled (§5.8), wireless status never triggers claim or wireless uplink.
+        let mut off = make_node(
             &sk,
             "wl",
             &["lan1"],
@@ -2867,20 +3541,638 @@ mod tests {
             None,
             t0,
         );
-        let parent = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66];
+        off.engine.set_wireless_status(
+            WirelessStatus {
+                associated: true,
+                parent_id: Some(parent),
+                parent_cost: Some(50),
+                parent_hop_count: 0,
+                parent_path: vec![parent],
+                root_id: Some(parent),
+                sta_ifname: Some("bh-sta".to_string()),
+            },
+            t0,
+            &mut off.bridge,
+        );
+        off.engine
+            .tick(t0 + Duration::from_secs(10), &mut off.bridge);
+        assert_eq!(off.engine.uplink_state(), UplinkState::Boot { since: t0 });
+        assert_eq!(off.engine.path_cost(), PATH_COST_NONE);
+        assert!(!off.engine.build_announce().has_flag(FLAG_WIRELESS_UPLINK));
+
+        // With meshing enabled, BOOT waits 5 s before claiming into WIRELESS (§5.5).
+        let mut n = make_mesh_node(&sk, "wl", &["lan1"], AdoptionPolicy::Open, t0);
         n.engine.set_wireless_status(
             WirelessStatus {
                 associated: true,
                 parent_id: Some(parent),
                 parent_cost: Some(50),
+                parent_hop_count: 0,
+                parent_path: vec![parent],
+                root_id: Some(parent),
                 sta_ifname: Some("bh-sta".to_string()),
             },
             t0,
+            &mut n.bridge,
+        );
+        n.engine
+            .tick(t0 + Duration::from_millis(4999), &mut n.bridge);
+        assert_eq!(n.engine.uplink_state(), UplinkState::Boot { since: t0 });
+        assert_eq!(n.engine.path_cost(), PATH_COST_NONE);
+
+        n.engine.tick(t0 + Duration::from_secs(5), &mut n.bridge);
+        assert_eq!(
+            n.engine.uplink_state(),
+            UplinkState::Wireless {
+                wired_stable_since: None
+            }
         );
         assert!(!n.engine.is_root());
         assert_eq!(n.engine.root_id(), parent);
-        assert_eq!(n.engine.path_cost(), 50 + WIRELESS_LINK_COST);
+        assert_eq!(n.engine.path_cost(), 50 + WIRELESS_HOP_COST);
         assert!(!n.engine.wired_uplink());
-        assert!(n.engine.build_announce().has_flag(FLAG_WIRELESS_UPLINK));
+        let ann = n.engine.build_announce();
+        assert!(ann.has_flag(FLAG_WIRELESS_UPLINK));
+        assert!(!ann.has_flag(FLAG_CLAIMING));
+        assert_eq!(ann.path_len, 2);
+        assert_eq!(ann.path[0], n.engine.config().identity.wire_id);
+        assert_eq!(ann.path[1], parent);
+        assert_eq!(ann.hop_count, 1);
+        // Without Noise auth on bh-sta, Invariant 3 keeps bh-sta unbridged.
+        assert_eq!(
+            n.bridge.state().get("bh-sta"),
+            Some(&PortBridgeState::Quarantined)
+        );
+
+        // status_json exposes Phase 4 fields including decodable vendor_ie_hex.
+        let st = n.engine.status_json(&n.bridge);
+        assert_eq!(st["uplink_state"], "wireless");
+        assert_eq!(st["meshing"], true);
+        assert_eq!(st["downstream_count"], 0);
+        assert_eq!(st["wireless"]["associated"], true);
+        assert_eq!(st["wireless"]["parent_id"], hex::encode(parent));
+        assert_eq!(st["sta_ports"], serde_json::json!([]));
+        let ie_bytes = hex::decode(st["vendor_ie_hex"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            headwire_proto::dpp::decode_vendor_ie(&ie_bytes).unwrap(),
+            ann
+        );
+    }
+
+    #[test]
+    fn three_node_wired_segment_claim_tie_break_lowest_wins() {
+        let sk = SigningKey::from_bytes(&[0xa1; 32]);
+        let t0 = Instant::now();
+        let mut ap = make_mesh_node(&sk, "clm", &["lan1"], AdoptionPolicy::Open, t0);
+        let n1 = make_mesh_node(&sk, "clm", &["lan1", "lan2"], AdoptionPolicy::Open, t0);
+        let n2 = make_mesh_node(&sk, "clm", &["lan1", "lan2"], AdoptionPolicy::Open, t0);
+        let n3 = make_mesh_node(&sk, "clm", &["lan1", "lan2"], AdoptionPolicy::Open, t0);
+
+        // Sort n1 < n2 < n3 by wire_id so rank(n1)=0, rank(n2)=1, rank(n3)=2.
+        let mut trio = [n1, n2, n3];
+        trio.sort_by_key(|n| n.engine.config().identity.wire_id);
+        let [mut low, mut mid, mut high] = trio;
+        let low_id = low.engine.config().identity.wire_id;
+        let mid_id = mid.engine.config().identity.wire_id;
+        let high_id = high.engine.config().identity.wire_id;
+        assert!(low_id < mid_id && mid_id < high_id);
+
+        let ap_id = ap.engine.config().identity.wire_id;
+        let blob = wires_blob(&sk, "clm", 1, &[&ap, &low, &mid, &high]);
+        for n in [&mut ap, &mut low, &mut mid, &mut high] {
+            n.engine.update_wires(&blob, t0, &mut n.bridge).unwrap();
+        }
+        ap.engine.set_wan_present(true, t0, &mut ap.bridge);
+
+        // Connect low/mid/high in a wired triangle (no wired path to AP).
+        for n in [&mut low, &mut mid, &mut high] {
+            n.engine.set_carrier("lan1", true, t0, &mut n.bridge);
+            n.engine.set_carrier("lan2", true, t0, &mut n.bridge);
+        }
+        let wired_links = [
+            (0, "lan1", 1, "lan1"),
+            (1, "lan2", 2, "lan1"),
+            (2, "lan2", 0, "lan2"),
+        ];
+        let q0 = vec![
+            low.engine.tick(t0, &mut low.bridge).tx_frames,
+            mid.engine.tick(t0, &mut mid.bridge).tx_frames,
+            high.engine.tick(t0, &mut high.bridge).tx_frames,
+        ];
+        pump_mesh(&mut [&mut low, &mut mid, &mut high], &wired_links, q0, t0);
+        assert_eq!(low.engine.port_role("lan1"), Some(PortRole::Trunk));
+        assert_eq!(mid.engine.port_role("lan1"), Some(PortRole::Trunk));
+        assert_eq!(high.engine.port_role("lan2"), Some(PortRole::Trunk));
+
+        // All three hold hot-standby bh-sta associations to AP (with Noise XX authenticated).
+        let wl_status = WirelessStatus {
+            associated: true,
+            parent_id: Some(ap_id),
+            parent_cost: Some(0),
+            parent_hop_count: 0,
+            parent_path: vec![ap_id],
+            root_id: Some(ap_id),
+            sta_ifname: Some("bh-sta".to_string()),
+        };
+        for (idx, n) in [&mut low, &mut mid, &mut high].into_iter().enumerate() {
+            let ap_sta = format!("bh-sta{idx}");
+            ap.engine.add_sta_port(&ap_sta, t0, &mut ap.bridge).unwrap();
+            n.engine
+                .set_wireless_status(wl_status.clone(), t0, &mut n.bridge);
+            let ta = ap.engine.tick(t0, &mut ap.bridge);
+            let tn = n.engine.tick(t0, &mut n.bridge);
+            pump_pair(
+                &mut ap,
+                &ap_sta,
+                n,
+                "bh-sta",
+                ta.tx_frames,
+                tn.tx_frames,
+                t0,
+            );
+            assert_eq!(n.engine.port_role("bh-sta"), Some(PortRole::Standby));
+            assert_eq!(
+                n.bridge.state().get("bh-sta"),
+                Some(&PortBridgeState::Quarantined)
+            );
+        }
+
+        // At t0 + 5s: low (rank 0, defer 0ms) immediately wins CLAIM -> WIRELESS and bridges bh-sta;
+        // mid (rank 1, defer 200ms) and high (rank 2, defer 400ms) enter CLAIM with FLAG_CLAIMING.
+        let t5 = t0 + Duration::from_secs(5);
+        let q_mid = mid.engine.tick(t5, &mut mid.bridge).tx_frames;
+        let q_high = high.engine.tick(t5, &mut high.bridge).tx_frames;
+        assert_eq!(
+            mid.engine.uplink_state(),
+            UplinkState::Claim {
+                started: t5,
+                defer: Duration::from_millis(200)
+            }
+        );
+        assert_eq!(
+            high.engine.uplink_state(),
+            UplinkState::Claim {
+                started: t5,
+                defer: Duration::from_millis(400)
+            }
+        );
+        assert!(mid.engine.build_announce().has_flag(FLAG_CLAIMING));
+        assert!(high.engine.build_announce().has_flag(FLAG_CLAIMING));
+        assert_eq!(
+            mid.bridge.state().get("bh-sta"),
+            Some(&PortBridgeState::Quarantined)
+        );
+        assert_eq!(
+            high.bridge.state().get("bh-sta"),
+            Some(&PortBridgeState::Quarantined)
+        );
+
+        let q_low = low.engine.tick(t5, &mut low.bridge).tx_frames;
+        assert_eq!(
+            low.engine.uplink_state(),
+            UplinkState::Wireless {
+                wired_stable_since: None
+            }
+        );
+        assert_eq!(
+            low.bridge.state().get("bh-sta"),
+            Some(&PortBridgeState::WirelessTrunk {
+                vlans: vec![10, 20, 99],
+                mgmt_vlan: 99,
+                is_ap_sta: false
+            })
+        );
+
+        // Deliver low's finite wireless cost on the wired segment -> mid & high abort to WIRED!
+        pump_mesh(
+            &mut [&mut low, &mut mid, &mut high],
+            &wired_links,
+            vec![q_low, q_mid, q_high],
+            t5,
+        );
+        assert_eq!(mid.engine.uplink_state(), UplinkState::Wired);
+        assert_eq!(high.engine.uplink_state(), UplinkState::Wired);
+        assert_eq!(low.engine.path_cost(), WIRELESS_HOP_COST);
+        assert_eq!(mid.engine.path_cost(), WIRELESS_HOP_COST + WIRED_HOP_COST);
+        assert_eq!(high.engine.path_cost(), WIRELESS_HOP_COST + WIRED_HOP_COST);
+        assert_eq!(mid.engine.port_role("bh-sta"), Some(PortRole::Standby));
+        assert_eq!(high.engine.port_role("bh-sta"), Some(PortRole::Standby));
+        assert_eq!(
+            mid.bridge.state().get("bh-sta"),
+            Some(&PortBridgeState::Quarantined)
+        );
+        assert_eq!(
+            high.bridge.state().get("bh-sta"),
+            Some(&PortBridgeState::Quarantined)
+        );
+    }
+
+    #[test]
+    fn immediate_wired_to_wireless_failover_hot_standby_and_30s_failback_with_reset() {
+        let sk = SigningKey::from_bytes(&[0xa2; 32]);
+        let t0 = Instant::now();
+        // Exercise both wire_id orderings so both gw-initiated and leaf-initiated
+        // Noise handshakes on the recovered wired link are deterministically covered.
+        for gw_is_initiator in [true, false] {
+            let a = make_mesh_node(&sk, "fb", &["lan1"], AdoptionPolicy::Open, t0);
+            let b = make_mesh_node(&sk, "fb", &["lan1"], AdoptionPolicy::Open, t0);
+            let (mut gw, mut leaf) = if (a.engine.config().identity.wire_id
+                < b.engine.config().identity.wire_id)
+                == gw_is_initiator
+            {
+                (a, b)
+            } else {
+                (b, a)
+            };
+            let blob = wires_blob(&sk, "fb", 1, &[&gw, &leaf]);
+            gw.engine.update_wires(&blob, t0, &mut gw.bridge).unwrap();
+            leaf.engine
+                .update_wires(&blob, t0, &mut leaf.bridge)
+                .unwrap();
+            gw.engine.set_wan_present(true, t0, &mut gw.bridge);
+            let gw_id = gw.engine.config().identity.wire_id;
+
+            // Bring up wired link first -> leaf enters WIRED.
+            gw.engine.set_carrier("lan1", true, t0, &mut gw.bridge);
+            leaf.engine.set_carrier("lan1", true, t0, &mut leaf.bridge);
+            let tgw = gw.engine.tick(t0, &mut gw.bridge);
+            let tleaf = leaf.engine.tick(t0, &mut leaf.bridge);
+            pump_pair(
+                &mut gw,
+                "lan1",
+                &mut leaf,
+                "lan1",
+                tgw.tx_frames,
+                tleaf.tx_frames,
+                t0,
+            );
+            assert_eq!(leaf.engine.uplink_state(), UplinkState::Wired);
+            assert!(leaf.engine.wired_uplink());
+
+            // Establish hot-standby bh-sta Noise XX session while unbridged in WIRED mode.
+            gw.engine.add_sta_port("wds0", t0, &mut gw.bridge).unwrap();
+            leaf.engine.set_wireless_status(
+                WirelessStatus {
+                    associated: true,
+                    parent_id: Some(gw_id),
+                    parent_cost: Some(0),
+                    parent_hop_count: 0,
+                    parent_path: vec![gw_id],
+                    root_id: Some(gw_id),
+                    sta_ifname: Some("bh-sta".to_string()),
+                },
+                t0,
+                &mut leaf.bridge,
+            );
+            let tgw_s = gw.engine.tick(t0, &mut gw.bridge);
+            let tleaf_s = leaf.engine.tick(t0, &mut leaf.bridge);
+            pump_pair(
+                &mut gw,
+                "wds0",
+                &mut leaf,
+                "bh-sta",
+                tgw_s.tx_frames,
+                tleaf_s.tx_frames,
+                t0,
+            );
+            assert_eq!(leaf.engine.port_role("bh-sta"), Some(PortRole::Standby));
+            assert_eq!(
+                leaf.bridge.state().get("bh-sta"),
+                Some(&PortBridgeState::Quarantined)
+            );
+            let standby_sid = leaf.engine.ports["bh-sta"]
+                .session
+                .as_ref()
+                .unwrap()
+                .session_id;
+
+            // 10 s heartbeat runs on unbridged hot-standby bh-sta and keeps the session alive.
+            let t10 = t0 + Duration::from_secs(10);
+            let tgw_hb = gw.engine.tick(t10, &mut gw.bridge);
+            let tleaf_hb = leaf.engine.tick(t10, &mut leaf.bridge);
+            pump_pair(
+                &mut gw,
+                "wds0",
+                &mut leaf,
+                "bh-sta",
+                tgw_hb.tx_frames,
+                tleaf_hb.tx_frames,
+                t10,
+            );
+            assert_eq!(leaf.engine.port_role("bh-sta"), Some(PortRole::Standby));
+            assert_eq!(
+                leaf.engine.ports["bh-sta"]
+                    .session
+                    .as_ref()
+                    .unwrap()
+                    .missed_heartbeats,
+                0
+            );
+
+            // Wired carrier drops on both ends -> IMMEDIATE (0 s) failover to WIRELESS, bridging
+            // bh-sta using the exact same Noise session (zero re-handshake!), and emitting
+            // wired_to_wireless.
+            let t11 = t0 + Duration::from_secs(11);
+            let fail_act = leaf
+                .engine
+                .set_carrier("lan1", false, t11, &mut leaf.bridge);
+            gw.engine.set_carrier("lan1", false, t11, &mut gw.bridge);
+            assert_eq!(
+                leaf.engine.uplink_state(),
+                UplinkState::Wireless {
+                    wired_stable_since: None
+                }
+            );
+            assert_eq!(
+                leaf.bridge.state().get("bh-sta"),
+                Some(&PortBridgeState::WirelessTrunk {
+                    vlans: vec![10, 20, 99],
+                    mgmt_vlan: 99,
+                    is_ap_sta: false
+                })
+            );
+            assert_eq!(
+                leaf.engine.ports["bh-sta"]
+                    .session
+                    .as_ref()
+                    .unwrap()
+                    .session_id,
+                standby_sid
+            );
+            assert!(fail_act.notifications.iter().any(|e| {
+                e.method == "alert"
+                    && e.data["message"]
+                        .as_str()
+                        .is_some_and(|m| m.contains("wired_to_wireless"))
+            }));
+
+            // Wired link returns at t20 -> starts 30 s stability timer (stays WIRELESS).
+            let t20 = t0 + Duration::from_secs(20);
+            leaf.engine.set_carrier("lan1", true, t20, &mut leaf.bridge);
+            gw.engine.set_carrier("lan1", true, t20, &mut gw.bridge);
+            let tgw_r = gw.engine.tick(t20, &mut gw.bridge);
+            let tleaf_r = leaf.engine.tick(t20, &mut leaf.bridge);
+            pump_pair(
+                &mut gw,
+                "lan1",
+                &mut leaf,
+                "lan1",
+                tgw_r.tx_frames,
+                tleaf_r.tx_frames,
+                t20,
+            );
+            assert_eq!(
+                leaf.engine.uplink_state(),
+                UplinkState::Wireless {
+                    wired_stable_since: Some(t20)
+                }
+            );
+
+            // Blip at t40 (20 s into stability window) resets wired_stable_since to None.
+            let t40 = t0 + Duration::from_secs(40);
+            leaf.engine
+                .set_carrier("lan1", false, t40, &mut leaf.bridge);
+            gw.engine.set_carrier("lan1", false, t40, &mut gw.bridge);
+            assert_eq!(
+                leaf.engine.uplink_state(),
+                UplinkState::Wireless {
+                    wired_stable_since: None
+                }
+            );
+
+            // Wired returns again at t45 -> 29 s later still WIRELESS; at 30 s fails back to WIRED,
+            // unbridging bh-sta while keeping its hot-standby Noise session alive!
+            let t45 = t0 + Duration::from_secs(45);
+            leaf.engine.set_carrier("lan1", true, t45, &mut leaf.bridge);
+            gw.engine.set_carrier("lan1", true, t45, &mut gw.bridge);
+            let tgw_r2 = gw.engine.tick(t45, &mut gw.bridge);
+            let tleaf_r2 = leaf.engine.tick(t45, &mut leaf.bridge);
+            pump_pair(
+                &mut gw,
+                "lan1",
+                &mut leaf,
+                "lan1",
+                tgw_r2.tx_frames,
+                tleaf_r2.tx_frames,
+                t45,
+            );
+            leaf.engine
+                .tick(t45 + Duration::from_secs(29), &mut leaf.bridge);
+            assert!(matches!(
+                leaf.engine.uplink_state(),
+                UplinkState::Wireless { .. }
+            ));
+            leaf.engine
+                .tick(t45 + Duration::from_secs(30), &mut leaf.bridge);
+            assert_eq!(leaf.engine.uplink_state(), UplinkState::Wired);
+            assert!(leaf.engine.wired_uplink());
+            assert_eq!(leaf.engine.port_role("bh-sta"), Some(PortRole::Standby));
+            assert_eq!(
+                leaf.bridge.state().get("bh-sta"),
+                Some(&PortBridgeState::Quarantined)
+            );
+            assert_eq!(
+                leaf.engine.ports["bh-sta"]
+                    .session
+                    .as_ref()
+                    .unwrap()
+                    .session_id,
+                standby_sid
+            );
+        }
+    }
+
+    #[test]
+    fn wireless_path_vector_loop_rejection_and_two_hop_cap() {
+        let sk = SigningKey::from_bytes(&[0xa3; 32]);
+        let t0 = Instant::now();
+        let mut n = make_mesh_node(&sk, "pv", &["lan1"], AdoptionPolicy::Open, t0);
+        let self_id = n.engine.config().identity.wire_id;
+        let root = [0x01; 6];
+        let p1 = [0x02; 6];
+
+        // Loop: parent_path contains self_id -> rejected even after 5 s.
+        n.engine.set_wireless_status(
+            WirelessStatus {
+                associated: true,
+                parent_id: Some(p1),
+                parent_cost: Some(WIRELESS_HOP_COST),
+                parent_hop_count: 1,
+                parent_path: vec![p1, self_id, root],
+                root_id: Some(root),
+                sta_ifname: Some("bh-sta".to_string()),
+            },
+            t0,
+            &mut n.bridge,
+        );
+        n.engine.tick(t0 + Duration::from_secs(6), &mut n.bridge);
+        assert_eq!(n.engine.path_cost(), PATH_COST_NONE);
+        assert!(!matches!(
+            n.engine.uplink_state(),
+            UplinkState::Wireless { .. }
+        ));
+
+        // 2-hop cap: parent already at hop 2 -> child would be hop 3 -> rejected.
+        n.engine.set_wireless_status(
+            WirelessStatus {
+                associated: true,
+                parent_id: Some(p1),
+                parent_cost: Some(2 * WIRELESS_HOP_COST),
+                parent_hop_count: MAX_WIRELESS_HOPS,
+                parent_path: vec![p1, [0x03; 6], root],
+                root_id: Some(root),
+                sta_ifname: Some("bh-sta".to_string()),
+            },
+            t0,
+            &mut n.bridge,
+        );
+        n.engine.tick(t0 + Duration::from_secs(12), &mut n.bridge);
+        assert_eq!(n.engine.path_cost(), PATH_COST_NONE);
+
+        // Hop 1 parent (child becomes hop 2) -> accepted with path [self, p1, root].
+        n.engine.set_wireless_status(
+            WirelessStatus {
+                associated: true,
+                parent_id: Some(p1),
+                parent_cost: Some(WIRELESS_HOP_COST),
+                parent_hop_count: 1,
+                parent_path: vec![p1, root],
+                root_id: Some(root),
+                sta_ifname: Some("bh-sta".to_string()),
+            },
+            t0,
+            &mut n.bridge,
+        );
+        n.engine.tick(t0 + Duration::from_secs(18), &mut n.bridge);
+        assert_eq!(n.engine.root_id(), root);
+        assert_eq!(n.engine.path_cost(), 2 * WIRELESS_HOP_COST);
+        let ann = n.engine.build_announce();
+        assert_eq!(ann.hop_count, 2);
+        assert_eq!(ann.path_len, 3);
+        assert_eq!(&ann.path[..3], &[self_id, p1, root]);
+    }
+
+    #[test]
+    fn per_sta_4addr_netdev_quarantines_authenticates_and_tracks_downstream_count() {
+        let sk = SigningKey::from_bytes(&[0xa4; 32]);
+        let t0 = Instant::now();
+        let mut ap = make_mesh_node(&sk, "ap", &["lan1"], AdoptionPolicy::Open, t0);
+        let mut sta_ok = make_mesh_node(&sk, "ap", &[], AdoptionPolicy::Open, t0);
+        let mut sta_unauth = make_mesh_node(&sk, "ap", &[], AdoptionPolicy::Open, t0);
+
+        let blob = wires_blob(&sk, "ap", 1, &[&ap, &sta_ok]);
+        ap.engine.update_wires(&blob, t0, &mut ap.bridge).unwrap();
+        sta_ok
+            .engine
+            .update_wires(&blob, t0, &mut sta_ok.bridge)
+            .unwrap();
+        ap.engine.set_wan_present(true, t0, &mut ap.bridge);
+        let ap_id = ap.engine.config().identity.wire_id;
+
+        // Add per-STA netdev -> starts quarantined (never bridged before auth!).
+        ap.engine
+            .add_sta_port("bh-ap.sta1", t0, &mut ap.bridge)
+            .unwrap();
+        assert_eq!(
+            ap.bridge.state().get("bh-ap.sta1"),
+            Some(&PortBridgeState::Quarantined)
+        );
+        assert_eq!(ap.engine.downstream_count(), 0);
+        // After >2 s silence, wireless AP STA netdev must NEVER become Access.
+        ap.engine.tick(t0 + Duration::from_secs(5), &mut ap.bridge);
+        assert_eq!(
+            ap.engine.port_role("bh-ap.sta1"),
+            Some(PortRole::Quarantined)
+        );
+
+        // Authenticate sta_ok -> WirelessTrunk { is_ap_sta: true } and downstream_count == 1.
+        sta_ok.engine.set_wireless_status(
+            WirelessStatus {
+                associated: true,
+                parent_id: Some(ap_id),
+                parent_cost: Some(0),
+                parent_hop_count: 0,
+                parent_path: vec![ap_id],
+                root_id: Some(ap_id),
+                sta_ifname: Some("bh-sta".to_string()),
+            },
+            t0,
+            &mut sta_ok.bridge,
+        );
+        let t_ap = ap.engine.tick(t0 + Duration::from_secs(6), &mut ap.bridge);
+        let t_ok = sta_ok
+            .engine
+            .tick(t0 + Duration::from_secs(6), &mut sta_ok.bridge);
+        pump_pair(
+            &mut ap,
+            "bh-ap.sta1",
+            &mut sta_ok,
+            "bh-sta",
+            t_ap.tx_frames,
+            t_ok.tx_frames,
+            t0 + Duration::from_secs(6),
+        );
+        assert_eq!(ap.engine.port_role("bh-ap.sta1"), Some(PortRole::Trunk));
+        assert_eq!(
+            ap.bridge.state().get("bh-ap.sta1"),
+            Some(&PortBridgeState::WirelessTrunk {
+                vlans: vec![10, 20, 99],
+                mgmt_vlan: 99,
+                is_ap_sta: true
+            })
+        );
+        assert_eq!(ap.engine.downstream_count(), 1);
+        assert_eq!(ap.engine.sta_ports(), vec!["bh-ap.sta1"]);
+
+        // Unauthorized STA on second netdev -> Pending (isolated mgmt VLAN only), downstream_count stays 1.
+        ap.engine
+            .add_sta_port("bh-ap.sta2", t0 + Duration::from_secs(7), &mut ap.bridge)
+            .unwrap();
+        sta_unauth.engine.set_wireless_status(
+            WirelessStatus {
+                associated: true,
+                parent_id: Some(ap_id),
+                parent_cost: Some(0),
+                parent_hop_count: 0,
+                parent_path: vec![ap_id],
+                root_id: Some(ap_id),
+                sta_ifname: Some("bh-sta".to_string()),
+            },
+            t0 + Duration::from_secs(7),
+            &mut sta_unauth.bridge,
+        );
+        let t_ap2 = ap.engine.tick(t0 + Duration::from_secs(7), &mut ap.bridge);
+        let t_u = sta_unauth
+            .engine
+            .tick(t0 + Duration::from_secs(7), &mut sta_unauth.bridge);
+        pump_pair(
+            &mut ap,
+            "bh-ap.sta2",
+            &mut sta_unauth,
+            "bh-sta",
+            t_ap2.tx_frames,
+            t_u.tx_frames,
+            t0 + Duration::from_secs(7),
+        );
+        assert_eq!(ap.engine.port_role("bh-ap.sta2"), Some(PortRole::Pending));
+        assert_eq!(
+            ap.bridge.state().get("bh-ap.sta2"),
+            Some(&PortBridgeState::Pending {
+                mgmt_vlan: 99,
+                isolated: true
+            })
+        );
+        assert_eq!(ap.engine.downstream_count(), 1);
+
+        // Removing authorized STA netdev quarantines it and decrements downstream_count.
+        ap.engine
+            .remove_sta_port("bh-ap.sta1", t0 + Duration::from_secs(8), &mut ap.bridge)
+            .unwrap();
+        assert_eq!(
+            ap.bridge.state().get("bh-ap.sta1"),
+            Some(&PortBridgeState::Quarantined)
+        );
+        assert_eq!(ap.engine.downstream_count(), 0);
+        assert_eq!(ap.engine.sta_ports(), vec!["bh-ap.sta2"]);
     }
 }

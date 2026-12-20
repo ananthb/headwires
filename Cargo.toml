@@ -5,6 +5,7 @@ members = [
     "head",
     "feed/headwire",
     "feed/headwire-fabric",
+    "feed/headwire-wifi",
 ]
 
 [workspace.package]

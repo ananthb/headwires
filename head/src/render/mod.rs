@@ -228,9 +228,7 @@ pub fn render(it: &Intent, w: &Wire, dev: &Device, gen: i64) -> Result<BTreeMap<
 /// Derives the hidden backhaul SSID from the site identity:
 /// `hw-` plus the first 12 hex characters of `BLAKE2s(site_id)` (§5.4).
 pub fn backhaul_ssid(site_id: &str) -> String {
-    let sum = Blake2s256::digest(site_id.as_bytes());
-    let h = hex::encode(sum);
-    format!("hw-{}", &h[..12])
+    headwire_proto::dpp::backhaul_ssid(site_id)
 }
 
 /// Derives the site's RFC 4193 `/48` from `site_id` (§5.12): `fd` plus a

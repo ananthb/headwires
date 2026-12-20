@@ -11,17 +11,40 @@ use std::path::Path;
 
 use anyhow::Result;
 use headwire_proto::ubus::{
-    InvokeRequest, MethodSpec, UbusConn, STATUS_METHOD_NOT_FOUND, STATUS_OK,
+    ArgSpec, BlobMsgType, InvokeRequest, MethodSpec, UbusConn, STATUS_INVALID_ARGUMENT,
+    STATUS_METHOD_NOT_FOUND, STATUS_OK,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::{json, Map, Value};
 
+use crate::agent::identity;
 use crate::safety::Paths;
 
-pub const DEVICE_METHODS: &[MethodSpec] = &[MethodSpec {
-    name: "info",
-    args: &[],
-}];
+const INSTALL_DPP_ARGS: &[ArgSpec] = &[
+    ArgSpec {
+        name: "connector",
+        typ: BlobMsgType::String,
+    },
+    ArgSpec {
+        name: "csign",
+        typ: BlobMsgType::String,
+    },
+    ArgSpec {
+        name: "site_id",
+        typ: BlobMsgType::String,
+    },
+];
+
+pub const DEVICE_METHODS: &[MethodSpec] = &[
+    MethodSpec {
+        name: "info",
+        args: &[],
+    },
+    MethodSpec {
+        name: "install_dpp",
+        args: INSTALL_DPP_ARGS,
+    },
+];
 
 /// One physical Ethernet port reported by `board.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -44,6 +67,8 @@ pub struct DeviceInfo {
     pub board: String,
     pub ports: Vec<PortInfo>,
     pub radios: Vec<RadioInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dpp_netaccesskey_pub: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -83,10 +108,12 @@ pub fn discover(paths: &Paths) -> DeviceInfo {
     if radios.is_empty() {
         radios = discover_sysfs_radios(&paths.ieee80211_dir);
     }
+    let dpp_netaccesskey_pub = identity::load_dpp_pub_hex(&paths.root);
     DeviceInfo {
         board,
         ports,
         radios,
+        dpp_netaccesskey_pub,
     }
 }
 
@@ -101,6 +128,42 @@ pub fn handle_invoke(paths: &Paths, conn: &mut UbusConn, req: &InvokeRequest) ->
             };
             conn.reply_data(req, &out)?;
             conn.reply_status(req, STATUS_OK)?;
+        }
+        "install_dpp" => {
+            let Some(connector) = req.args.get("connector").and_then(Value::as_str) else {
+                conn.reply_status(req, STATUS_INVALID_ARGUMENT)?;
+                return Ok(());
+            };
+            let Some(csign) = req.args.get("csign").and_then(Value::as_str) else {
+                conn.reply_status(req, STATUS_INVALID_ARGUMENT)?;
+                return Ok(());
+            };
+            let Some(site_id) = req.args.get("site_id").and_then(Value::as_str) else {
+                conn.reply_status(req, STATUS_INVALID_ARGUMENT)?;
+                return Ok(());
+            };
+            if connector.trim().is_empty() || csign.trim().is_empty() || site_id.trim().is_empty() {
+                conn.reply_status(req, STATUS_INVALID_ARGUMENT)?;
+                return Ok(());
+            }
+            match identity::install_dpp_connector(&paths.root, connector, csign, site_id) {
+                Ok(verified) => {
+                    let mut out = Map::new();
+                    out.insert("installed".to_string(), json!(true));
+                    out.insert("site_id".to_string(), json!(verified.site_id));
+                    out.insert("roles".to_string(), json!(verified.roles));
+                    out.insert(
+                        "dpp_netaccesskey_pub".to_string(),
+                        json!(verified.pub_spki_hex),
+                    );
+                    conn.reply_data(req, &out)?;
+                    conn.reply_status(req, STATUS_OK)?;
+                }
+                Err(e) => {
+                    eprintln!("headwire: install_dpp rejected: {e:#}");
+                    conn.reply_status(req, STATUS_INVALID_ARGUMENT)?;
+                }
+            }
         }
         _ => {
             conn.reply_status(req, STATUS_METHOD_NOT_FOUND)?;
@@ -670,6 +733,7 @@ config wifi-device 'radio4'
                 path: "platform/soc/18000000.wifi".to_string(),
                 band: "2g".to_string(),
             }],
+            dpp_netaccesskey_pub: None,
         };
         let val = serde_json::to_value(&info).unwrap();
         assert_eq!(
@@ -680,5 +744,16 @@ config wifi-device 'radio4'
                 "radios": [{"name": "radio0", "path": "platform/soc/18000000.wifi", "band": "2g"}]
             })
         );
+    }
+
+    #[test]
+    fn discover_includes_dpp_pub_when_present() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(dir.path().to_str().unwrap());
+        let id = identity::load_or_create(&paths.root).unwrap();
+        let info = discover(&paths);
+        assert_eq!(info.dpp_netaccesskey_pub, Some(id.dpp_pub_hex.clone()));
+        let val = serde_json::to_value(&info).unwrap();
+        assert_eq!(val["dpp_netaccesskey_pub"], id.dpp_pub_hex);
     }
 }

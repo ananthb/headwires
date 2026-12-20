@@ -40,32 +40,33 @@ shim between two things in this tree, you have misread the layout.
 
 ```
 headwires/
-  Cargo.toml                Rust workspace (`proto`, `head`, `feed/headwire`, `feed/headwire-fabric`)
+  Cargo.toml                Rust workspace (`proto`, `head`, `feed/headwire`, `feed/headwire-fabric`, `feed/headwire-wifi`)
   doc/design.md             the spec, section-numbered; cite §N in commits
   flake.nix                 dev shells (`nix develop .#head` / `.#device`) and OpenWrt SDK (`nix run .#sdk`)
-  proto/                    Rust — shared `headwire-proto` crate (identity, Noise, signed peer lists, fabric framing, pure-Rust ubus wire codec/client/provider)
+  proto/                    Rust — shared `headwire-proto` crate (identity, Noise, P-384/ES384 DPP & beacon IE codec, signed peer lists, fabric framing, pure-Rust ubus wire codec/client/provider)
   feed/                     OpenWrt package feed — the on-device half
     head/                   OpenWrt package for co-hosted HEAD controller on capable WIREs
-    headwire/               Rust + sh — unified daemon: commit-confirm watchdog (`headwire.safety`), `sysupgrade` verifier/trigger (`headwire.upgrade`), hardware discovery (`headwire.device`), Tailscale status (`headwire.tailscale`), Wi-Fi scan (`headwire.wifi`), Noise transport & ubus relay
-    headwire-fabric/        Rust + sh — on-device fabric daemon (`headwire.fabric`): quarantine-before-bridging, `0x8899` announcements & Noise_XX link auth, `wires.signed` gossip, multi-WIRE root election, promote/demote/degrade hooks
-    headwire-wifi/          Rust — hostapd/wpa_supplicant glue, backhaul vifs (Phase 4 skeleton)
+    headwire/               Rust + sh — unified daemon: commit-confirm watchdog (`headwire.safety`), `sysupgrade` verifier/trigger (`headwire.upgrade`), hardware discovery & DPP connector install (`headwire.device`), Tailscale status (`headwire.tailscale`), Wi-Fi scan (`headwire.wifi`), Noise transport & ubus relay
+    headwire-fabric/        Rust + sh — on-device fabric daemon (`headwire.fabric`): quarantine-before-bridging, `0x8899` announcements & Noise_XX link auth, `wires.signed` gossip, multi-WIRE root election, uplink claim protocol, hot-standby `bh-sta` & per-STA 4-addr netdev lifecycle, promote/demote/degrade hooks
+    headwire-wifi/          Rust — on-device wireless backhaul daemon (`headwire.backhaul`): `hostapd`/`wpa_supplicant` runtime glue (`bh-ap`, hot-standby `bh-sta`), 68-byte beacon vendor IE, deterministic loop-free parent selection, `deny_mac_file`, OTA DPP relay
     headwire-base/          meta-package, uci-defaults, sysupgrade.conf
   head/                     Rust — the controller
     src/bin/                `head` CLI/daemon and `interop` test binary
     src/{asu,controller,discovery,gateway,hcl,http,intent,registry,render,ubus}
   site/                     Elm + static assets — project site and documentation
   test/
-    bench/                  manual hardware bench driver (`hw-bench`)
+    bench/                  manual hardware bench drivers (`hw-bench`, `verify-dpp-4addr.sh`)
     fabric/                 full Phase 3 wired fabric E2E suite (`head serve` ↔ `headwire` ↔ two `headwire-fabric` daemons on `--sim-bus`)
     interop/                Noise + agent relay + ubus host integration suite
     safety/                 watchdog + bootcount + upgrade check + 90 s rollback host suite
     serve/                  full Phase 2 E2E suite (`head serve` ↔ unified `headwire` ↔ `ubusd`)
+    wifi/                   full Phase 4 wireless backhaul E2E suite (`head serve` ↔ three `headwire`/`headwire-fabric`/`headwire-wifi` stacks on `--sim-bus` + `--sim-air`)
     scenarios/              failure injection fixtures, see design §10
   deploy/                   OpenWrt feed build & release automation
 ```
 
 The entire monorepo (`proto/`, `head/`, `feed/`) is **pure Rust**
-(`headwire-proto`, `head`, `headwire`, `headwire-fabric`). The on-device daemons
+(`headwire-proto`, `head`, `headwire`, `headwire-fabric`, `headwire-wifi`). The on-device daemons
 communicate with OpenWrt `ubusd` directly over `/var/run/ubus/ubus.sock`
 with zero C FFI, and are built as stripped static musl binaries
 (`--profile release-device`) targeting Tier-2 musl architectures
@@ -83,13 +84,14 @@ ever; that is upstream ASU's job.
 | Check | Command |
 |---|---|
 | All unit tests | `cargo test --workspace` |
-| Device release binaries | `cargo build --profile release-device -p headwire --bin headwire -p headwire-fabric --bin headwire-fabric` |
+| Device release binaries | `cargo build --profile release-device -p headwire --bin headwire -p headwire-fabric --bin headwire-fabric -p headwire-wifi --bin headwire-wifi` |
 | Watchdog & rollback suite | `nix develop .#device --command sh test/safety/run.sh` |
 | Noise & ubus relay suite | `nix develop --command sh test/interop/run.sh` |
 | Full Phase 2 E2E suite | `nix develop --command sh test/serve/run.sh` |
 | Full Phase 3 fabric E2E suite | `nix develop --command sh test/fabric/run.sh` |
+| Full Phase 4 wifi backhaul E2E suite | `nix develop --command sh test/wifi/run.sh` |
 | OpenWrt `.apk` packaging | `nix run .#sdk -- feed/sdk-build.sh` |
-| Shell lint | `shellcheck test/safety/run.sh test/interop/run.sh test/serve/run.sh test/fabric/run.sh feed/sdk-build.sh deploy/feed/build-feed.sh site/scripts/build-frontend.sh feed/headwire-fabric/files/headwire-promote feed/headwire-fabric/files/headwire-demote feed/headwire-fabric/files/headwire-degrade` |
+| Shell lint | `shellcheck test/safety/run.sh test/interop/run.sh test/serve/run.sh test/fabric/run.sh test/wifi/run.sh test/bench/verify-dpp-4addr.sh feed/sdk-build.sh deploy/feed/build-feed.sh site/scripts/build-frontend.sh feed/headwire-fabric/files/headwire-promote feed/headwire-fabric/files/headwire-demote feed/headwire-fabric/files/headwire-degrade` |
 
 ## Hard invariants
 
@@ -159,10 +161,11 @@ assumption and leave it unmarked.
 
 ## Current status
 
-- **Workspace (`proto/`, `head/`, `feed/headwire`, `feed/headwire-fabric`):**
+- **Workspace (`proto/`, `head/`, `feed/headwire`, `feed/headwire-fabric`, `feed/headwire-wifi`):**
   Pure Rust, zero warnings, `cargo test --workspace` green.
   `headwire-proto` is the single source of truth for device/site IDs (`wire_id`,
   `site_id8`, `fingerprint`), `Noise_XX_25519_ChaChaPoly_BLAKE2s` over `snow`,
+  NIST P-384 / `ES384` DPP connectors and 68-byte beacon vendor IEs (`dpp`),
   Ed25519-signed peer/HEAD lists (`wires.signed`, `heads.signed`), `0x8899`
   fabric announcements and Noise link framing (`fabric`), and the pure-Rust
   OpenWrt `ubus` codec, sync client, and object provider.
@@ -200,12 +203,37 @@ assumption and leave it unmarked.
     routes (`GET /api/fabric`, `POST /api/wires/approve`,
     `POST /api/wires/revoke`, `POST /api/fabric/arm-port`).
   Verified by `test/fabric/run.sh`.
+- **Phase 4 (Wireless Backhaul — `headwire-wifi` + P-384/ES384 DPP):**
+  - `proto/src/dpp.rs` providing NIST P-384 (`secp384r1`) keypairs, non-expiring
+    `ES384` compact JWS connectors (`typ = "dppCon"`, `hostap`-compatible
+    `kid = base64url(SHA-256(0x04 || x || y))`, raw 96-byte signature), derived
+    hidden backhaul SSID (`hw-...`), 68-byte vendor beacon IE codec (`0xdd`,
+    OUI `02:48:57`, subtype `0x01`, 62-byte `hw_announce`), and OTA DPP relay
+    framing.
+  - Zero-SSH P-384 DPP provisioning: `headwire` generates `dpp_netaccesskey` at
+    first boot, exposes `dpp_netaccesskey_pub` on `headwire.device info`, and
+    installs signed connectors via `headwire.device install_dpp`; `head` owns
+    `dpp_csign.key`, tracks revoked MACs for `deny_mac_file`, subscribes to
+    `headwire.backhaul`, and exposes `GET /api/backhaul` and
+    `POST /api/fabric/meshing`.
+  - `headwire-wifi` daemon (`headwire.backhaul`): `hostapd`/`wpa_supplicant`
+    runtime glue omitting `bridge=`/`wds_bridge=`, deterministic loop-free parent
+    selection (`WIRED_HOP_COST = 10`, `WIRELESS_HOP_COST = 1000`,
+    `REPARENT_SCORE_MARGIN = 150`, 10 s hysteresis, 2-hop cap), `deny_mac_file`,
+    OTA DPP relay, and `--sim-air` RF simulator.
+  - `headwire-fabric` wireless uplink extensions: meshing toggle (off by
+    default), immediate wired-to-wireless failover via the wired-segment claim
+    protocol, 30 s asymmetric failback keeping hot-standby `bh-sta`, and
+    per-STA 4-addr netdev quarantine → Noise_XX → `wireless_trunk` bridging.
+  Verified on host by `test/wifi/run.sh`; §12 hardware tests (P-384/ES384 DPP +
+  4-addr + hidden BSS, `wds_sta=1` without bridges, `multicast_to_unicast`,
+  hot-standby Noise survival, beacon IE headroom, `wpad-openssl`) remain pending
+  on bench via `test/bench/verify-dpp-4addr.sh`.
 - **Hardware:** OpenWrt 25.12.5 SDK `.apk` packaging (`feed/sdk-build.sh`)
   targets `mediatek/filogic` (packaging `headwire`, `headwire-fabric`,
-  `headwire-base`, and co-hosted `head`); bench is three GL-MT3000 units with
-  `test/bench/hw-bench`.
-- **Not started:** Phase 4 wireless backhaul (`headwire-wifi` is a declared
-  skeleton), `test/harness/`, `rf/`, fleet `upgrade/` orchestration, and
+  `headwire-wifi`, `headwire-base`, and co-hosted `head`); bench is three
+  GL-MT3000 units with `test/bench/hw-bench` and `test/bench/verify-dpp-4addr.sh`.
+- **Not started:** `test/harness/`, `rf/`, fleet `upgrade/` orchestration, and
   `raft/` clustering.
 
 Phase 1 before Phase 2 was deliberate and still applies to everything next:

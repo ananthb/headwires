@@ -1,8 +1,5 @@
 #
-# headwire-wifi — hostapd/wpa_supplicant glue, backhaul vifs (design §5.4, §5.10)
-#
-# SKELETON. Declares metadata and dependencies so the feed indexes and an image
-# profile resolves; builds and installs nothing. Phase 3.
+# headwire-wifi — hostapd/wpa_supplicant glue, backhaul vifs (design §5.4, §5.8, §5.10, §5.11)
 #
 
 include $(TOPDIR)/rules.mk
@@ -25,21 +22,21 @@ define Package/headwire-wifi
   # wpad-openssl specifically, not wpad. DPP is built only into the `full`
   # variant; wpad-wolfssl omits it entirely and wpad-mbedtls has it compiled in
   # but unproven at runtime (§12). The backhaul has no other key management —
-  # there is no password to fall back to.
+  # there is no password to fall back to. `iw` supplies scan dump queries.
   #
-  DEPENDS:=+libubox +libubus +libuci +wpad-openssl
+  DEPENDS:=+wpad-openssl +iw
 endef
 
 define Package/headwire-wifi/description
-  Backhaul vif management: the hidden 4-address AP and STA, DPP connector
-  installation, parent selection from scan results, and the vendor IE that
-  carries fabric announcements in beacons and probe responses.
+  Pure-Rust static daemon managing the hidden 4-address DPP backhaul AP
+  (`bh-ap`) and hot-standby STA (`bh-sta`), deterministic loop-free parent
+  selection from beacon vendor IEs, deny_mac_file revocation enforcement,
+  meshing toggle teardown, and OTA DPP relay hooks (§5.4, §5.7, §5.8, §5.10,
+  §5.11).
 
-  Blocked on section 12: DPP key management combined with 4-address mode on a
-  hidden BSS is unverified on real hardware, and the whole backhaul security
-  model rests on it. Test that before building anything here.
-
-  Not yet implemented. Phase 3.
+  Hardware seams tracked under doc/design.md §12 remain marked in source:
+  DPP + 4-addr + hidden BSS, `wds_sta=1` without `bridge=`/`wds_bridge=`,
+  beacon IE size headroom, hot-standby stability, and wpad-mbedtls EC coverage.
 endef
 
 define Build/Prepare
@@ -50,10 +47,18 @@ define Build/Configure
 endef
 
 define Build/Compile
+	test -x "$(HW_RUST_BIN_DIR)/headwire-wifi" || { \
+		echo "ERROR: missing prebuilt binary $(HW_RUST_BIN_DIR)/headwire-wifi (set HW_RUST_BIN_DIR or build via feed/sdk-build.sh)" >&2; \
+		exit 1; \
+	}
 endef
 
 define Package/headwire-wifi/install
 	$(INSTALL_DIR) $(1)/sbin
+	$(INSTALL_BIN) $(HW_RUST_BIN_DIR)/headwire-wifi $(1)/sbin/
+
+	$(INSTALL_DIR) $(1)/etc/init.d
+	$(INSTALL_BIN) ./files/headwire-wifi.init $(1)/etc/init.d/headwire-wifi
 endef
 
 $(eval $(call BuildPackage,headwire-wifi))

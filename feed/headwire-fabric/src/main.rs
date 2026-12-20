@@ -79,10 +79,27 @@ const SET_WIRELESS_ARGS: &[ArgSpec] = &[
         typ: BlobMsgType::Int32,
     },
     ArgSpec {
+        name: "parent_hop_count",
+        typ: BlobMsgType::Int32,
+    },
+    ArgSpec {
+        name: "parent_path",
+        typ: BlobMsgType::Array,
+    },
+    ArgSpec {
         name: "sta_ifname",
         typ: BlobMsgType::String,
     },
+    ArgSpec {
+        name: "root_id",
+        typ: BlobMsgType::String,
+    },
 ];
+
+const STA_PORT_ARGS: &[ArgSpec] = &[ArgSpec {
+    name: "ifname",
+    typ: BlobMsgType::String,
+}];
 
 const FABRIC_METHODS: &[MethodSpec] = &[
     MethodSpec {
@@ -108,6 +125,14 @@ const FABRIC_METHODS: &[MethodSpec] = &[
     MethodSpec {
         name: "set_wireless",
         args: SET_WIRELESS_ARGS,
+    },
+    MethodSpec {
+        name: "add_sta_port",
+        args: STA_PORT_ARGS,
+    },
+    MethodSpec {
+        name: "remove_sta_port",
+        args: STA_PORT_ARGS,
     },
 ];
 
@@ -390,9 +415,10 @@ fn handle_invoke<B: BridgeControl>(
         "reload" => {
             let mut new_cfg = engine.config().clone();
             new_cfg.reload(paths, cli_ports);
-            let ports = new_cfg.ports.clone();
-            let _ = transport.watch_ports(&ports);
             deferred = engine.apply_reloaded_config(new_cfg, now, bridge);
+            let watched = engine.watched_ports();
+            let _ = transport.watch_ports(&watched);
+            let ports = engine.wired_ports();
             let mut out = Map::new();
             out.insert("reloaded".to_string(), json!(true));
             out.insert("ports".to_string(), json!(ports));
@@ -410,12 +436,42 @@ fn handle_invoke<B: BridgeControl>(
                 .get("parent_id")
                 .and_then(Value::as_str)
                 .and_then(parse_wire_id_hex);
-            let parent_cost = req
+            let parent_cost = req.args.get("parent_cost").and_then(|v| {
+                v.as_u64()
+                    .map(|c| c.min(u32::MAX as u64) as u32)
+                    .or_else(|| {
+                        v.as_i64()
+                            .filter(|&c| c >= 0)
+                            .map(|c| c.min(u32::MAX as i64) as u32)
+                    })
+            });
+            let parent_hop_count = req
                 .args
-                .get("parent_cost")
-                .and_then(Value::as_i64)
-                .filter(|&c| c >= 0)
-                .map(|c| c.min(u32::MAX as i64) as u32);
+                .get("parent_hop_count")
+                .and_then(|v| {
+                    v.as_u64().map(|c| c.min(u8::MAX as u64) as u8).or_else(|| {
+                        v.as_i64()
+                            .filter(|&c| c >= 0)
+                            .map(|c| c.min(u8::MAX as i64) as u8)
+                    })
+                })
+                .unwrap_or(0);
+            let parent_path = req
+                .args
+                .get("parent_path")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .filter_map(parse_wire_id_hex)
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            let root_id = req
+                .args
+                .get("root_id")
+                .and_then(Value::as_str)
+                .and_then(parse_wire_id_hex);
             let sta_ifname = req
                 .args
                 .get("sta_ifname")
@@ -428,14 +484,61 @@ fn handle_invoke<B: BridgeControl>(
                     associated,
                     parent_id,
                     parent_cost,
+                    parent_hop_count,
+                    parent_path,
+                    root_id,
                     sta_ifname,
                 },
                 now,
+                bridge,
             );
+            let _ = transport.watch_ports(&engine.watched_ports());
             let mut out = Map::new();
             out.insert("ok".to_string(), json!(true));
             conn.reply_data(req, &out)?;
             conn.reply_status(req, STATUS_OK)?;
+        }
+        "add_sta_port" => {
+            let Some(ifname) = req.args.get("ifname").and_then(Value::as_str) else {
+                conn.reply_status(req, STATUS_INVALID_ARGUMENT)?;
+                return Ok(deferred);
+            };
+            match engine.add_sta_port(ifname, now, bridge) {
+                Ok(act) => {
+                    deferred = act;
+                    let _ = transport.watch_ports(&engine.watched_ports());
+                    let mut out = Map::new();
+                    out.insert("ok".to_string(), json!(true));
+                    out.insert("ifname".to_string(), json!(ifname.trim()));
+                    conn.reply_data(req, &out)?;
+                    conn.reply_status(req, STATUS_OK)?;
+                }
+                Err(e) => {
+                    eprintln!("headwire-fabric: add_sta_port failed: {e:#}");
+                    conn.reply_status(req, STATUS_INVALID_ARGUMENT)?;
+                }
+            }
+        }
+        "remove_sta_port" => {
+            let Some(ifname) = req.args.get("ifname").and_then(Value::as_str) else {
+                conn.reply_status(req, STATUS_INVALID_ARGUMENT)?;
+                return Ok(deferred);
+            };
+            match engine.remove_sta_port(ifname, now, bridge) {
+                Ok(act) => {
+                    deferred = act;
+                    let _ = transport.watch_ports(&engine.watched_ports());
+                    let mut out = Map::new();
+                    out.insert("ok".to_string(), json!(true));
+                    out.insert("ifname".to_string(), json!(ifname.trim()));
+                    conn.reply_data(req, &out)?;
+                    conn.reply_status(req, STATUS_OK)?;
+                }
+                Err(e) => {
+                    eprintln!("headwire-fabric: remove_sta_port failed: {e:#}");
+                    conn.reply_status(req, STATUS_INVALID_ARGUMENT)?;
+                }
+            }
         }
         _ => {
             conn.reply_status(req, STATUS_METHOD_NOT_FOUND)?;
@@ -484,7 +587,7 @@ fn run_loop<B: BridgeControl>(
 
     // Initial carrier and WAN sync.
     let init_now = Instant::now();
-    for port in engine.config().ports.clone() {
+    for port in engine.wired_ports() {
         let up = transport.carrier_up(&port);
         let act = engine.set_carrier(&port, up, init_now, &mut bridge);
         drain_actions(act, &paths, transport.as_ref(), &mut reg);
@@ -495,7 +598,7 @@ fn run_loop<B: BridgeControl>(
         engine.config().wan_port.as_deref(),
         |p| transport.carrier_up(p),
     );
-    let wan_act = engine.set_wan_present(wan_up, init_now);
+    let wan_act = engine.set_wan_present(wan_up, init_now, &mut bridge);
     drain_actions(wan_act, &paths, transport.as_ref(), &mut reg);
 
     while !STOP_REQUESTED.load(Ordering::SeqCst) {
@@ -517,8 +620,8 @@ fn run_loop<B: BridgeControl>(
             }
         }
 
-        // Sync carrier state and dynamic WAN flag.
-        let ports = engine.config().ports.clone();
+        // Sync carrier state for wired ports and dynamic WAN flag.
+        let ports = engine.wired_ports();
         for port in &ports {
             let up = transport.carrier_up(port);
             let act = engine.set_carrier(port, up, now, &mut bridge);
@@ -532,7 +635,7 @@ fn run_loop<B: BridgeControl>(
             engine.config().wan_port.as_deref(),
             |p| transport.carrier_up(p),
         );
-        let wan_act = engine.set_wan_present(wan_now, now);
+        let wan_act = engine.set_wan_present(wan_now, now, &mut bridge);
         if !wan_act.is_empty() {
             drain_actions(wan_act, &paths, transport.as_ref(), &mut reg);
         }

@@ -27,7 +27,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: shellcheck test/safety/run.sh test/interop/run.sh test/serve/run.sh test/fabric/run.sh feed/sdk-build.sh deploy/feed/build-feed.sh site/scripts/build-frontend.sh feed/headwire-fabric/files/headwire-promote feed/headwire-fabric/files/headwire-demote feed/headwire-fabric/files/headwire-degrade
+      - run: shellcheck test/safety/run.sh test/interop/run.sh test/serve/run.sh test/fabric/run.sh test/wifi/run.sh test/bench/verify-dpp-4addr.sh feed/sdk-build.sh deploy/feed/build-feed.sh site/scripts/build-frontend.sh feed/headwire-fabric/files/headwire-promote feed/headwire-fabric/files/headwire-demote feed/headwire-fabric/files/headwire-degrade
 
   cross-device:
     name: Cross-compile device binaries (aarch64 musl)
@@ -44,12 +44,13 @@ jobs:
         run: |
           cargo build --profile release-device --target aarch64-unknown-linux-musl \
             -p headwire --bin headwire \
-            -p headwire-fabric --bin headwire-fabric
-          ls -lh target/aarch64-unknown-linux-musl/release-device/headwire target/aarch64-unknown-linux-musl/release-device/headwire-fabric
-          file target/aarch64-unknown-linux-musl/release-device/headwire target/aarch64-unknown-linux-musl/release-device/headwire-fabric
+            -p headwire-fabric --bin headwire-fabric \
+            -p headwire-wifi --bin headwire-wifi
+          ls -lh target/aarch64-unknown-linux-musl/release-device/headwire target/aarch64-unknown-linux-musl/release-device/headwire-fabric target/aarch64-unknown-linux-musl/release-device/headwire-wifi
+          file target/aarch64-unknown-linux-musl/release-device/headwire target/aarch64-unknown-linux-musl/release-device/headwire-fabric target/aarch64-unknown-linux-musl/release-device/headwire-wifi
 
   host-e2e:
-    name: Host E2E (ubusd + interop, serve, safety, fabric)
+    name: Host E2E (ubusd + interop, serve, safety, fabric, wifi)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -95,3 +96,5 @@ jobs:
         run: sh test/safety/run.sh
       - name: Run fabric test
         run: sh test/fabric/run.sh
+      - name: Run wifi backhaul test
+        run: sh test/wifi/run.sh

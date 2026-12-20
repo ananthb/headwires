@@ -1,0 +1,25 @@
+[package]
+name = "headwire-wifi"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+description = "Headwires wireless backhaul daemon (DPP, parent selection, hostapd/wpa_supplicant)"
+
+[lib]
+name = "headwire_wifi"
+path = "src/lib.rs"
+
+[[bin]]
+name = "headwire-wifi"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+headwire-proto = { path = "../../proto" }
+hex = "0.4"
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+tempfile = "3"

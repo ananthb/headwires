@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 
 use anyhow::{bail, Context, Result};
 use base64::Engine as _;
+use headwire_proto::dpp::DppRelayFrame;
 use serde::Serialize;
 use serde_json::{Map, Value};
 use tokio::net::TcpListener;
@@ -180,6 +181,8 @@ pub struct StatusSnapshot {
 
 /// Maximum recent `headwire.fabric` alerts retained in memory.
 const MAX_FABRIC_ALERTS: usize = 100;
+/// Maximum recent OTA DPP relay frames retained in memory (§5.11).
+const MAX_DPP_RELAY_EVENTS: usize = 100;
 
 /// One recent alert emitted by a WIRE's `headwire.fabric` daemon.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -187,6 +190,25 @@ pub struct FabricAlert {
     pub at: String,
     pub wire_id: String,
     pub message: String,
+}
+
+/// One recent OTA DPP relay frame received from a WIRE's `headwire.backhaul`
+/// daemon (§5.11).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DppRelayEvent {
+    pub at: String,
+    pub wire_id: String,
+    pub frame: DppRelayFrame,
+}
+
+/// Wireless backhaul status snapshot exposed by `GET /api/backhaul` and
+/// [`Controller::backhaul_status`].
+#[derive(Debug, Clone, Serialize)]
+pub struct BackhaulStatusSnapshot {
+    pub dpp_csign: String,
+    pub meshing: bool,
+    pub wires: BTreeMap<String, Value>,
+    pub dpp_relay_events: Vec<DppRelayEvent>,
 }
 
 /// Fabric status snapshot exposed by `GET /api/fabric` and
@@ -231,12 +253,14 @@ struct WireSession {
 }
 
 struct ControllerInner {
+    site_id: String,
     registry: Arc<registry::Registry>,
     intent: Arc<intent::Store>,
     device: Option<render::Device>,
     device_for: Option<DeviceLookup>,
     discovered_devices: StdMutex<HashMap<String, render::Device>>,
     alerts: StdMutex<VecDeque<FabricAlert>>,
+    dpp_relay_log: StdMutex<VecDeque<DppRelayEvent>>,
     disable_discovery: bool,
 
     sessions: StdMutex<SessionTables>,
@@ -281,6 +305,18 @@ impl ControllerInner {
             message,
         });
     }
+
+    fn push_dpp_relay(&self, wire_id: String, frame: DppRelayFrame) {
+        let mut log = self.dpp_relay_log.lock().unwrap();
+        while log.len() >= MAX_DPP_RELAY_EVENTS {
+            log.pop_front();
+        }
+        log.push_back(DppRelayEvent {
+            at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            wire_id,
+            frame,
+        });
+    }
 }
 
 /// The running HEAD: terminates WIRE Noise sessions, speaks ubus over each
@@ -322,12 +358,14 @@ impl Controller {
         );
 
         let inner = Arc::new(ControllerInner {
+            site_id: cfg.site_id.clone(),
             registry: Arc::clone(&reg),
             intent: Arc::clone(&store),
             device: cfg.device,
             device_for: cfg.device_for,
             discovered_devices: StdMutex::new(HashMap::new()),
             alerts: StdMutex::new(VecDeque::new()),
+            dpp_relay_log: StdMutex::new(VecDeque::new()),
             disable_discovery: cfg.disable_discovery,
             sessions: StdMutex::new(SessionTables::default()),
         });
@@ -1227,7 +1265,52 @@ impl Controller {
         }
 
         self.push_wires_blob_to_all(ver, blob.clone()).await;
+        if let Ok(macs) = self.registry.revoked_macs() {
+            if !macs.is_empty() {
+                self.push_deny_macs_to_all(macs).await;
+            }
+        }
         Ok((ver, blob))
+    }
+
+    async fn push_deny_macs_to_all(&self, macs: Vec<String>) {
+        let list: Vec<Arc<WireSession>> = {
+            let tables = self.inner.sessions.lock().unwrap();
+            tables.by_wire.values().cloned().collect()
+        };
+        if list.is_empty() {
+            return;
+        }
+        let macs_val = Arc::new(macs.into_iter().map(Value::String).collect::<Vec<Value>>());
+        let mut join_set = JoinSet::new();
+        for ws in list {
+            let mv = Arc::clone(&macs_val);
+            join_set.spawn(async move {
+                let Some(client) = wait_session_ready(&ws).await else {
+                    return;
+                };
+                let mut args = Map::new();
+                args.insert("macs".to_string(), Value::Array((*mv).clone()));
+                match tokio::time::timeout(
+                    std::time::Duration::from_secs(10),
+                    client.call("headwire.backhaul", "set_deny_macs", args),
+                )
+                .await
+                {
+                    Ok(Ok(_)) => {
+                        info!(wire_id = %ws.wire_id, "pushed backhaul deny_macs");
+                    }
+                    Ok(Err(err)) if is_ubus_missing(&err) => {}
+                    Ok(Err(err)) => {
+                        warn!(wire_id = %ws.wire_id, %err, "headwire.backhaul set_deny_macs failed");
+                    }
+                    Err(_) => {
+                        warn!(wire_id = %ws.wire_id, "headwire.backhaul set_deny_macs timed out");
+                    }
+                }
+            });
+        }
+        while join_set.join_next().await.is_some() {}
     }
 
     /// Invokes `headwire.fabric arm_port` on a connected WIRE (§5.11 strict
@@ -1319,6 +1402,103 @@ impl Controller {
             wires,
             alerts,
         })
+    }
+
+    /// Returns wireless backhaul status: the HEAD's DPP configurator public
+    /// key (`dpp_csign`), site-level meshing default, per-connected-WIRE
+    /// `headwire.backhaul status` replies, and recent OTA DPP relay frames (§5.4, §5.8, §5.11).
+    pub async fn backhaul_status(&self) -> Result<BackhaulStatusSnapshot> {
+        let dpp_csign = self.registry.dpp_csign_hex();
+        let meshing = match self.intent.current() {
+            Ok((it, _)) => it.site.meshing,
+            Err(err) if err.downcast_ref::<intent::NoGenerationsError>().is_some() => false,
+            Err(err) => return Err(err).context("intent current"),
+        };
+        let dpp_relay_events = self
+            .inner
+            .dpp_relay_log
+            .lock()
+            .unwrap()
+            .iter()
+            .cloned()
+            .collect();
+
+        let list: Vec<Arc<WireSession>> = {
+            let tables = self.inner.sessions.lock().unwrap();
+            tables.by_wire.values().cloned().collect()
+        };
+
+        let mut join_set = JoinSet::new();
+        for ws in list {
+            join_set.spawn(async move {
+                let Some(client) = wait_session_ready(&ws).await else {
+                    return None;
+                };
+                match tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    client.call("headwire.backhaul", "status", Map::new()),
+                )
+                .await
+                {
+                    Ok(Ok(reply)) => Some((ws.wire_id.clone(), Value::Object(reply))),
+                    Ok(Err(err)) if is_ubus_missing(&err) => None,
+                    Ok(Err(err)) => {
+                        warn!(wire_id = %ws.wire_id, %err, "headwire.backhaul status failed");
+                        None
+                    }
+                    Err(_) => {
+                        warn!(wire_id = %ws.wire_id, "headwire.backhaul status timed out");
+                        None
+                    }
+                }
+            });
+        }
+
+        let mut wires = BTreeMap::new();
+        while let Some(res) = join_set.join_next().await {
+            if let Ok(Some((wire_id, status))) = res {
+                wires.insert(wire_id, status);
+            }
+        }
+
+        Ok(BackhaulStatusSnapshot {
+            dpp_csign,
+            meshing,
+            wires,
+            dpp_relay_events,
+        })
+    }
+
+    /// Toggles wireless meshing at the site level (`wire_id = None`) or as a
+    /// per-WIRE override (`wire_id = Some(id)`), proposes a new intent
+    /// generation, and reconciles all connected WIREs (§5.8).
+    pub async fn set_meshing(&self, enabled: bool, wire_id: Option<&str>) -> Result<i64> {
+        let (mut it, _) = self
+            .intent
+            .current()
+            .context("no intent generation exists")?;
+        let comment = match wire_id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(id) => {
+                let w = it
+                    .wires
+                    .iter_mut()
+                    .find(|w| w.wire_id == id)
+                    .ok_or_else(|| anyhow::anyhow!("wire {id} is not in current intent"))?;
+                w.meshing = Some(enabled);
+                format!("meshing {id} = {enabled}")
+            }
+            None => {
+                it.site.meshing = enabled;
+                format!("site meshing = {enabled}")
+            }
+        };
+
+        let gen = self
+            .intent
+            .propose(&it, "local-ui", &comment)
+            .context("propose meshing intent")?;
+        self.reconcile_all().await;
+        Ok(gen)
     }
 }
 
@@ -1428,7 +1608,7 @@ async fn run_session(
 
     let _ = ready_tx.send(SessionReady::Ready(Arc::clone(&client)));
 
-    let fabric_sub_task =
+    let sub_tasks =
         sync_fabric_on_connect(Arc::clone(&inner), ws.wire_id.clone(), Arc::clone(&client)).await;
 
     if let Err(err) = reconcile(&inner, &ws, &client).await {
@@ -1436,14 +1616,115 @@ async fn run_session(
     }
 
     ws.session.wait_closed().await;
-    if let Some(task) = fabric_sub_task {
+    for task in sub_tasks {
         task.abort();
     }
     client.close();
     cleanup_session(&inner, &ws);
 }
 
+async fn deliver_dpp_connector(
+    inner: &ControllerInner,
+    wire_id: &str,
+    client: &ubus::Client,
+    dpp_pub_hex: &str,
+) {
+    let dpp_pub = dpp_pub_hex.trim();
+    if dpp_pub.is_empty() {
+        return;
+    }
+    let connector = match inner.registry.sign_dpp_connector(dpp_pub) {
+        Ok(c) => c,
+        Err(err) => {
+            warn!(wire_id = %wire_id, %err, "failed to sign DPP connector");
+            return;
+        }
+    };
+    let mut args = Map::new();
+    args.insert("connector".to_string(), Value::String(connector));
+    args.insert(
+        "csign".to_string(),
+        Value::String(inner.registry.dpp_csign_hex()),
+    );
+    args.insert("site_id".to_string(), Value::String(inner.site_id.clone()));
+
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        client.call("headwire.device", "install_dpp", args),
+    )
+    .await
+    {
+        Ok(Ok(_)) => {
+            info!(wire_id = %wire_id, "installed DPP connector on wire");
+        }
+        Ok(Err(err)) if is_ubus_missing(&err) => return,
+        Ok(Err(err)) => {
+            warn!(wire_id = %wire_id, %err, "headwire.device install_dpp failed");
+            return;
+        }
+        Err(_) => {
+            warn!(wire_id = %wire_id, "headwire.device install_dpp timed out");
+            return;
+        }
+    }
+
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        client.call("headwire.backhaul", "reload", Map::new()),
+    )
+    .await
+    {
+        Ok(Ok(_)) => {
+            info!(wire_id = %wire_id, "reloaded headwire.backhaul after DPP install");
+        }
+        Ok(Err(err)) if is_ubus_missing(&err) => {}
+        Ok(Err(err)) => {
+            warn!(wire_id = %wire_id, %err, "headwire.backhaul reload failed");
+        }
+        Err(_) => {
+            warn!(wire_id = %wire_id, "headwire.backhaul reload timed out");
+        }
+    }
+}
+
 async fn sync_fabric_on_connect(
+    inner: Arc<ControllerInner>,
+    wire_id: String,
+    client: Arc<ubus::Client>,
+) -> Vec<JoinHandle<()>> {
+    let mut handles = Vec::new();
+
+    let has_fabric = client
+        .lookup("headwire.fabric")
+        .await
+        .is_ok_and(|objs| !objs.is_empty());
+    let has_backhaul = client
+        .lookup("headwire.backhaul")
+        .await
+        .is_ok_and(|objs| !objs.is_empty());
+
+    // 0. When fabric or backhaul is present, fetch device info on connect so
+    // DPP connector delivery happens even before any intent generation exists.
+    if (has_fabric || has_backhaul) && inner.static_device_for_wire(&wire_id).is_none() {
+        let _ = fetch_device_and_deliver_dpp(&inner, &wire_id, &client, false).await;
+    }
+
+    if has_fabric {
+        if let Some(h) =
+            subscribe_fabric(Arc::clone(&inner), wire_id.clone(), Arc::clone(&client)).await
+        {
+            handles.push(h);
+        }
+    }
+    if has_backhaul {
+        if let Some(h) = subscribe_backhaul(inner, wire_id, client).await {
+            handles.push(h);
+        }
+    }
+    handles
+}
+
+async fn subscribe_fabric(
     inner: Arc<ControllerInner>,
     wire_id: String,
     client: Arc<ubus::Client>,
@@ -1553,6 +1834,54 @@ async fn sync_fabric_on_connect(
     Some(handle)
 }
 
+async fn subscribe_backhaul(
+    inner: Arc<ControllerInner>,
+    wire_id: String,
+    client: Arc<ubus::Client>,
+) -> Option<JoinHandle<()>> {
+    let mut rx = match tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        client.subscribe("headwire.backhaul"),
+    )
+    .await
+    {
+        Ok(Ok(rx)) => rx,
+        Ok(Err(err)) if is_ubus_missing(&err) => return None,
+        Ok(Err(err)) => {
+            warn!(wire_id = %wire_id, %err, "subscribe headwire.backhaul failed");
+            return None;
+        }
+        Err(_) => {
+            warn!(wire_id = %wire_id, "subscribe headwire.backhaul timed out");
+            return None;
+        }
+    };
+
+    let handle = tokio::spawn(async move {
+        while let Some(note) = rx.recv().await {
+            if note.method == "dpp_relay_rx" {
+                match serde_json::from_value::<DppRelayFrame>(Value::Object(note.data.clone())) {
+                    Ok(frame) => {
+                        info!(
+                            wire_id = %wire_id,
+                            enrollee_mac = %frame.enrollee_mac,
+                            freq_mhz = frame.freq_mhz,
+                            frame_type = frame.frame_type,
+                            bootstrap_method = %frame.bootstrap_method,
+                            "received OTA DPP relay frame"
+                        );
+                        inner.push_dpp_relay(wire_id.clone(), frame);
+                    }
+                    Err(err) => {
+                        warn!(wire_id = %wire_id, %err, "malformed dpp_relay_rx payload");
+                    }
+                }
+            }
+        }
+    });
+    Some(handle)
+}
+
 fn ingest_pending_peer(registry: &registry::Registry, reported_by: &str, obj: &Map<String, Value>) {
     let Some(pubkey_hex) = obj.get("pubkey").and_then(Value::as_str) else {
         warn!(wire_id = %reported_by, "pending_wire payload missing pubkey");
@@ -1619,7 +1948,15 @@ async fn discover_device(
     if let Some(dev) = inner.cached_device_for_wire(wire_id) {
         return Ok(dev);
     }
+    fetch_device_and_deliver_dpp(inner, wire_id, client, true).await
+}
 
+async fn fetch_device_and_deliver_dpp(
+    inner: &ControllerInner,
+    wire_id: &str,
+    client: &ubus::Client,
+    cache_empty: bool,
+) -> Result<render::Device> {
     let reply = tokio::time::timeout(
         std::time::Duration::from_secs(10),
         client.call("headwire.device", "info", Map::new()),
@@ -1628,13 +1965,25 @@ async fn discover_device(
     .context("headwire.device.info timed out")?
     .context("headwire.device info")?;
 
+    if let Some(dpp_pub) = reply
+        .get("dpp_netaccesskey_pub")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+    {
+        deliver_dpp_connector(inner, wire_id, client, &dpp_pub).await;
+    }
+
+    let has_hw =
+        reply.contains_key("board") || reply.contains_key("ports") || reply.contains_key("radios");
     let dev: render::Device =
         serde_json::from_value(Value::Object(reply)).context("decode headwire.device info")?;
-    inner
-        .discovered_devices
-        .lock()
-        .unwrap()
-        .insert(wire_id.to_string(), dev.clone());
+    if cache_empty || has_hw {
+        inner
+            .discovered_devices
+            .lock()
+            .unwrap()
+            .insert(wire_id.to_string(), dev.clone());
+    }
     Ok(dev)
 }
 
@@ -2340,6 +2689,187 @@ pub(crate) mod tests {
                             send_note(&self, &mut note_seq, &method, &data);
                         } else {
                             queued_notes.push_back((method, data));
+                        }
+                    }
+                }
+            }
+        }
+
+        pub(crate) async fn serve_mock_ubus_with_backhaul<F>(
+            mut self,
+            mut notify_rx: mpsc::Receiver<(String, String, Map<String, Value>)>,
+            mut handler: F,
+        ) where
+            F: FnMut(&str, &str, Option<&Map<String, Value>>) -> (Option<Map<String, Value>>, bool),
+        {
+            const UBUS_MSG_HELLO: u8 = 0;
+            const UBUS_MSG_STATUS: u8 = 1;
+            const UBUS_MSG_DATA: u8 = 2;
+            const UBUS_MSG_LOOKUP: u8 = 4;
+            const UBUS_MSG_INVOKE: u8 = 5;
+            const UBUS_MSG_ADD_OBJECT: u8 = 6;
+            const UBUS_MSG_SUBSCRIBE: u8 = 8;
+
+            const ATTR_STATUS: u8 = 1;
+            const ATTR_OBJ_PATH: u8 = 2;
+            const ATTR_OBJ_ID: u8 = 3;
+            const ATTR_METHOD: u8 = 4;
+            const ATTR_TARGET: u8 = headwire_proto::ubus::UBUS_ATTR_TARGET;
+            const ATTR_DATA: u8 = 7;
+
+            const SAFETY_OBJ_ID: u32 = 0x1234_5678;
+            const DEVICE_OBJ_ID: u32 = 0x1234_5679;
+            const TAILSCALE_OBJ_ID: u32 = 0x1234_567a;
+            const FABRIC_OBJ_ID: u32 = 0x1234_567b;
+            const BACKHAUL_OBJ_ID: u32 = 0x1234_567c;
+
+            self.write_ubus_msg(UBUS_MSG_HELLO, 0, 1, &[]);
+
+            let mut next_sub_id: u32 = 0x2000_0001;
+            let mut subs: HashMap<u32, u32> = HashMap::new(); // target_obj_id -> sub_obj_id
+            let mut queued_notes: VecDeque<(String, String, Map<String, Value>)> = VecDeque::new();
+            let mut note_seq: u16 = 1;
+
+            let send_note = |mw: &Self,
+                             seq: &mut u16,
+                             target: u32,
+                             sub_id: u32,
+                             method: &str,
+                             data: &Map<String, Value>| {
+                if let Ok(enc) = ubus::encode_msg(data) {
+                    let mut inv = Vec::new();
+                    put_plain_attr_u32(&mut inv, ATTR_OBJ_ID, sub_id);
+                    put_plain_attr_string(&mut inv, ATTR_METHOD, method);
+                    put_plain_attr(&mut inv, ATTR_DATA, &enc);
+                    let s = *seq;
+                    *seq = seq.wrapping_add(1);
+                    mw.write_ubus_msg(UBUS_MSG_INVOKE, s, target, &inv);
+                }
+            };
+
+            let target_id_for = |obj: &str| match obj {
+                "headwire.backhaul" => BACKHAUL_OBJ_ID,
+                _ => FABRIC_OBJ_ID,
+            };
+
+            loop {
+                tokio::select! {
+                    biased;
+                    msg = self.read_ubus_msg() => {
+                        let Ok((typ, seq, _peer, body)) = msg else {
+                            break;
+                        };
+                        let attrs = parse_plain_attrs(&body);
+                        match typ {
+                            UBUS_MSG_LOOKUP => {
+                                let path = attrs
+                                    .get(&ATTR_OBJ_PATH)
+                                    .and_then(|raw| raw.strip_suffix(&[0]))
+                                    .map(|b| String::from_utf8_lossy(b).into_owned())
+                                    .unwrap_or_default();
+                                for (name, id) in [
+                                    ("headwire.safety", SAFETY_OBJ_ID),
+                                    ("headwire.device", DEVICE_OBJ_ID),
+                                    ("headwire.tailscale", TAILSCALE_OBJ_ID),
+                                    ("headwire.fabric", FABRIC_OBJ_ID),
+                                    ("headwire.backhaul", BACKHAUL_OBJ_ID),
+                                ] {
+                                    if path.is_empty() || path == name {
+                                        let mut data = Vec::new();
+                                        put_plain_attr_string(&mut data, ATTR_OBJ_PATH, name);
+                                        put_plain_attr_u32(&mut data, ATTR_OBJ_ID, id);
+                                        self.write_ubus_msg(UBUS_MSG_DATA, seq, 0, &data);
+                                    }
+                                }
+                                let mut st = Vec::new();
+                                put_plain_attr_u32(&mut st, ATTR_STATUS, 0);
+                                self.write_ubus_msg(UBUS_MSG_STATUS, seq, 0, &st);
+                            }
+                            UBUS_MSG_ADD_OBJECT => {
+                                let sub_id = next_sub_id;
+                                next_sub_id += 1;
+                                let mut data = Vec::new();
+                                put_plain_attr_u32(&mut data, ATTR_OBJ_ID, sub_id);
+                                self.write_ubus_msg(UBUS_MSG_DATA, seq, 0, &data);
+                                let mut st = Vec::new();
+                                put_plain_attr_u32(&mut st, ATTR_STATUS, 0);
+                                self.write_ubus_msg(UBUS_MSG_STATUS, seq, 0, &st);
+                            }
+                            UBUS_MSG_SUBSCRIBE => {
+                                let sub_id = attrs
+                                    .get(&ATTR_OBJ_ID)
+                                    .filter(|raw| raw.len() >= 4)
+                                    .map(|raw| u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]))
+                                    .unwrap_or(0);
+                                let target_id = attrs
+                                    .get(&ATTR_TARGET)
+                                    .filter(|raw| raw.len() >= 4)
+                                    .map(|raw| u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]))
+                                    .unwrap_or(FABRIC_OBJ_ID);
+                                if sub_id != 0 {
+                                    subs.insert(target_id, sub_id);
+                                }
+                                let mut st = Vec::new();
+                                put_plain_attr_u32(&mut st, ATTR_STATUS, 0);
+                                self.write_ubus_msg(UBUS_MSG_STATUS, seq, 0, &st);
+
+                                let pending = std::mem::take(&mut queued_notes);
+                                for (obj, method, data) in pending {
+                                    let tid = target_id_for(&obj);
+                                    if let Some(&sid) = subs.get(&tid) {
+                                        send_note(&self, &mut note_seq, tid, sid, &method, &data);
+                                    } else {
+                                        queued_notes.push_back((obj, method, data));
+                                    }
+                                }
+                            }
+                            UBUS_MSG_INVOKE => {
+                                let obj_id = attrs
+                                    .get(&ATTR_OBJ_ID)
+                                    .filter(|raw| raw.len() >= 4)
+                                    .map(|raw| u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]))
+                                    .unwrap_or(SAFETY_OBJ_ID);
+                                let obj_name = match obj_id {
+                                    DEVICE_OBJ_ID => "headwire.device",
+                                    TAILSCALE_OBJ_ID => "headwire.tailscale",
+                                    FABRIC_OBJ_ID => "headwire.fabric",
+                                    BACKHAUL_OBJ_ID => "headwire.backhaul",
+                                    _ => "headwire.safety",
+                                };
+                                let method = attrs
+                                    .get(&ATTR_METHOD)
+                                    .and_then(|raw| raw.strip_suffix(&[0]))
+                                    .map(|b| String::from_utf8_lossy(b).into_owned())
+                                    .unwrap_or_default();
+                                let args = attrs
+                                    .get(&ATTR_DATA)
+                                    .and_then(|raw| ubus::decode_msg(raw).ok());
+
+                                let (reply, drop_conn) = handler(obj_name, &method, args.as_ref());
+                                if drop_conn {
+                                    self.close();
+                                    return;
+                                }
+                                if let Some(reply_map) = reply {
+                                    if let Ok(enc) = ubus::encode_msg(&reply_map) {
+                                        let mut resp = Vec::new();
+                                        put_plain_attr(&mut resp, ATTR_DATA, &enc);
+                                        self.write_ubus_msg(UBUS_MSG_DATA, seq, obj_id, &resp);
+                                    }
+                                }
+                                let mut st = Vec::new();
+                                put_plain_attr_u32(&mut st, ATTR_STATUS, 0);
+                                self.write_ubus_msg(UBUS_MSG_STATUS, seq, obj_id, &st);
+                            }
+                            _ => {}
+                        }
+                    }
+                    Some((obj, method, data)) = notify_rx.recv() => {
+                        let tid = target_id_for(&obj);
+                        if let Some(&sid) = subs.get(&tid) {
+                            send_note(&self, &mut note_seq, tid, sid, &method, &data);
+                        } else {
+                            queued_notes.push_back((obj, method, data));
                         }
                     }
                 }

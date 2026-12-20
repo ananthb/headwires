@@ -10,9 +10,9 @@
 #                    Outputs land in <OUT_DIR>/<arch>/{packages.adb,*.apk,key.pub}
 #   CACHE_DIR        Directory to cache downloaded SDK tarballs
 #                    (default: <repo>/.cache/sdk)
-#   HW_RUST_BIN_DIR  Optional directory containing prebuilt `headwire` and
-#                    `headwire-fabric` binaries. If unset, cargo cross-compiles
-#                    both with rust-lld.
+#   HW_RUST_BIN_DIR  Optional directory containing prebuilt `headwire`,
+#                    `headwire-fabric`, and `headwire-wifi` binaries. If unset,
+#                    cargo cross-compiles all three with rust-lld.
 #   HEAD_BIN         Optional path to prebuilt `head` binary.
 #                    If unset, cargo cross-compiles head using the OpenWrt
 #                    SDK's musl GCC toolchain for bundled C deps (rusqlite).
@@ -80,7 +80,7 @@ mkdir -p "${CACHE_DIR}" "${OUT_DIR}/${ARCH}"
 resolve_rust_bin_dir() {
   local bin
   if [[ -n "${HW_RUST_BIN_DIR:-}" ]]; then
-    for bin in headwire headwire-fabric; do
+    for bin in headwire headwire-fabric headwire-wifi; do
       if [[ ! -x "${HW_RUST_BIN_DIR}/${bin}" ]]; then
         echo "error: prebuilt binary not found or not executable: ${HW_RUST_BIN_DIR}/${bin}" >&2
         exit 1
@@ -94,7 +94,7 @@ resolve_rust_bin_dir() {
   local target_dir="${CARGO_TARGET_DIR:-${REPO_ROOT}/target}"
   local bin_dir="${target_dir}/${RUST_TARGET}/release-device"
 
-  echo "==> Cross-compiling headwire and headwire-fabric for ${RUST_TARGET} (profile: release-device)" >&2
+  echo "==> Cross-compiling headwire, headwire-fabric, and headwire-wifi for ${RUST_TARGET} (profile: release-device)" >&2
   local linker_var
   linker_var="CARGO_TARGET_$(printf '%s' "${RUST_TARGET}" | tr '[:lower:]-' '[:upper:]_')_LINKER"
   env "${linker_var}=rust-lld" \
@@ -105,9 +105,11 @@ resolve_rust_bin_dir() {
       -p headwire \
       --bin headwire \
       -p headwire-fabric \
-      --bin headwire-fabric >&2
+      --bin headwire-fabric \
+      -p headwire-wifi \
+      --bin headwire-wifi >&2
 
-  for bin in headwire headwire-fabric; do
+  for bin in headwire headwire-fabric headwire-wifi; do
     if [[ ! -x "${bin_dir}/${bin}" ]]; then
       echo "error: expected compiled binary at ${bin_dir}/${bin}" >&2
       exit 1
