@@ -24,6 +24,8 @@ use crate::intent::NoGenerationsError;
 use crate::upgrade::UpgradeRequest;
 
 const INDEX_HTML: &str = include_str!("index.html");
+const STYLE_CSS: &str = include_str!("style.css");
+const APP_JS: &str = include_str!("app.js");
 
 fn default_true() -> bool {
     true
@@ -226,12 +228,28 @@ struct ClusterRemoveMemberRequest {
     by: Option<String>,
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct IntentHistoryQuery {
+    limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+struct IntentRollbackRequest {
+    generation: i64,
+    #[serde(default)]
+    by: Option<String>,
+}
+
 /// Builds the axum [`Router`] for the local HEAD HTTP UI/API.
 pub fn router(ctrl: Arc<Controller>) -> Router {
     Router::new()
         .route("/", get(index))
+        .route("/style.css", get(style_css))
+        .route("/app.js", get(app_js))
         .route("/api/status", get(status))
         .route("/api/setup", post(setup))
+        .route("/api/intent/history", get(intent_history))
+        .route("/api/intent/rollback", post(intent_rollback))
         .route("/api/wifi/scan", get(wifi_scan))
         .route("/api/wifi/join", post(wifi_join))
         .route("/api/wifi/captive-portal", post(wifi_captive_portal))
@@ -300,6 +318,23 @@ pub async fn serve(
 
 async fn index() -> Html<&'static str> {
     Html(INDEX_HTML)
+}
+
+async fn style_css() -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
+        STYLE_CSS,
+    )
+}
+
+async fn app_js() -> impl IntoResponse {
+    (
+        [(
+            header::CONTENT_TYPE,
+            "application/javascript; charset=utf-8",
+        )],
+        APP_JS,
+    )
 }
 
 async fn status(State(ctrl): State<Arc<Controller>>) -> Result<impl IntoResponse, ApiError> {
@@ -720,6 +755,51 @@ async fn cluster_step_down(
         .await
         .map_err(|e| ApiError::from_anyhow(e, StatusCode::BAD_REQUEST))?;
     Ok(Json(json!({ "status": "ok" })))
+}
+
+async fn intent_history(
+    State(ctrl): State<Arc<Controller>>,
+    Query(q): Query<IntentHistoryQuery>,
+) -> Result<impl IntoResponse, ApiError> {
+    let limit = q.limit.unwrap_or(20).clamp(1, 100);
+    let generations = ctrl
+        .intent_history(limit)
+        .map_err(|e| ApiError::from_anyhow(e, StatusCode::INTERNAL_SERVER_ERROR))?;
+    let current_generation = match ctrl.intent.current() {
+        Ok((_, gen)) => Some(gen),
+        Err(err) if err.chain().any(|e| e.is::<NoGenerationsError>()) => None,
+        Err(err) => {
+            return Err(ApiError::from_anyhow(
+                err,
+                StatusCode::INTERNAL_SERVER_ERROR,
+            ))
+        }
+    };
+    Ok(Json(json!({
+        "current_generation": current_generation,
+        "generations": generations,
+    })))
+}
+
+async fn intent_rollback(
+    State(ctrl): State<Arc<Controller>>,
+    Json(req): Json<IntentRollbackRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let by = req
+        .by
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("local-ui");
+    let new_gen = ctrl
+        .rollback_intent(req.generation, by)
+        .await
+        .map_err(|e| ApiError::from_anyhow(e, StatusCode::BAD_REQUEST))?;
+    Ok(Json(json!({
+        "generation": new_gen,
+        "rolled_back_to": req.generation,
+        "status": "ok",
+    })))
 }
 
 #[cfg(test)]
@@ -2665,5 +2745,173 @@ mod tests {
         assert_eq!(no_quorum.status(), StatusCode::SERVICE_UNAVAILABLE);
 
         stop_node(n1).await;
+    }
+
+    #[tokio::test]
+    async fn http_intent_history_and_rollback() {
+        let dir = TempDir::new().unwrap();
+        let ctrl = Arc::new(
+            Controller::open(Config {
+                state_dir: dir.path().to_path_buf(),
+                site_id: "history-test".to_string(),
+                device: None,
+                device_for: None,
+                disable_discovery: true,
+                cluster: None,
+            })
+            .await
+            .unwrap(),
+        );
+
+        let (base, shutdown_tx, server) = spawn_http(Arc::clone(&ctrl)).await;
+        let client = reqwest::Client::new();
+
+        // Before setup: empty history and null current_generation.
+        let empty_resp = client
+            .get(format!("{base}/api/intent/history"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(empty_resp.status(), StatusCode::OK);
+        let empty_body: Value = empty_resp.json().await.unwrap();
+        assert!(empty_body["current_generation"].is_null());
+        assert_eq!(empty_body["generations"], json!([]));
+
+        // Propose initial intent and apply two HTTP updates.
+        let it = Intent {
+            site: Site {
+                site_id: "history-test".to_string(),
+                name: "Initial Site".to_string(),
+                domain: "lan".to_string(),
+                country: "US".to_string(),
+                mgmt_vlan: 99,
+                ..Default::default()
+            },
+            wires: vec![Wire {
+                wire_id: "a1b2c3d4e5f6".to_string(),
+                pubkey: "k1".to_string(),
+                name: "gw-1".to_string(),
+                wan_port: "eth1".to_string(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let gen1 = ctrl.intent.propose(&it, "tester", "initial setup").unwrap();
+
+        let join_resp = client
+            .post(format!("{base}/api/wifi/join"))
+            .json(&json!({
+                "device": "5g",
+                "ssid": "CafeNet",
+                "security": "psk2",
+                "passphrase": "cafe-passphrase-123",
+                "untrusted": true,
+                "captive_portal": false
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(join_resp.status(), StatusCode::OK);
+        let gen2 = join_resp.json::<Value>().await.unwrap()["generation"]
+            .as_i64()
+            .unwrap();
+        assert!(gen2 > gen1);
+
+        let cp_resp = client
+            .post(format!("{base}/api/wifi/captive-portal"))
+            .json(&json!({ "enabled": true }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(cp_resp.status(), StatusCode::OK);
+        let gen3 = cp_resp.json::<Value>().await.unwrap()["generation"]
+            .as_i64()
+            .unwrap();
+        assert!(gen3 > gen2);
+
+        // History lists all 3 generations newest-first.
+        let hist_resp = client
+            .get(format!("{base}/api/intent/history"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(hist_resp.status(), StatusCode::OK);
+        let hist: Value = hist_resp.json().await.unwrap();
+        assert_eq!(hist["current_generation"], gen3);
+        let gens = hist["generations"].as_array().unwrap();
+        assert_eq!(gens.len(), 3);
+        assert_eq!(gens[0]["generation"], gen3);
+        assert_eq!(gens[1]["generation"], gen2);
+        assert_eq!(gens[2]["generation"], gen1);
+        assert_eq!(gens[2]["note"], "initial setup");
+        assert!(!gens[0]["created_at"].as_str().unwrap().is_empty());
+
+        // ?limit=2 restricts result count, and ?limit=0 clamps to 1.
+        let limited: Value = client
+            .get(format!("{base}/api/intent/history?limit=2"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(limited["generations"].as_array().unwrap().len(), 2);
+
+        let clamped_min: Value = client
+            .get(format!("{base}/api/intent/history?limit=0"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(clamped_min["generations"].as_array().unwrap().len(), 1);
+
+        // Rollback to gen1 bumps current generation to gen4 and restores gen1's state.
+        let rb_resp = client
+            .post(format!("{base}/api/intent/rollback"))
+            .json(&json!({ "generation": gen1 }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(rb_resp.status(), StatusCode::OK);
+        let rb_body: Value = rb_resp.json().await.unwrap();
+        let gen4 = rb_body["generation"].as_i64().unwrap();
+        assert!(gen4 > gen3);
+        assert_eq!(rb_body["rolled_back_to"], gen1);
+        assert_eq!(rb_body["status"], "ok");
+
+        let (cur_intent, cur_gen) = ctrl.intent.current().unwrap();
+        assert_eq!(cur_gen, gen4);
+        assert!(cur_intent.wires[0].uplinks.is_empty());
+
+        let post_hist: Value = client
+            .get(format!("{base}/api/intent/history"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(post_hist["current_generation"], gen4);
+        let post_gens = post_hist["generations"].as_array().unwrap();
+        assert_eq!(post_gens.len(), 4);
+        assert_eq!(post_gens[0]["generation"], gen4);
+        assert_eq!(
+            post_gens[0]["note"],
+            format!("rollback to generation {gen1}")
+        );
+
+        // Rolling back to a nonexistent generation returns 400 Bad Request.
+        let bad_rb = client
+            .post(format!("{base}/api/intent/rollback"))
+            .json(&json!({ "generation": 9999 }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_rb.status(), StatusCode::BAD_REQUEST);
+
+        let _ = shutdown_tx.send(true);
+        server.await.unwrap();
     }
 }

@@ -50,7 +50,9 @@ headwires/
     headwire-fabric/        Rust + sh — on-device fabric daemon (`headwire.fabric`): quarantine-before-bridging, `0x8899` announcements & Noise_XX link auth, `wires.signed` gossip, multi-WIRE root election, uplink claim protocol, hot-standby `bh-sta` & per-STA 4-addr netdev lifecycle, promote/demote/degrade hooks
     headwire-wifi/          Rust — on-device wireless backhaul daemon (`headwire.backhaul`): `hostapd`/`wpa_supplicant` runtime glue (`bh-ap`, hot-standby `bh-sta`), 68-byte beacon vendor IE, deterministic loop-free parent selection, `deny_mac_file`, OTA DPP relay
     headwire-base/          meta-package, uci-defaults, sysupgrade.conf
-  head/                     Rust — the controller
+  head/                     Rust + Elm — the controller and embedded local web UI
+    frontend/               Elm 0.19.2 SPA (`src/Main.elm`, compiled via `scripts/build-frontend.sh` into `src/http/app.js`)
+    scripts/                `build-frontend.sh` (compiles the embedded Elm web app)
     src/bin/                `head` CLI/daemon and `interop` test binary
     src/{asu,controller,discovery,gateway,hcl,http,intent,raft,registry,render,rf,telemetry,ubus,upgrade}
   site/                     Elm + static assets — project site and documentation
@@ -99,7 +101,8 @@ ever; that is upstream ASU's job.
 | Full Phase 7 HEAD clustering E2E suite | `nix develop --command sh test/cluster/run.sh` |
 | Zero-touch auto-HA clustering E2E suite | `nix develop --command sh test/auto-ha/run.sh` |
 | OpenWrt `.apk` packaging | `nix run .#sdk -- feed/sdk-build.sh` |
-| Shell lint | `shellcheck test/safety/run.sh test/interop/run.sh test/serve/run.sh test/fabric/run.sh test/wifi/run.sh test/rf/run.sh test/phase6/run.sh test/cluster/run.sh test/auto-ha/run.sh test/bench/verify-dpp-4addr.sh feed/sdk-build.sh deploy/feed/build-feed.sh site/scripts/build-frontend.sh feed/head/files/headwire-head.init feed/headwire/files/headwire-apply feed/headwire-fabric/files/headwire-promote feed/headwire-fabric/files/headwire-demote feed/headwire-fabric/files/headwire-degrade` |
+| HEAD embedded web app | `./head/scripts/build-frontend.sh` |
+| Shell lint | `shellcheck test/safety/run.sh test/interop/run.sh test/serve/run.sh test/fabric/run.sh test/wifi/run.sh test/rf/run.sh test/phase6/run.sh test/cluster/run.sh test/auto-ha/run.sh test/bench/verify-dpp-4addr.sh feed/sdk-build.sh deploy/feed/build-feed.sh site/scripts/build-frontend.sh head/scripts/build-frontend.sh feed/head/files/headwire-head.init feed/headwire/files/headwire-apply feed/headwire-fabric/files/headwire-promote feed/headwire-fabric/files/headwire-demote feed/headwire-fabric/files/headwire-degrade` |
 
 ## Hard invariants
 

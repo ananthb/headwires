@@ -187,6 +187,14 @@ pub struct StatusSnapshot {
     pub sites: Vec<SiteStatus>,
 }
 
+/// Summary of one intent store generation for the local HTTP API.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct IntentGenerationSummary {
+    pub generation: i64,
+    pub created_at: String,
+    pub note: String,
+}
+
 /// Maximum recent `headwire.fabric` alerts retained in memory.
 const MAX_FABRIC_ALERTS: usize = 100;
 /// Maximum recent OTA DPP relay frames retained in memory (§5.11).
@@ -724,6 +732,19 @@ impl Controller {
             self.reconcile_all().await;
         }
         Ok(gen)
+    }
+
+    /// Lists intent generations newest-first (up to `limit`).
+    pub fn intent_history(&self, limit: usize) -> Result<Vec<IntentGenerationSummary>> {
+        let rows = self.inner.intent.history(limit)?;
+        Ok(rows
+            .into_iter()
+            .map(|g| IntentGenerationSummary {
+                generation: g.gen,
+                created_at: g.created_at,
+                note: g.comment,
+            })
+            .collect())
     }
 
     /// Returns the sorted list of currently connected `wire_id`s.
