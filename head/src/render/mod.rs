@@ -58,6 +58,12 @@ pub struct Device {
     pub degraded: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memtotal_kb: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub firmware_version: Option<String>,
 }
 
 /// Manifest identifies a rendered set: which intent generation, for which

@@ -8,4 +8,6 @@ pub mod intent;
 pub mod registry;
 pub mod render;
 pub mod rf;
+pub mod telemetry;
 pub mod ubus;
+pub mod upgrade;

@@ -12,7 +12,7 @@ use serde::Serialize;
 use tokio::sync::watch;
 use tracing_subscriber::EnvFilter;
 
-use head::{asu, controller, gateway, hcl, intent, registry, render, rf};
+use head::{asu, controller, gateway, hcl, intent, registry, render, rf, telemetry, upgrade};
 
 #[derive(Parser)]
 #[command(name = "head", about = "Headwires controller")]
@@ -39,6 +39,10 @@ enum Commands {
     Hcl(HclArgs),
     /// Inspect or compute site-wide RF plans (§7.1)
     Rf(RfArgs),
+    /// Inspect persisted telemetry snapshots, alerts, and Prometheus metrics (§9)
+    Telemetry(TelemetryArgs),
+    /// Inspect persisted firmware upgrade runs or compute upgrade waves (§8)
+    Upgrade(UpgradeArgs),
 }
 
 #[derive(Args)]
@@ -260,6 +264,55 @@ enum RfAction {
     },
 }
 
+#[derive(Args)]
+struct TelemetryArgs {
+    /// Controller state directory
+    #[arg(long, global = true)]
+    state: Option<PathBuf>,
+    #[command(subcommand)]
+    action: TelemetryAction,
+}
+
+#[derive(Subcommand)]
+enum TelemetryAction {
+    /// Print persisted WIRE snapshots and alerts as JSON
+    Status {
+        /// Include acknowledged alerts
+        #[arg(long)]
+        all: bool,
+    },
+    /// Render persisted telemetry and active alerts in Prometheus 0.0.4 format
+    Metrics,
+}
+
+#[derive(Args)]
+struct UpgradeArgs {
+    /// Controller state directory
+    #[arg(long, global = true)]
+    state: Option<PathBuf>,
+    #[command(subcommand)]
+    action: UpgradeAction,
+}
+
+#[derive(Subcommand)]
+enum UpgradeAction {
+    /// Print persisted upgrade runs as JSON
+    Status {
+        /// Specific run_id to display
+        #[arg(long = "run-id")]
+        run_id: Option<String>,
+        /// Maximum runs to return when listing
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
+    /// Compute and verify depth-ordered upgrade waves offline
+    Plan {
+        /// Optional JSON file containing an array of WireNode objects
+        #[arg(long)]
+        nodes: Option<PathBuf>,
+    },
+}
+
 #[tokio::main]
 async fn main() {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
@@ -279,6 +332,8 @@ async fn main() {
         Commands::Build(args) => run_build(args).await,
         Commands::Hcl(args) => run_hcl(args).await,
         Commands::Rf(args) => run_rf(args),
+        Commands::Telemetry(args) => run_telemetry(args),
+        Commands::Upgrade(args) => run_upgrade(args),
     };
 
     if let Err(err) = res {
@@ -614,6 +669,93 @@ fn run_rf(args: RfArgs) -> Result<()> {
                 plan: new_plan,
                 changed,
                 telemetry_count: all_telemetry.len(),
+            })
+        }
+    }
+}
+
+fn run_telemetry(args: TelemetryArgs) -> Result<()> {
+    let state = args
+        .state
+        .ok_or_else(|| anyhow::anyhow!("--state is required"))?;
+    create_dir_0700(&state)?;
+    let store = telemetry::TelemetryStore::open(&state)?;
+
+    match args.action {
+        TelemetryAction::Status { all } => {
+            #[derive(Serialize)]
+            struct TelemetryStatusOut {
+                snapshots: Vec<telemetry::WireSnapshot>,
+                alerts: Vec<telemetry::Alert>,
+            }
+            write_json(&TelemetryStatusOut {
+                snapshots: store.snapshots()?,
+                alerts: store.alerts(all, 200)?,
+            })
+        }
+        TelemetryAction::Metrics => {
+            let snapshots = store.snapshots()?;
+            let alerts = store.alerts(false, 1000)?;
+            let body = telemetry::render_prometheus(&snapshots, &alerts);
+            io::stdout().write_all(body.as_bytes())?;
+            Ok(())
+        }
+    }
+}
+
+fn run_upgrade(args: UpgradeArgs) -> Result<()> {
+    let state = args
+        .state
+        .ok_or_else(|| anyhow::anyhow!("--state is required"))?;
+    create_dir_0700(&state)?;
+
+    match args.action {
+        UpgradeAction::Status { run_id, limit } => {
+            let store = upgrade::UpgradeStore::open(&state)?;
+            if let Some(id) = run_id {
+                match store.get_run(&id)? {
+                    Some(run) => write_json(&run),
+                    None => bail!("upgrade run {id} not found"),
+                }
+            } else {
+                #[derive(Serialize)]
+                struct UpgradeListOut {
+                    runs: Vec<upgrade::UpgradeRun>,
+                }
+                write_json(&UpgradeListOut {
+                    runs: store.list_runs(limit)?,
+                })
+            }
+        }
+        UpgradeAction::Plan { nodes } => {
+            let node_list: Vec<upgrade::WireNode> = match nodes {
+                Some(path) => read_json(&path)?,
+                None => {
+                    let tel = telemetry::TelemetryStore::open(&state)?;
+                    tel.snapshots()?
+                        .into_iter()
+                        .map(|s| upgrade::WireNode {
+                            wire_id: s.wire_id,
+                            is_root: s.parent_id.is_none() && s.hop_count.unwrap_or(0) == 0,
+                            parent_id: s.parent_id,
+                            hop_count: s.hop_count.unwrap_or(0),
+                            target: None,
+                            profile: None,
+                            current_version: s.firmware_version,
+                        })
+                        .collect()
+                }
+            };
+            let waves = upgrade::compute_waves(&node_list);
+            upgrade::verify_wave_order(&waves, &node_list)?;
+            #[derive(Serialize)]
+            struct UpgradePlanOut {
+                nodes: Vec<upgrade::WireNode>,
+                waves: Vec<upgrade::UpgradeWave>,
+            }
+            write_json(&UpgradePlanOut {
+                nodes: node_list,
+                waves,
             })
         }
     }

@@ -43,23 +43,24 @@ headwires/
   Cargo.toml                Rust workspace (`proto`, `head`, `feed/headwire`, `feed/headwire-fabric`, `feed/headwire-wifi`)
   doc/design.md             the spec, section-numbered; cite §N in commits
   flake.nix                 dev shells (`nix develop .#head` / `.#device`) and OpenWrt SDK (`nix run .#sdk`)
-  proto/                    Rust — shared `headwire-proto` crate (identity, Noise, P-384/ES384 DPP & beacon IE codec, signed peer lists, fabric framing, pure-Rust ubus wire codec/client/provider)
+  proto/                    Rust — shared `headwire-proto` crate (identity, Noise, P-384 Sigstore cosign, P-384/ES384 DPP & beacon IE codec, signed peer lists, fabric framing, pure-Rust ubus wire codec/client/provider)
   feed/                     OpenWrt package feed — the on-device half
     head/                   OpenWrt package for co-hosted HEAD controller on capable WIREs
-    headwire/               Rust + sh — unified daemon: commit-confirm watchdog (`headwire.safety`), `sysupgrade` verifier/trigger (`headwire.upgrade`), hardware discovery & DPP connector install (`headwire.device`), Tailscale status (`headwire.tailscale`), Wi-Fi scan (`headwire.wifi`), Noise transport & ubus relay
+    headwire/               Rust + sh — unified daemon: commit-confirm watchdog (`headwire.safety`), cosign-verified chunked `sysupgrade` verifier/trigger (`headwire.upgrade`), hardware discovery, DPP connector install & telemetry (`headwire.device`), Tailscale status (`headwire.tailscale`), Wi-Fi scan/survey (`headwire.wifi`), Noise transport & ubus relay
     headwire-fabric/        Rust + sh — on-device fabric daemon (`headwire.fabric`): quarantine-before-bridging, `0x8899` announcements & Noise_XX link auth, `wires.signed` gossip, multi-WIRE root election, uplink claim protocol, hot-standby `bh-sta` & per-STA 4-addr netdev lifecycle, promote/demote/degrade hooks
     headwire-wifi/          Rust — on-device wireless backhaul daemon (`headwire.backhaul`): `hostapd`/`wpa_supplicant` runtime glue (`bh-ap`, hot-standby `bh-sta`), 68-byte beacon vendor IE, deterministic loop-free parent selection, `deny_mac_file`, OTA DPP relay
     headwire-base/          meta-package, uci-defaults, sysupgrade.conf
   head/                     Rust — the controller
     src/bin/                `head` CLI/daemon and `interop` test binary
-    src/{asu,controller,discovery,gateway,hcl,http,intent,registry,render,rf,ubus}
+    src/{asu,controller,discovery,gateway,hcl,http,intent,registry,render,rf,telemetry,ubus,upgrade}
   site/                     Elm + static assets — project site and documentation
   test/
     bench/                  manual hardware bench drivers (`hw-bench`, `verify-dpp-4addr.sh`)
     fabric/                 full Phase 3 wired fabric E2E suite (`head serve` ↔ `headwire` ↔ two `headwire-fabric` daemons on `--sim-bus`)
     interop/                Noise + agent relay + ubus host integration suite
+    phase6/                 full Phase 6 cosign-verified depth-ordered upgrade & telemetry E2E suite (3-level chain `gw` → `mid` → `leaf`)
     rf/                     full Phase 5 RF planner, 802.11r/k/v roaming, and `usteer` E2E suite
-    safety/                 watchdog + bootcount + upgrade check + 90 s rollback host suite
+    safety/                 watchdog + bootcount + cosign upgrade check + 90 s rollback host suite
     serve/                  full Phase 2 E2E suite (`head serve` ↔ unified `headwire` ↔ `ubusd`)
     wifi/                   full Phase 4 wireless backhaul E2E suite (`head serve` ↔ three `headwire`/`headwire-fabric`/`headwire-wifi` stacks on `--sim-bus` + `--sim-air`)
     scenarios/              failure injection fixtures, see design §10
@@ -92,8 +93,9 @@ ever; that is upstream ASU's job.
 | Full Phase 3 fabric E2E suite | `nix develop --command sh test/fabric/run.sh` |
 | Full Phase 4 wifi backhaul E2E suite | `nix develop --command sh test/wifi/run.sh` |
 | Full Phase 5 RF & roaming E2E suite | `nix develop --command sh test/rf/run.sh` |
+| Full Phase 6 upgrades & telemetry E2E suite | `nix develop --command sh test/phase6/run.sh` |
 | OpenWrt `.apk` packaging | `nix run .#sdk -- feed/sdk-build.sh` |
-| Shell lint | `shellcheck test/safety/run.sh test/interop/run.sh test/serve/run.sh test/fabric/run.sh test/wifi/run.sh test/rf/run.sh test/bench/verify-dpp-4addr.sh feed/sdk-build.sh deploy/feed/build-feed.sh site/scripts/build-frontend.sh feed/headwire/files/headwire-apply feed/headwire-fabric/files/headwire-promote feed/headwire-fabric/files/headwire-demote feed/headwire-fabric/files/headwire-degrade` |
+| Shell lint | `shellcheck test/safety/run.sh test/interop/run.sh test/serve/run.sh test/fabric/run.sh test/wifi/run.sh test/rf/run.sh test/phase6/run.sh test/bench/verify-dpp-4addr.sh feed/sdk-build.sh deploy/feed/build-feed.sh site/scripts/build-frontend.sh feed/headwire/files/headwire-apply feed/headwire-fabric/files/headwire-promote feed/headwire-fabric/files/headwire-demote feed/headwire-fabric/files/headwire-degrade` |
 
 ## Hard invariants
 
@@ -248,12 +250,39 @@ assumption and leave it unmarked.
     `GET /api/rf` (redacting FT keys), `POST /api/rf/replan`, and CLI
     `head rf status` / `head rf plan`.
   Verified on host by `test/rf/run.sh`.
+- **Phase 6 (Upgrades & Telemetry — `proto/src/cosign.rs`, `head/src/upgrade/`, `head/src/telemetry/`):**
+  - `proto/src/cosign.rs` provides pure-Rust streaming P-384 Sigstore cosign
+    verification (Bundle v0.1–v0.3 `messageSignature` and legacy
+    `base64Signature`), pinning the `headwires.net` P-384 key with
+    `/etc/headwire/cosign.pub` override on WIREs.
+  - `headwire.upgrade` adds chunked 256 KiB Noise/ubus staging (`stage_begin`,
+    `stage_chunk`, `stage_finish`, `stage_abort`) verifying size, SHA-256,
+    cosign signature, `fwtool` `FWx0` metadata, and board compatibility before
+    atomically placing `/tmp/headwire-upgrade.bin` and its sidecar; `flash`
+    runs with `keep_config=true` so `keep.d-headwire` survives while HEAD
+    re-pushes `/etc/config/*` wholesale.
+  - `head/src/upgrade/` persists runs in SQLite WAL (`upgrades.db`), verifies
+    every image's P-384 cosign signature before touching any WIRE, executes
+    waves deepest-first (gateway last) with a continuous 60 s stability health
+    gate, and exposes `/api/upgrades`, `/api/upgrades/:run_id`,
+    `/api/upgrades/start`, `/api/upgrades/abort`, `head upgrade status`, and
+    `head upgrade plan`.
+  - `headwire.device telemetry` reports memory, OOM kills (naming processes),
+    RSTP topology changes, config manifest drift, watchdog rollbacks, and
+    firmware version; `head/src/telemetry/` polls every 60 s into SQLite WAL
+    (`telemetry.db`), evaluates §9 alerts (`wired_to_wireless`, `oom_kill`,
+    `low_memory` < 8 MiB, eligibility drop, `low_backhaul_phy_rate` < 150 Mbps,
+    `two_hop_cap`, `high_reparent_rate` ≥ 3 in 10 min, `rstp_topology_change`,
+    `config_drift`, `watchdog_rollback`), and exposes
+    `GET /api/telemetry[?collect=true]`, `GET /metrics` (Prometheus 0.0.4),
+    `GET /api/alerts`, `POST /api/alerts/ack`, `head telemetry status`, and
+    `head telemetry metrics`.
+  Verified on host by `test/phase6/run.sh`.
 - **Hardware:** OpenWrt 25.12.5 SDK `.apk` packaging (`feed/sdk-build.sh`)
   targets `mediatek/filogic` (packaging `headwire`, `headwire-fabric`,
   `headwire-wifi`, `headwire-base`, and co-hosted `head`); bench is three
   GL-MT3000 units with `test/bench/hw-bench` and `test/bench/verify-dpp-4addr.sh`.
-- **Not started:** `test/harness/`, fleet `upgrade/` orchestration, and
-  `raft/` clustering.
+- **Not started:** `test/harness/` and `raft/` clustering (§7.4).
 
 Phase 1 before Phase 2 was deliberate and still applies to everything next:
 every later phase pushes configs that can sever access to a device, and the

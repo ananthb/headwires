@@ -30,7 +30,7 @@ use crate::safety::{
     arm_stable, boot_sequence, bootcount_clear, store_init, Paths, SafetyState, SAFETY_METHODS,
 };
 use crate::tailscale::TAILSCALE_METHODS;
-use crate::upgrade::UPGRADE_METHODS;
+use crate::upgrade::{UpgradeStagingState, UPGRADE_METHODS};
 use crate::wifi::WIFI_METHODS;
 
 /// Retry interval when `ubusd` is temporarily unavailable.
@@ -263,6 +263,7 @@ fn main() -> ExitCode {
     }
 
     let mut state = SafetyState::new(paths, stable_deadline);
+    let mut staging = UpgradeStagingState::default();
     let mut reg: Option<RegisteredConn> = None;
     let mut reconnect_at: Option<Instant> = Some(Instant::now());
 
@@ -271,7 +272,26 @@ fn main() -> ExitCode {
 
         if let Some(dl) = state.confirm_deadline {
             if now >= dl {
-                state.confirm_expired();
+                let rec = state.confirm_expired();
+                if let Some(ref mut r) = reg {
+                    let mut payload = serde_json::Map::new();
+                    payload.insert(
+                        "count".to_string(),
+                        serde_json::Value::Number(rec.count.into()),
+                    );
+                    payload.insert(
+                        "reason".to_string(),
+                        serde_json::Value::String(
+                            rec.last_reason
+                                .unwrap_or_else(|| "confirm_timeout".to_string()),
+                        ),
+                    );
+                    if let Err(e) = r.conn.notify(r.safety_id, "rollback", &payload) {
+                        eprintln!("headwire: ubus rollback notify failed: {e}");
+                        reg = None;
+                        reconnect_at = Some(Instant::now() + UBUS_RECONNECT_INTERVAL);
+                    }
+                }
             }
         }
 
@@ -328,6 +348,7 @@ fn main() -> ExitCode {
                             upgrade::handle_invoke(
                                 &state.paths,
                                 state.confirm_pending(),
+                                &mut staging,
                                 &mut r.conn,
                                 &req,
                             )

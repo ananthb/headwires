@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 
-use super::store::{store_revert_bootstrap, store_revert_lastgood, Paths};
+use super::store::{rollback_record, store_revert_bootstrap, store_revert_lastgood, Paths};
 
 /// Above this boot count, revert to `lastgood` (design §6.4).
 pub const HW_BOOTCOUNT_LASTGOOD: u32 = 3;
@@ -148,6 +148,9 @@ pub fn boot_sequence(paths: &Paths) {
     if paths.pending.exists() {
         eprintln!("headwire: restarted with a confirm pending, rolling back");
         let _ = fs::remove_file(&paths.pending);
+        if let Err(e) = rollback_record(paths, "pending_crash") {
+            eprintln!("headwire: failed to record rollback: {e}");
+        }
         if store_revert_lastgood(paths).is_err() {
             eprintln!("headwire: lastgood reload failed during restart rollback");
         }
@@ -170,9 +173,15 @@ pub fn boot_sequence(paths: &Paths) {
 
     if count > HW_BOOTCOUNT_BOOTSTRAP {
         eprintln!("headwire: boot {count} exceeds {HW_BOOTCOUNT_BOOTSTRAP}, bootstrap-only config");
+        if let Err(e) = rollback_record(paths, "bootcount_bootstrap") {
+            eprintln!("headwire: failed to record rollback: {e}");
+        }
         let _ = store_revert_bootstrap(paths);
     } else if count > HW_BOOTCOUNT_LASTGOOD {
         eprintln!("headwire: boot {count} exceeds {HW_BOOTCOUNT_LASTGOOD}, reverting to lastgood");
+        if let Err(e) = rollback_record(paths, "bootcount_lastgood") {
+            eprintln!("headwire: failed to record rollback: {e}");
+        }
         let _ = store_revert_lastgood(paths);
     }
 }
@@ -235,6 +244,10 @@ mod tests {
         assert_eq!(bootcount_read(&paths), 1);
         assert!(!paths.pending.exists());
         assert_eq!(link_target(&paths.running).as_deref(), Some("gen/1"));
+        let rb = crate::safety::store::rollback_read(&paths);
+        assert_eq!(rb.count, 1);
+        assert_eq!(rb.last_reason.as_deref(), Some("pending_crash"));
+        assert!(rb.last_at_epoch_s.is_some());
     }
 
     #[test]
@@ -245,6 +258,9 @@ mod tests {
         boot_sequence(&paths);
         assert_eq!(bootcount_read(&paths), 4);
         assert_eq!(link_target(&paths.running).as_deref(), Some("gen/1"));
+        let rb1 = crate::safety::store::rollback_read(&paths);
+        assert_eq!(rb1.count, 1);
+        assert_eq!(rb1.last_reason.as_deref(), Some("bootcount_lastgood"));
 
         fs::remove_file(&paths.booted).unwrap();
         bootcount_write(&paths, 5).unwrap();
@@ -254,6 +270,9 @@ mod tests {
             link_target(&paths.running).as_deref(),
             Some("gen/1/bootstrap")
         );
+        let rb2 = crate::safety::store::rollback_read(&paths);
+        assert_eq!(rb2.count, 2);
+        assert_eq!(rb2.last_reason.as_deref(), Some("bootcount_bootstrap"));
     }
 
     #[test]

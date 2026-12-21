@@ -8,5 +8,5 @@
 pub mod cache;
 pub mod client;
 
-pub use cache::{cache_key, package_set_hash, Cache};
+pub use cache::{cache_key, package_set_hash, Cache, CachedImage};
 pub use client::{BuildError, BuildRequest, BuildResult, Client, Image};

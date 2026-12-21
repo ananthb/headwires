@@ -5,8 +5,8 @@
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use axum::extract::{Query, State};
-use axum::http::StatusCode;
+use axum::extract::{Path, Query, State};
+use axum::http::{header, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -18,9 +18,10 @@ use tracing::info;
 
 use crate::controller::{
     CellularUpdate, Controller, InitialSetupRequest, IntentAlreadyInitializedError,
-    NoConnectedWireError, TailscaleUpdate, WifiStaUpdate,
+    NoConnectedWireError, TailscaleUpdate, UpgradeAlreadyRunningError, WifiStaUpdate,
 };
 use crate::intent::NoGenerationsError;
+use crate::upgrade::UpgradeRequest;
 
 const INDEX_HTML: &str = include_str!("index.html");
 
@@ -34,10 +35,11 @@ impl ApiError {
     fn from_anyhow(err: anyhow::Error, default_status: StatusCode) -> Self {
         let status = if err.chain().any(|e| e.is::<NoConnectedWireError>()) {
             StatusCode::SERVICE_UNAVAILABLE
-        } else if err
-            .chain()
-            .any(|e| e.is::<NoGenerationsError>() || e.is::<IntentAlreadyInitializedError>())
-        {
+        } else if err.chain().any(|e| {
+            e.is::<NoGenerationsError>()
+                || e.is::<IntentAlreadyInitializedError>()
+                || e.is::<UpgradeAlreadyRunningError>()
+        }) {
             StatusCode::CONFLICT
         } else {
             default_status
@@ -164,6 +166,36 @@ struct RfReplanRequest {
     force: bool,
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct TelemetryQuery {
+    #[serde(default)]
+    collect: bool,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct AlertsQuery {
+    #[serde(default)]
+    all: bool,
+    limit: Option<usize>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct AckAlertRequest {
+    id: Option<i64>,
+    #[serde(default)]
+    all: bool,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct UpgradesQuery {
+    limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AbortUpgradeRequest {
+    run_id: String,
+}
+
 /// Builds the axum [`Router`] for the local HEAD HTTP UI/API.
 pub fn router(ctrl: Arc<Controller>) -> Router {
     Router::new()
@@ -186,6 +218,14 @@ pub fn router(ctrl: Arc<Controller>) -> Router {
         .route("/api/fabric/meshing", post(fabric_meshing))
         .route("/api/rf", get(rf_status))
         .route("/api/rf/replan", post(rf_replan))
+        .route("/api/telemetry", get(telemetry_status))
+        .route("/metrics", get(prometheus_metrics))
+        .route("/api/alerts", get(alerts_list))
+        .route("/api/alerts/ack", post(alerts_ack))
+        .route("/api/upgrades", get(upgrades_list))
+        .route("/api/upgrades/:run_id", get(upgrades_get))
+        .route("/api/upgrades/start", post(upgrades_start))
+        .route("/api/upgrades/abort", post(upgrades_abort))
         .with_state(ctrl)
 }
 
@@ -468,6 +508,119 @@ async fn rf_replan(
         .await
         .map_err(|e| ApiError::from_anyhow(e, StatusCode::INTERNAL_SERVER_ERROR))?;
     Ok(Json(res))
+}
+
+async fn telemetry_status(
+    State(ctrl): State<Arc<Controller>>,
+    Query(q): Query<TelemetryQuery>,
+) -> Result<impl IntoResponse, ApiError> {
+    if q.collect {
+        ctrl.collect_telemetry()
+            .await
+            .map_err(|e| ApiError::from_anyhow(e, StatusCode::INTERNAL_SERVER_ERROR))?;
+    }
+    let snap = ctrl
+        .telemetry_snapshot()
+        .map_err(|e| ApiError::from_anyhow(e, StatusCode::INTERNAL_SERVER_ERROR))?;
+    Ok(Json(snap))
+}
+
+async fn prometheus_metrics(
+    State(ctrl): State<Arc<Controller>>,
+) -> Result<impl IntoResponse, ApiError> {
+    let body = ctrl
+        .prometheus_metrics()
+        .map_err(|e| ApiError::from_anyhow(e, StatusCode::INTERNAL_SERVER_ERROR))?;
+    Ok((
+        StatusCode::OK,
+        [(
+            header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )],
+        body,
+    ))
+}
+
+async fn alerts_list(
+    State(ctrl): State<Arc<Controller>>,
+    Query(q): Query<AlertsQuery>,
+) -> Result<impl IntoResponse, ApiError> {
+    let alerts = ctrl
+        .telemetry
+        .alerts(q.all, q.limit.unwrap_or(200))
+        .map_err(|e| ApiError::from_anyhow(e, StatusCode::INTERNAL_SERVER_ERROR))?;
+    Ok(Json(json!({ "alerts": alerts })))
+}
+
+async fn alerts_ack(
+    State(ctrl): State<Arc<Controller>>,
+    Json(req): Json<AckAlertRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let acked = if req.all {
+        ctrl.telemetry
+            .ack_all_alerts()
+            .map_err(|e| ApiError::from_anyhow(e, StatusCode::INTERNAL_SERVER_ERROR))?
+    } else if let Some(id) = req.id {
+        usize::from(
+            ctrl.telemetry
+                .ack_alert(id)
+                .map_err(|e| ApiError::from_anyhow(e, StatusCode::INTERNAL_SERVER_ERROR))?,
+        )
+    } else {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "either id or all=true is required".to_string(),
+        ));
+    };
+    Ok(Json(json!({ "acked": acked })))
+}
+
+async fn upgrades_list(
+    State(ctrl): State<Arc<Controller>>,
+    Query(q): Query<UpgradesQuery>,
+) -> Result<impl IntoResponse, ApiError> {
+    let runs = ctrl
+        .upgrade_runs(q.limit.unwrap_or(50))
+        .map_err(|e| ApiError::from_anyhow(e, StatusCode::INTERNAL_SERVER_ERROR))?;
+    Ok(Json(json!({ "runs": runs })))
+}
+
+async fn upgrades_get(
+    State(ctrl): State<Arc<Controller>>,
+    Path(run_id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    match ctrl
+        .upgrade_run(&run_id)
+        .map_err(|e| ApiError::from_anyhow(e, StatusCode::INTERNAL_SERVER_ERROR))?
+    {
+        Some(run) => Ok(Json(run)),
+        None => Err(ApiError(
+            StatusCode::NOT_FOUND,
+            format!("upgrade run {run_id} not found"),
+        )),
+    }
+}
+
+async fn upgrades_start(
+    State(ctrl): State<Arc<Controller>>,
+    Json(req): Json<UpgradeRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let run = ctrl
+        .start_upgrade(req)
+        .await
+        .map_err(|e| ApiError::from_anyhow(e, StatusCode::BAD_REQUEST))?;
+    Ok((StatusCode::ACCEPTED, Json(run)))
+}
+
+async fn upgrades_abort(
+    State(ctrl): State<Arc<Controller>>,
+    Json(req): Json<AbortUpgradeRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let run_id = req.run_id.trim();
+    let aborted = ctrl
+        .abort_upgrade(run_id)
+        .map_err(|e| ApiError::from_anyhow(e, StatusCode::BAD_REQUEST))?;
+    Ok(Json(json!({ "run_id": run_id, "aborted": aborted })))
 }
 
 #[cfg(test)]
@@ -1656,6 +1809,7 @@ mod tests {
                     ],
                     degraded: false,
                     memtotal_kb: None,
+                    ..Default::default()
                 }),
                 device_for: None,
                 disable_discovery: true,
@@ -1797,6 +1951,327 @@ mod tests {
             .get("r1kh")
             .is_none());
 
+        let _ = http_shutdown.send(true);
+        http_server.await.unwrap();
+        ctrl.close();
+    }
+
+    #[tokio::test]
+    async fn http_telemetry_metrics_alerts_and_upgrades_routes() {
+        use sha2::{Digest, Sha256};
+
+        const SITE_ID: &str = "http-phase6-site";
+        let dir = TempDir::new().unwrap();
+        let ctrl = Arc::new(
+            Controller::open(Config {
+                state_dir: dir.path().to_path_buf(),
+                site_id: SITE_ID.to_string(),
+                device: None,
+                device_for: None,
+                disable_discovery: true,
+            })
+            .unwrap(),
+        );
+
+        let dev_key = gateway::generate_keypair();
+        let p = ctrl
+            .registry
+            .report_pending(&dev_key.public, "self", "lan1")
+            .unwrap()
+            .unwrap();
+        ctrl.registry.approve(&p.wire_id, "tester").unwrap();
+
+        let (base, http_shutdown, http_server) = spawn_http(Arc::clone(&ctrl)).await;
+        let client = reqwest::Client::new();
+
+        // Seed 2 alerts directly to exercise GET /api/alerts and POST /api/alerts/ack.
+        let a1 = ctrl
+            .telemetry
+            .record_alert(
+                &p.wire_id,
+                crate::telemetry::AlertSeverity::Warning,
+                "low_memory",
+                "mem low",
+            )
+            .unwrap();
+        let _a2 = ctrl
+            .telemetry
+            .record_alert(
+                &p.wire_id,
+                crate::telemetry::AlertSeverity::Critical,
+                "watchdog_rollback",
+                "rolled back",
+            )
+            .unwrap();
+
+        let active_alerts: Value = client
+            .get(format!("{base}/api/alerts"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(active_alerts["alerts"].as_array().unwrap().len(), 2);
+
+        let bad_ack = client
+            .post(format!("{base}/api/alerts/ack"))
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_ack.status(), StatusCode::BAD_REQUEST);
+
+        let ack_one: Value = client
+            .post(format!("{base}/api/alerts/ack"))
+            .json(&json!({ "id": a1.id }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(ack_one["acked"], 1);
+
+        let remaining_active: Value = client
+            .get(format!("{base}/api/alerts"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(remaining_active["alerts"].as_array().unwrap().len(), 1);
+
+        let all_alerts: Value = client
+            .get(format!("{base}/api/alerts?all=true"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(all_alerts["alerts"].as_array().unwrap().len(), 2);
+
+        let ack_all: Value = client
+            .post(format!("{base}/api/alerts/ack"))
+            .json(&json!({ "all": true }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(ack_all["acked"], 1);
+
+        // Connect a mock WIRE serving device.telemetry, fabric.status, backhaul.status, and upgrade.
+        let gw_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gw_addr = gw_listener.local_addr().unwrap();
+        let (gw_shutdown, gw_rx) = watch::channel(false);
+        let gw = Arc::clone(&ctrl.gateway);
+        tokio::spawn(async move {
+            let _ = gw.serve(gw_listener, gw_rx).await;
+        });
+
+        let (_note_tx, note_rx) = mpsc::channel::<(String, String, Map<String, Value>)>(4);
+        let mw = MockWire::dial(gw_addr, &dev_key, &ctrl.static_key.public, SITE_ID).await;
+        let mw_close = mw.close_tx.clone();
+        tokio::spawn(async move {
+            mw.serve_mock_ubus_full(note_rx, move |obj, method, _args| match (obj, method) {
+                ("headwire.device", "info") => {
+                    let mut m = Map::new();
+                    m.insert("board".to_string(), json!("mock-gw"));
+                    m.insert("ports".to_string(), json!([]));
+                    m.insert("radios".to_string(), json!([]));
+                    m.insert("firmware_version".to_string(), json!("25.12.5"));
+                    (Some(m), 0, false)
+                }
+                ("headwire.device", "telemetry") => {
+                    let mut m = Map::new();
+                    m.insert("memavailable_kb".to_string(), json!(32_768));
+                    m.insert("oom_kill_count".to_string(), json!(0));
+                    m.insert("rstp_tc_count".to_string(), json!(1));
+                    m.insert("firmware_version".to_string(), json!("25.12.5"));
+                    (Some(m), 0, false)
+                }
+                ("headwire.fabric", "status") => {
+                    let mut m = Map::new();
+                    m.insert("is_root".to_string(), json!(true));
+                    m.insert("path_cost".to_string(), json!(0));
+                    m.insert("hop_count".to_string(), json!(0));
+                    m.insert("uplink_state".to_string(), json!("wired"));
+                    (Some(m), 0, false)
+                }
+                ("headwire.safety", "status") => {
+                    let mut m = Map::new();
+                    m.insert("confirm_pending".to_string(), json!(false));
+                    (Some(m), 0, false)
+                }
+                ("headwire.upgrade", "stage_begin")
+                | ("headwire.upgrade", "stage_chunk")
+                | ("headwire.upgrade", "stage_finish") => {
+                    let mut m = Map::new();
+                    m.insert("path".to_string(), json!("/tmp/headwire-upgrade.bin"));
+                    (Some(m), 0, false)
+                }
+                ("headwire.upgrade", "flash") => (Some(Map::new()), 0, false),
+                _ => (None, 0, false),
+            })
+            .await;
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while ctrl.connected_wires().is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("wire did not connect");
+
+        // GET /api/telemetry?collect=true polls live data and persists snapshot.
+        let tel: Value = client
+            .get(format!("{base}/api/telemetry?collect=true"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(tel["snapshots"].as_array().unwrap().len(), 1);
+        assert_eq!(tel["snapshots"][0]["wire_id"], p.wire_id);
+        assert_eq!(tel["snapshots"][0]["memavailable_kb"], 32_768);
+
+        // GET /metrics returns Prometheus 0.0.4 text.
+        let metrics_resp = client.get(format!("{base}/metrics")).send().await.unwrap();
+        assert_eq!(metrics_resp.status(), StatusCode::OK);
+        assert_eq!(
+            metrics_resp
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "text/plain; version=0.0.4; charset=utf-8"
+        );
+        let metrics_text = metrics_resp.text().await.unwrap();
+        assert!(metrics_text.contains(&format!(
+            "headwire_mem_available_bytes{{wire_id=\"{}\"}} 33554432",
+            p.wire_id
+        )));
+
+        // GET /api/upgrades and 404 on unknown run_id.
+        let list_empty: Value = client
+            .get(format!("{base}/api/upgrades"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(list_empty["runs"], json!([]));
+
+        let missing = client
+            .get(format!("{base}/api/upgrades/no-such-run"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+        // POST /api/upgrades/start returns 202 Accepted; second concurrent start returns 409 Conflict;
+        // POST /api/upgrades/abort aborts the active run cleanly.
+        let (sk, pub_pem) = headwire_proto::cosign::generate_test_cosign_keypair();
+        let img_bytes = b"http-test-image-bytes";
+        let img_path = dir.path().join("fw-http.bin");
+        std::fs::write(&img_path, img_bytes).unwrap();
+        let sha = hex::encode(Sha256::digest(img_bytes));
+        let bundle = headwire_proto::cosign::sign_cosign_bundle(&sk, img_bytes).unwrap();
+        let bundle_path = dir.path().join("fw-http.bin.sigstore.json");
+        std::fs::write(&bundle_path, bundle.as_bytes()).unwrap();
+
+        let start_resp = client
+            .post(format!("{base}/api/upgrades/start"))
+            .json(&json!({
+                "target_release": "25.12.6",
+                "cosign_pub_pem": pub_pem,
+                "health_gate_secs": 30,
+                "reconnect_timeout_secs": 60,
+                "local_images": {
+                    "default": {
+                        "path": img_path,
+                        "sha256": sha,
+                        "bundle_path": bundle_path
+                    }
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(start_resp.status(), StatusCode::ACCEPTED);
+        let started: Value = start_resp.json().await.unwrap();
+        let run_id = started["run_id"].as_str().unwrap().to_string();
+
+        // Second start while active must return 409 Conflict.
+        let conflict_resp = client
+            .post(format!("{base}/api/upgrades/start"))
+            .json(&json!({ "target_release": "25.12.6" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(conflict_resp.status(), StatusCode::CONFLICT);
+
+        // GET /api/upgrades/:run_id returns the run.
+        let fetched = client
+            .get(format!("{base}/api/upgrades/{run_id}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(fetched.status(), StatusCode::OK);
+        let fetched_body: Value = fetched.json().await.unwrap();
+        assert_eq!(fetched_body["run_id"], run_id);
+
+        // POST /api/upgrades/abort aborts the active run (since mock stays on 25.12.5 during health gate).
+        let abort_resp: Value = client
+            .post(format!("{base}/api/upgrades/abort"))
+            .json(&json!({ "run_id": run_id }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(abort_resp["aborted"], true);
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let run: Value = client
+                    .get(format!("{base}/api/upgrades/{run_id}"))
+                    .send()
+                    .await
+                    .unwrap()
+                    .json()
+                    .await
+                    .unwrap();
+                if run["state"] == "aborted" {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("upgrade run did not transition to aborted");
+
+        let list_after: Value = client
+            .get(format!("{base}/api/upgrades"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(list_after["runs"].as_array().unwrap().len(), 1);
+
+        let _ = mw_close.send(true);
+        let _ = gw_shutdown.send(true);
         let _ = http_shutdown.send(true);
         http_server.await.unwrap();
         ctrl.close();

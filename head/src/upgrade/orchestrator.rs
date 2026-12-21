@@ -1,0 +1,1195 @@
+//! Depth-ordered upgrade wave orchestrator with mandatory P-384 cosign verification (design §8).
+//!
+//! Resolves images for every participating WIRE, verifies every image's P-384
+//! Sigstore cosign signature on HEAD *before* staging or flashing any WIRE,
+//! executes waves strictly deepest-first (gateway last), and enforces a
+//! continuous stability health gate between waves. Any failure halts the run
+//! immediately without starting subsequent waves.
+
+use std::collections::{BTreeMap, HashMap};
+use std::fs::{self, OpenOptions};
+use std::future::Future;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use anyhow::{anyhow, bail, Context, Result};
+use headwire_proto::cosign::{
+    parse_cosign_pub_pem, verify_cosign_bundle_file, DEFAULT_COSIGN_PUB_PEM,
+};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use tokio::sync::watch;
+use tokio::time::Instant;
+
+use crate::asu::client::path_escape;
+use crate::asu::{self, BuildRequest, BuildResult, Cache, Client};
+
+use super::store::{UpgradeRun, UpgradeStore};
+use super::waves::{compute_waves, verify_wave_order, WireNode};
+
+/// Default continuous stability window required between upgrade waves (§8).
+pub const DEFAULT_HEALTH_GATE_SECS: u64 = 60;
+/// Default maximum time to wait for a flashed WIRE to reconnect on the target release.
+pub const DEFAULT_RECONNECT_TIMEOUT_SECS: u64 = 300;
+/// Chunk size used by callers streaming firmware over `headwire.upgrade` (256 KiB).
+pub const STAGE_CHUNK_BYTES: usize = 256 * 1024;
+
+/// Pre-staged local firmware image and its Sigstore cosign bundle sidecar.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalUpgradeImage {
+    pub path: PathBuf,
+    pub sha256: String,
+    pub bundle_path: PathBuf,
+}
+
+/// Parameters controlling an upgrade run.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpgradeRequest {
+    pub target_release: String,
+    #[serde(default)]
+    pub asu_url: Option<String>,
+    #[serde(default)]
+    pub packages: Vec<String>,
+    #[serde(default)]
+    pub cosign_pub_pem: Option<String>,
+    #[serde(default)]
+    pub health_gate_secs: Option<u64>,
+    #[serde(default)]
+    pub reconnect_timeout_secs: Option<u64>,
+    #[serde(default)]
+    pub local_images: BTreeMap<String, LocalUpgradeImage>,
+    #[serde(default)]
+    pub local_wire_id: Option<String>,
+}
+
+/// Point-in-time health snapshot for a WIRE checked during a wave's health gate.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireHealth {
+    pub connected: bool,
+    pub session_seq: u64,
+    pub firmware_version: Option<String>,
+    pub uplink_finite: bool,
+    pub confirm_pending: bool,
+}
+
+/// Abstraction over talking to WIREs during an upgrade run.
+///
+/// Production callers implement `stage_and_flash` by chunking `image_path` into
+/// [`STAGE_CHUNK_BYTES`] base64 segments via `stage_begin` -> `stage_chunk` ->
+/// `stage_finish(bundle_b64)` -> `flash(path, sha256, keep_config=true)`.
+pub trait UpgradeWireOps: Send + Sync {
+    fn stage_and_flash(
+        &self,
+        wire_id: &str,
+        image_path: &Path,
+        sha256: &str,
+        bundle_bytes: &[u8],
+    ) -> impl Future<Output = Result<()>> + Send;
+
+    fn check_wire_health(&self, wire_id: &str) -> impl Future<Output = Result<WireHealth>> + Send;
+}
+
+#[derive(Debug, Clone)]
+struct ResolvedImage {
+    path: PathBuf,
+    sha256: String,
+    bundle_bytes: Vec<u8>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CacheEntryMeta {
+    result: BuildResult,
+}
+
+/// Returns true when `actual` firmware version matches `target_release`
+/// (e.g. `"25.12.6"` matches `"25.12.6"`, `"25.12.6 (r28000-abcdef)"`,
+/// `"OpenWrt 25.12.6 (r28000-abcdef)"`, and `"25.12.6-r28000"`, while rejecting
+/// `"25.12.60"` and `"25.12.6-rc1"`).
+pub fn version_matches(actual: Option<&str>, target_release: &str) -> bool {
+    let target = target_release.trim();
+    if target.is_empty() {
+        return false;
+    }
+    let Some(actual) = actual.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    if actual == target {
+        return true;
+    }
+    if let Some(rest) = actual.strip_prefix(target) {
+        return is_version_boundary(rest);
+    }
+    actual
+        .split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | ',' | ';'))
+        .any(|tok| tok == target || tok.strip_prefix(target).is_some_and(is_version_boundary))
+}
+
+fn is_version_boundary(rest: &str) -> bool {
+    let mut chars = rest.chars();
+    match chars.next() {
+        Some(' ' | '(' | '+' | '_' | ',') => true,
+        Some('-') => {
+            // Allow OpenWrt revision suffixes like "-r28000", reject pre-release "-rc1".
+            matches!(chars.next(), Some('r')) && chars.next().is_some_and(|c| c.is_ascii_digit())
+        }
+        _ => false,
+    }
+}
+
+fn sidecar_bundle_path(image_path: &Path) -> PathBuf {
+    let mut os = image_path.as_os_str().to_os_string();
+    os.push(".sigstore.json");
+    PathBuf::from(os)
+}
+
+fn write_file_atomic_0600(path: &Path, bytes: &[u8]) -> Result<()> {
+    let mut tmp_os = path.as_os_str().to_os_string();
+    tmp_os.push(".part");
+    let tmp = PathBuf::from(tmp_os);
+
+    let write_res = (|| -> Result<()> {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts
+            .open(&tmp)
+            .with_context(|| format!("open {}", tmp.display()))?;
+        f.write_all(bytes)
+            .with_context(|| format!("write {}", tmp.display()))?;
+        f.sync_all()
+            .with_context(|| format!("sync {}", tmp.display()))?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err).with_context(|| format!("rename {} -> {}", tmp.display(), path.display()));
+    }
+    Ok(())
+}
+
+async fn fetch_or_load_asu_bundle(
+    client: &Client,
+    cache: &Cache,
+    build_req: &BuildRequest,
+    image_path: &Path,
+    image_name: &str,
+) -> Result<Vec<u8>> {
+    let sidecar = sidecar_bundle_path(image_path);
+    if let Ok(bytes) = fs::read(&sidecar) {
+        if !bytes.is_empty() {
+            return Ok(bytes);
+        }
+    }
+
+    let key = asu::cache_key(build_req);
+    let meta_path = cache.dir.join(format!("{key}.json"));
+    let meta_raw = fs::read(&meta_path)
+        .with_context(|| format!("read ASU cache metadata {}", meta_path.display()))?;
+    let meta: CacheEntryMeta =
+        serde_json::from_slice(&meta_raw).context("parse ASU cache metadata")?;
+    if meta.result.bin_dir.is_empty() {
+        bail!("ASU build result has no bin_dir for {image_name}");
+    }
+
+    let base = client.base_url.trim_end_matches('/');
+    let url = format!(
+        "{base}/store/{}/{}.sigstore.json",
+        path_escape(&meta.result.bin_dir),
+        path_escape(image_name)
+    );
+    let resp = client
+        .http
+        .get(&url)
+        .send()
+        .await
+        .with_context(|| format!("fetch cosign bundle {url}"))?;
+    let status = resp.status().as_u16();
+    if status != 200 {
+        bail!("fetch cosign bundle {url}: HTTP {status}");
+    }
+    let bytes = resp
+        .bytes()
+        .await
+        .with_context(|| format!("read cosign bundle {url}"))?
+        .to_vec();
+    if bytes.is_empty() {
+        bail!("empty cosign bundle from {url}");
+    }
+
+    write_file_atomic_0600(&sidecar, &bytes)?;
+    Ok(bytes)
+}
+
+async fn resolve_images(
+    cache_dir: &Path,
+    nodes: &[WireNode],
+    req: &UpgradeRequest,
+) -> Result<HashMap<String, ResolvedImage>> {
+    let cache = Cache::new(cache_dir);
+    let asu_client = req
+        .asu_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(Client::new);
+
+    let mut asu_memo: HashMap<(String, String), ResolvedImage> = HashMap::new();
+    let mut resolved: HashMap<String, ResolvedImage> = HashMap::with_capacity(nodes.len());
+
+    for node in nodes {
+        let local = req
+            .local_images
+            .get(&node.wire_id)
+            .or_else(|| {
+                node.profile
+                    .as_deref()
+                    .and_then(|p| req.local_images.get(p))
+            })
+            .or_else(|| req.local_images.get("default"));
+
+        let img = if let Some(local_img) = local {
+            let bundle_bytes = fs::read(&local_img.bundle_path).with_context(|| {
+                format!(
+                    "missing or invalid cosign signature for {}: read {}",
+                    node.wire_id,
+                    local_img.bundle_path.display()
+                )
+            })?;
+            ResolvedImage {
+                path: local_img.path.clone(),
+                sha256: local_img.sha256.clone(),
+                bundle_bytes,
+            }
+        } else if let Some(client) = asu_client.as_ref() {
+            let target = node
+                .target
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| anyhow!("wire {} missing target for ASU build", node.wire_id))?;
+            let profile = node
+                .profile
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| anyhow!("wire {} missing profile for ASU build", node.wire_id))?;
+
+            let memo_key = (target.to_string(), profile.to_string());
+            if let Some(cached) = asu_memo.get(&memo_key) {
+                cached.clone()
+            } else {
+                let build_req = BuildRequest {
+                    version: req.target_release.clone(),
+                    target: target.to_string(),
+                    profile: profile.to_string(),
+                    packages: req.packages.clone(),
+                };
+                let cached = client
+                    .build_cached_with_meta(&cache, &build_req)
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "build image for {} ({target}/{profile} {})",
+                            node.wire_id, req.target_release
+                        )
+                    })?;
+                let bundle_bytes = fetch_or_load_asu_bundle(
+                    client,
+                    &cache,
+                    &build_req,
+                    &cached.path,
+                    &cached.image.name,
+                )
+                .await
+                .with_context(|| {
+                    format!(
+                        "missing or invalid cosign signature for {} ({target}/{profile})",
+                        node.wire_id
+                    )
+                })?;
+                let img = ResolvedImage {
+                    path: cached.path,
+                    sha256: cached.image.sha256,
+                    bundle_bytes,
+                };
+                asu_memo.insert(memo_key, img.clone());
+                img
+            }
+        } else {
+            bail!(
+                "no firmware image configured for wire {} (no local_image match and no asu_url)",
+                node.wire_id
+            );
+        };
+
+        resolved.insert(node.wire_id.clone(), img);
+    }
+
+    Ok(resolved)
+}
+
+fn verify_all_images(
+    nodes: &[WireNode],
+    images: &HashMap<String, ResolvedImage>,
+    pub_pem: &str,
+) -> std::result::Result<(), (Option<String>, String)> {
+    if let Err(e) = parse_cosign_pub_pem(pub_pem) {
+        return Err((None, format!("missing or invalid cosign public key: {e:#}")));
+    }
+
+    let mut verified_cache: HashMap<(PathBuf, String, [u8; 32]), std::result::Result<(), String>> =
+        HashMap::new();
+
+    for node in nodes {
+        let Some(img) = images.get(&node.wire_id) else {
+            return Err((
+                Some(node.wire_id.clone()),
+                format!("no resolved image for wire {}", node.wire_id),
+            ));
+        };
+        let bundle_hash: [u8; 32] = Sha256::digest(&img.bundle_bytes).into();
+        let cache_key = (
+            img.path.clone(),
+            img.sha256.to_ascii_lowercase(),
+            bundle_hash,
+        );
+        let entry = verified_cache.entry(cache_key).or_insert_with(|| {
+            let verified = verify_cosign_bundle_file(&img.path, &img.bundle_bytes, pub_pem)
+                .map_err(|e| format!("missing or invalid cosign signature: {e:#}"))?;
+            if !verified.sha256_hex.eq_ignore_ascii_case(&img.sha256) {
+                return Err(format!(
+                    "image sha256 mismatch: expected {}, got {}",
+                    img.sha256, verified.sha256_hex
+                ));
+            }
+            Ok(())
+        });
+
+        if let Err(reason) = entry {
+            return Err((
+                Some(node.wire_id.clone()),
+                format!(
+                    "pre-flight verification failed for {}: {reason}",
+                    node.wire_id
+                ),
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+fn halt_run(
+    store: &UpgradeStore,
+    run_id: &str,
+    current_wave: usize,
+    failed_wire: Option<&str>,
+    reason: &str,
+) -> Result<UpgradeRun> {
+    if let Some(wid) = failed_wire {
+        store.update_wire_state(run_id, wid, "failed", Some(reason), false, true)?;
+    }
+    store.update_run_state(run_id, "halted", current_wave, Some(reason), true)?;
+    store
+        .get_run(run_id)?
+        .ok_or_else(|| anyhow!("upgrade run {run_id} disappeared after halting"))
+}
+
+fn abort_run(
+    store: &UpgradeStore,
+    run_id: &str,
+    current_wave: usize,
+    remaining_wires: &[String],
+) -> Result<UpgradeRun> {
+    for wid in remaining_wires {
+        store.update_wire_state(run_id, wid, "aborted", Some("run aborted"), false, true)?;
+    }
+    store.update_run_state(run_id, "aborted", current_wave, Some("aborted"), true)?;
+    store
+        .get_run(run_id)?
+        .ok_or_else(|| anyhow!("upgrade run {run_id} disappeared after abort"))
+}
+
+fn remaining_wire_ids(waves: &[super::waves::UpgradeWave], start_wave_idx: usize) -> Vec<String> {
+    waves[start_wave_idx..]
+        .iter()
+        .flat_map(|w| w.wire_ids.iter().cloned())
+        .collect()
+}
+
+/// Runs a complete §8 depth-ordered upgrade using a 1-second health-gate poll interval.
+///
+/// Invalid wave topology or store errors return `Err`. Runtime upgrade failures
+/// (missing/invalid cosign signature, flash failure, health-gate timeout) persist
+/// `state = "halted"` with the reason and return `Ok(UpgradeRun)` so callers can
+/// inspect the full persisted record directly.
+pub async fn execute_upgrade_run<W: UpgradeWireOps>(
+    store: &UpgradeStore,
+    cache_dir: &Path,
+    ops: &W,
+    run_id: &str,
+    nodes: &[WireNode],
+    req: &UpgradeRequest,
+    abort_rx: &mut watch::Receiver<bool>,
+) -> Result<UpgradeRun> {
+    execute_upgrade_run_with_poll(
+        store,
+        cache_dir,
+        ops,
+        run_id,
+        nodes,
+        req,
+        abort_rx,
+        Duration::from_secs(1),
+    )
+    .await
+}
+
+/// Runs a complete §8 depth-ordered upgrade using a 1-second health-gate poll interval
+/// for a run that has already been persisted in `store` via [`UpgradeStore::create_run`].
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_prepared_upgrade_run<W: UpgradeWireOps>(
+    store: &UpgradeStore,
+    cache_dir: &Path,
+    ops: &W,
+    run_id: &str,
+    nodes: &[WireNode],
+    waves: &[super::waves::UpgradeWave],
+    req: &UpgradeRequest,
+    abort_rx: &mut watch::Receiver<bool>,
+) -> Result<UpgradeRun> {
+    execute_prepared_upgrade_run_with_poll(
+        store,
+        cache_dir,
+        ops,
+        run_id,
+        nodes,
+        waves,
+        req,
+        abort_rx,
+        Duration::from_secs(1),
+    )
+    .await
+}
+
+/// Runs a complete §8 depth-ordered upgrade with a configurable health-gate poll interval.
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_upgrade_run_with_poll<W: UpgradeWireOps>(
+    store: &UpgradeStore,
+    cache_dir: &Path,
+    ops: &W,
+    run_id: &str,
+    nodes: &[WireNode],
+    req: &UpgradeRequest,
+    abort_rx: &mut watch::Receiver<bool>,
+    poll_interval: Duration,
+) -> Result<UpgradeRun> {
+    let waves = compute_waves(nodes);
+    verify_wave_order(&waves, nodes)?;
+
+    store.create_run(run_id, &req.target_release, &waves, nodes)?;
+    execute_prepared_upgrade_run_with_poll(
+        store,
+        cache_dir,
+        ops,
+        run_id,
+        nodes,
+        &waves,
+        req,
+        abort_rx,
+        poll_interval,
+    )
+    .await
+}
+
+/// Runs a complete §8 depth-ordered upgrade with a configurable health-gate poll interval
+/// for a run already persisted in `store`.
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_prepared_upgrade_run_with_poll<W: UpgradeWireOps>(
+    store: &UpgradeStore,
+    cache_dir: &Path,
+    ops: &W,
+    run_id: &str,
+    nodes: &[WireNode],
+    waves: &[super::waves::UpgradeWave],
+    req: &UpgradeRequest,
+    abort_rx: &mut watch::Receiver<bool>,
+    poll_interval: Duration,
+) -> Result<UpgradeRun> {
+    if waves.is_empty() {
+        store.update_run_state(run_id, "completed", 0, None, true)?;
+        return store
+            .get_run(run_id)?
+            .ok_or_else(|| anyhow!("upgrade run {run_id} disappeared"));
+    }
+
+    if *abort_rx.borrow() {
+        let all = remaining_wire_ids(waves, 0);
+        return abort_run(store, run_id, 0, &all);
+    }
+
+    // 1. Resolve images for all nodes.
+    let images = match resolve_images(cache_dir, nodes, req).await {
+        Ok(map) => map,
+        Err(e) => {
+            let reason = format!("image resolution failed: {e:#}");
+            return halt_run(store, run_id, 0, None, &reason);
+        }
+    };
+
+    // 2. Mandatory P-384 cosign verification on HEAD BEFORE touching any WIRE.
+    let pub_pem = req
+        .cosign_pub_pem
+        .as_deref()
+        .unwrap_or(DEFAULT_COSIGN_PUB_PEM);
+    if let Err((wire_id, reason)) = verify_all_images(nodes, &images, pub_pem) {
+        return halt_run(store, run_id, 0, wire_id.as_deref(), &reason);
+    }
+
+    let health_gate = Duration::from_secs(req.health_gate_secs.unwrap_or(DEFAULT_HEALTH_GATE_SECS));
+    let reconnect_timeout = Duration::from_secs(
+        req.reconnect_timeout_secs
+            .unwrap_or(DEFAULT_RECONNECT_TIMEOUT_SECS),
+    );
+    let poll = if poll_interval.is_zero() {
+        Duration::from_millis(1)
+    } else {
+        poll_interval
+    };
+
+    // 3. Execute waves strictly deepest-first, gateway last.
+    for wave in waves {
+        if *abort_rx.borrow() {
+            let rem = remaining_wire_ids(waves, wave.wave);
+            return abort_run(store, run_id, wave.wave, &rem);
+        }
+
+        store.update_run_state(run_id, "running", wave.wave, None, false)?;
+
+        // Stage & flash every WIRE in this wave.
+        for wid in &wave.wire_ids {
+            if *abort_rx.borrow() {
+                let rem = remaining_wire_ids(waves, wave.wave);
+                return abort_run(store, run_id, wave.wave, &rem);
+            }
+
+            let img = &images[wid];
+            let is_self = req.local_wire_id.as_deref() == Some(wid.as_str());
+            if is_self {
+                store.update_wire_state(run_id, wid, "self_upgrading", None, true, false)?;
+                store.update_run_state(run_id, "self_upgrading", wave.wave, None, false)?;
+            } else {
+                store.update_wire_state(run_id, wid, "staging", None, true, false)?;
+            }
+
+            if let Err(e) = ops
+                .stage_and_flash(wid, &img.path, &img.sha256, &img.bundle_bytes)
+                .await
+            {
+                let reason = format!("wave {} wire {wid} stage/flash failed: {e:#}", wave.wave);
+                return halt_run(store, run_id, wave.wave, Some(wid), &reason);
+            }
+
+            if !is_self {
+                store.update_wire_state(run_id, wid, "waiting_health", None, false, false)?;
+            }
+        }
+
+        // Enforce continuous health gate across the entire wave.
+        let wave_start = Instant::now();
+        let wave_deadline = wave_start + reconnect_timeout + health_gate;
+        let mut stable_since: HashMap<String, Option<Instant>> = wave
+            .wire_ids
+            .iter()
+            .map(|wid| (wid.clone(), None))
+            .collect();
+        let mut last_seq: HashMap<String, Option<u64>> = wave
+            .wire_ids
+            .iter()
+            .map(|wid| (wid.clone(), None))
+            .collect();
+        let mut last_unhealthy: HashMap<String, Instant> = wave
+            .wire_ids
+            .iter()
+            .map(|wid| (wid.clone(), wave_start))
+            .collect();
+        let mut last_reason: HashMap<String, String> = HashMap::new();
+
+        loop {
+            if *abort_rx.borrow() {
+                let rem = remaining_wire_ids(waves, wave.wave);
+                return abort_run(store, run_id, wave.wave, &rem);
+            }
+
+            let now = Instant::now();
+            let mut all_stable = true;
+
+            for wid in &wave.wire_ids {
+                let health_res = ops.check_wire_health(wid).await;
+                let (healthy, seq_opt, reason) = match health_res {
+                    Ok(h) if !h.connected => (false, None, "wire disconnected".to_string()),
+                    Ok(h)
+                        if !version_matches(h.firmware_version.as_deref(), &req.target_release) =>
+                    {
+                        (
+                            false,
+                            Some(h.session_seq),
+                            format!(
+                                "version {:?} does not match target {}",
+                                h.firmware_version, req.target_release
+                            ),
+                        )
+                    }
+                    Ok(h) if h.confirm_pending => (
+                        false,
+                        Some(h.session_seq),
+                        "config confirm pending".to_string(),
+                    ),
+                    Ok(h) if !h.uplink_finite => (
+                        false,
+                        Some(h.session_seq),
+                        "uplink not finite/stable".to_string(),
+                    ),
+                    Ok(h) => (true, Some(h.session_seq), String::new()),
+                    Err(e) => (false, None, format!("health check error: {e:#}")),
+                };
+
+                if healthy {
+                    let seq = seq_opt.expect("healthy wire has session_seq");
+                    let prev = last_seq.get(wid).copied().flatten();
+                    if prev != Some(seq) {
+                        // New connection session: restart continuous stability timer.
+                        last_seq.insert(wid.clone(), Some(seq));
+                        stable_since.insert(wid.clone(), Some(now));
+                    } else if stable_since.get(wid).copied().flatten().is_none() {
+                        stable_since.insert(wid.clone(), Some(now));
+                    }
+                    last_reason.remove(wid);
+                    let elapsed = stable_since
+                        .get(wid)
+                        .copied()
+                        .flatten()
+                        .map(|t| now.saturating_duration_since(t))
+                        .unwrap_or(Duration::ZERO);
+                    if elapsed < health_gate {
+                        all_stable = false;
+                    }
+                } else {
+                    all_stable = false;
+                    if stable_since.get(wid).copied().flatten().is_some() {
+                        last_unhealthy.insert(wid.clone(), now);
+                    }
+                    stable_since.insert(wid.clone(), None);
+                    last_seq.insert(wid.clone(), seq_opt);
+                    last_reason.insert(wid.clone(), reason.clone());
+
+                    let down_for = now.saturating_duration_since(
+                        last_unhealthy.get(wid).copied().unwrap_or(wave_start),
+                    );
+                    if down_for >= reconnect_timeout {
+                        let msg = format!(
+                            "wave {} health gate failed for {wid}: {reason} (reconnect timeout)",
+                            wave.wave
+                        );
+                        return halt_run(store, run_id, wave.wave, Some(wid), &msg);
+                    }
+                }
+            }
+
+            if all_stable {
+                for wid in &wave.wire_ids {
+                    store.update_wire_state(run_id, wid, "completed", None, false, true)?;
+                }
+                break;
+            }
+
+            if now >= wave_deadline {
+                let (failing_wid, detail) =
+                    wave.wire_ids
+                        .iter()
+                        .find_map(|wid| {
+                            let elapsed = stable_since
+                                .get(wid)
+                                .copied()
+                                .flatten()
+                                .map(|t| now.saturating_duration_since(t));
+                            if elapsed.is_none_or(|e| e < health_gate) {
+                                let r = last_reason.get(wid).cloned().unwrap_or_else(|| {
+                                    "health gate stability window not met".into()
+                                });
+                                Some((wid.clone(), r))
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap_or_else(|| {
+                            (
+                                wave.wire_ids[0].clone(),
+                                "health gate deadline exceeded".into(),
+                            )
+                        });
+                let msg = format!(
+                    "wave {} health gate timed out for {failing_wid}: {detail}",
+                    wave.wave
+                );
+                return halt_run(store, run_id, wave.wave, Some(&failing_wid), &msg);
+            }
+
+            let remaining = wave_deadline.saturating_duration_since(now);
+            let sleep_for = poll.min(remaining);
+            tokio::select! {
+                _ = tokio::time::sleep(sleep_for) => {}
+                changed = abort_rx.changed() => {
+                    if changed.is_ok() && *abort_rx.borrow() {
+                        let rem = remaining_wire_ids(waves, wave.wave);
+                        return abort_run(store, run_id, wave.wave, &rem);
+                    }
+                }
+            }
+        }
+    }
+
+    let last_wave = waves.len() - 1;
+    store.update_run_state(run_id, "completed", last_wave, None, true)?;
+    store
+        .get_run(run_id)?
+        .ok_or_else(|| anyhow!("upgrade run {run_id} disappeared after completion"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    use headwire_proto::cosign::{generate_test_cosign_keypair, sign_cosign_bundle};
+
+    struct MockWireOps {
+        flashed: Mutex<Vec<String>>,
+        health_script: Mutex<HashMap<String, Vec<Result<WireHealth>>>>,
+        default_health: Mutex<HashMap<String, WireHealth>>,
+        fail_flash: Mutex<HashMap<String, String>>,
+        abort_on_flash: Option<(String, watch::Sender<bool>)>,
+    }
+
+    impl MockWireOps {
+        fn new() -> Self {
+            Self {
+                flashed: Mutex::new(Vec::new()),
+                health_script: Mutex::new(HashMap::new()),
+                default_health: Mutex::new(HashMap::new()),
+                fail_flash: Mutex::new(HashMap::new()),
+                abort_on_flash: None,
+            }
+        }
+
+        fn set_default_health(&self, wire_id: &str, h: WireHealth) {
+            self.default_health
+                .lock()
+                .unwrap()
+                .insert(wire_id.to_string(), h);
+        }
+
+        fn set_health_sequence(&self, wire_id: &str, seq: Vec<Result<WireHealth>>) {
+            self.health_script
+                .lock()
+                .unwrap()
+                .insert(wire_id.to_string(), seq);
+        }
+
+        fn set_flash_error(&self, wire_id: &str, msg: &str) {
+            self.fail_flash
+                .lock()
+                .unwrap()
+                .insert(wire_id.to_string(), msg.to_string());
+        }
+
+        fn flashed(&self) -> Vec<String> {
+            self.flashed.lock().unwrap().clone()
+        }
+    }
+
+    impl UpgradeWireOps for MockWireOps {
+        async fn stage_and_flash(
+            &self,
+            wire_id: &str,
+            _image_path: &Path,
+            _sha256: &str,
+            _bundle_bytes: &[u8],
+        ) -> Result<()> {
+            if let Some(msg) = self.fail_flash.lock().unwrap().get(wire_id).cloned() {
+                bail!("{msg}");
+            }
+            self.flashed.lock().unwrap().push(wire_id.to_string());
+            if let Some((ref target, ref tx)) = self.abort_on_flash {
+                if target == wire_id {
+                    let _ = tx.send(true);
+                }
+            }
+            Ok(())
+        }
+
+        async fn check_wire_health(&self, wire_id: &str) -> Result<WireHealth> {
+            let scripted = {
+                let mut map = self.health_script.lock().unwrap();
+                map.get_mut(wire_id).and_then(|v| {
+                    if v.is_empty() {
+                        None
+                    } else {
+                        Some(v.remove(0))
+                    }
+                })
+            };
+            if let Some(res) = scripted {
+                return res;
+            }
+            self.default_health
+                .lock()
+                .unwrap()
+                .get(wire_id)
+                .cloned()
+                .ok_or_else(|| anyhow!("no health configured for {wire_id}"))
+        }
+    }
+
+    fn healthy(version: &str, seq: u64) -> WireHealth {
+        WireHealth {
+            connected: true,
+            session_seq: seq,
+            firmware_version: Some(version.to_string()),
+            uplink_finite: true,
+            confirm_pending: false,
+        }
+    }
+
+    fn make_signed_fixture(dir: &Path) -> (LocalUpgradeImage, String) {
+        let (sk, pub_pem) = generate_test_cosign_keypair();
+        let data = b"signed-openwrt-sysupgrade-image-25.12.6";
+        let img_path = dir.join("fw.bin");
+        fs::write(&img_path, data).unwrap();
+        let sha = hex::encode(Sha256::digest(data));
+        let bundle = sign_cosign_bundle(&sk, data).unwrap();
+        let bundle_path = dir.join("fw.bin.sigstore.json");
+        fs::write(&bundle_path, bundle.as_bytes()).unwrap();
+        (
+            LocalUpgradeImage {
+                path: img_path,
+                sha256: sha,
+                bundle_path,
+            },
+            pub_pem,
+        )
+    }
+
+    fn three_wave_nodes() -> Vec<WireNode> {
+        vec![
+            WireNode {
+                wire_id: "gw".into(),
+                parent_id: None,
+                is_root: true,
+                hop_count: 0,
+                target: Some("mediatek/filogic".into()),
+                profile: Some("glinet_gl-mt3000".into()),
+                current_version: Some("25.12.5".into()),
+            },
+            WireNode {
+                wire_id: "mid".into(),
+                parent_id: Some("gw".into()),
+                is_root: false,
+                hop_count: 1,
+                target: Some("mediatek/filogic".into()),
+                profile: Some("glinet_gl-mt3000".into()),
+                current_version: Some("25.12.5".into()),
+            },
+            WireNode {
+                wire_id: "leaf".into(),
+                parent_id: Some("mid".into()),
+                is_root: false,
+                hop_count: 2,
+                target: Some("mediatek/filogic".into()),
+                profile: Some("glinet_gl-mt3000".into()),
+                current_version: Some("25.12.5".into()),
+            },
+        ]
+    }
+
+    #[test]
+    fn version_matches_openwrt_formats() {
+        assert!(version_matches(Some("25.12.6"), "25.12.6"));
+        assert!(version_matches(Some("25.12.6 (r28000-abcdef)"), "25.12.6"));
+        assert!(version_matches(
+            Some("OpenWrt 25.12.6 (r28000-abcdef)"),
+            "25.12.6"
+        ));
+        assert!(version_matches(Some("25.12.6-r28000"), "25.12.6"));
+        assert!(!version_matches(Some("25.12.60"), "25.12.6"));
+        assert!(!version_matches(Some("25.12.6-rc1"), "25.12.6"));
+        assert!(!version_matches(Some("25.12.5 (r27999)"), "25.12.6"));
+        assert!(!version_matches(None, "25.12.6"));
+    }
+
+    #[tokio::test]
+    async fn cosign_failure_halts_before_wave_0() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = UpgradeStore::open(dir.path()).unwrap();
+        let (img, _pub_pem) = make_signed_fixture(dir.path());
+        let (_other_sk, wrong_pub_pem) = generate_test_cosign_keypair();
+        let nodes = three_wave_nodes();
+
+        let mut local_images = BTreeMap::new();
+        local_images.insert("default".to_string(), img);
+        let req = UpgradeRequest {
+            target_release: "25.12.6".into(),
+            asu_url: None,
+            packages: vec![],
+            cosign_pub_pem: Some(wrong_pub_pem),
+            health_gate_secs: Some(0),
+            reconnect_timeout_secs: Some(2),
+            local_images,
+            local_wire_id: None,
+        };
+
+        let ops = MockWireOps::new();
+        let (_tx, mut rx) = watch::channel(false);
+        let run = execute_upgrade_run_with_poll(
+            &store,
+            &dir.path().join("cache"),
+            &ops,
+            "run-bad-cosign",
+            &nodes,
+            &req,
+            &mut rx,
+            Duration::from_millis(10),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(run.state, "halted");
+        assert!(run
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("missing or invalid cosign signature"));
+        assert!(ops.flashed().is_empty());
+    }
+
+    #[tokio::test]
+    async fn three_wave_deepest_first_run_with_self_upgrading_gateway() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = UpgradeStore::open(dir.path()).unwrap();
+        let (img, pub_pem) = make_signed_fixture(dir.path());
+        let nodes = three_wave_nodes();
+
+        let mut local_images = BTreeMap::new();
+        local_images.insert("default".to_string(), img);
+        let req = UpgradeRequest {
+            target_release: "25.12.6".into(),
+            asu_url: None,
+            packages: vec![],
+            cosign_pub_pem: Some(pub_pem),
+            health_gate_secs: Some(0),
+            reconnect_timeout_secs: Some(2),
+            local_images,
+            local_wire_id: Some("gw".into()),
+        };
+
+        let ops = MockWireOps::new();
+        ops.set_default_health("leaf", healthy("25.12.6 (r28123-abc)", 10));
+        ops.set_default_health("mid", healthy("25.12.6 (r28123-abc)", 11));
+        ops.set_default_health("gw", healthy("25.12.6 (r28123-abc)", 12));
+
+        let (_tx, mut rx) = watch::channel(false);
+        let run = execute_upgrade_run_with_poll(
+            &store,
+            &dir.path().join("cache"),
+            &ops,
+            "run-ok",
+            &nodes,
+            &req,
+            &mut rx,
+            Duration::from_millis(10),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(run.state, "completed");
+        assert_eq!(ops.flashed(), vec!["leaf", "mid", "gw"]);
+        assert!(run.wires.iter().all(|w| w.state == "completed"));
+    }
+
+    #[tokio::test]
+    async fn failure_in_wave_0_halts_before_wave_1() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = UpgradeStore::open(dir.path()).unwrap();
+        let (img, pub_pem) = make_signed_fixture(dir.path());
+        let nodes = three_wave_nodes();
+
+        let mut local_images = BTreeMap::new();
+        local_images.insert("default".to_string(), img);
+        let req = UpgradeRequest {
+            target_release: "25.12.6".into(),
+            asu_url: None,
+            packages: vec![],
+            cosign_pub_pem: Some(pub_pem),
+            health_gate_secs: Some(0),
+            reconnect_timeout_secs: Some(2),
+            local_images,
+            local_wire_id: None,
+        };
+
+        let ops = MockWireOps::new();
+        ops.set_flash_error("leaf", "sysupgrade rejected image");
+        ops.set_default_health("mid", healthy("25.12.6", 2));
+        ops.set_default_health("gw", healthy("25.12.6", 3));
+
+        let (_tx, mut rx) = watch::channel(false);
+        let run = execute_upgrade_run_with_poll(
+            &store,
+            &dir.path().join("cache"),
+            &ops,
+            "run-fail-w0",
+            &nodes,
+            &req,
+            &mut rx,
+            Duration::from_millis(10),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(run.state, "halted");
+        assert_eq!(run.current_wave, 0);
+        assert!(ops.flashed().is_empty());
+        let leaf = run.wires.iter().find(|w| w.wire_id == "leaf").unwrap();
+        let mid = run.wires.iter().find(|w| w.wire_id == "mid").unwrap();
+        assert_eq!(leaf.state, "failed");
+        assert_eq!(mid.state, "pending");
+    }
+
+    #[tokio::test]
+    async fn uplink_drop_resets_health_gate_timer() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = UpgradeStore::open(dir.path()).unwrap();
+        let (img, pub_pem) = make_signed_fixture(dir.path());
+        let nodes = vec![WireNode {
+            wire_id: "gw".into(),
+            parent_id: None,
+            is_root: true,
+            hop_count: 0,
+            target: Some("mediatek/filogic".into()),
+            profile: Some("glinet_gl-mt3000".into()),
+            current_version: Some("25.12.5".into()),
+        }];
+
+        let mut local_images = BTreeMap::new();
+        local_images.insert("default".to_string(), img);
+        let req = UpgradeRequest {
+            target_release: "25.12.6".into(),
+            asu_url: None,
+            packages: vec![],
+            cosign_pub_pem: Some(pub_pem),
+            health_gate_secs: Some(1),
+            reconnect_timeout_secs: Some(4),
+            local_images,
+            local_wire_id: None,
+        };
+
+        let ops = MockWireOps::new();
+        // Healthy initially, then drops uplink after ~300ms (3 polls of 100ms), then recovers.
+        ops.set_health_sequence(
+            "gw",
+            vec![
+                Ok(healthy("25.12.6 (r1)", 1)),
+                Ok(healthy("25.12.6 (r1)", 1)),
+                Ok(WireHealth {
+                    uplink_finite: false,
+                    ..healthy("25.12.6 (r1)", 1)
+                }),
+                Ok(healthy("25.12.6 (r1)", 1)),
+            ],
+        );
+        ops.set_default_health("gw", healthy("25.12.6 (r1)", 1));
+
+        let started = Instant::now();
+        let (_tx, mut rx) = watch::channel(false);
+        let run = execute_upgrade_run_with_poll(
+            &store,
+            &dir.path().join("cache"),
+            &ops,
+            "run-reset-gate",
+            &nodes,
+            &req,
+            &mut rx,
+            Duration::from_millis(100),
+        )
+        .await
+        .unwrap();
+        let elapsed = started.elapsed();
+
+        assert_eq!(run.state, "completed");
+        // Must take at least the 3 polls before drop + a fresh full 1s stability window.
+        assert!(
+            elapsed >= Duration::from_millis(1250),
+            "health gate did not reset on uplink drop (elapsed {elapsed:?})"
+        );
+    }
+
+    #[tokio::test]
+    async fn abort_stops_before_next_wave() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = UpgradeStore::open(dir.path()).unwrap();
+        let (img, pub_pem) = make_signed_fixture(dir.path());
+        let nodes = three_wave_nodes();
+
+        let mut local_images = BTreeMap::new();
+        local_images.insert("default".to_string(), img);
+        let req = UpgradeRequest {
+            target_release: "25.12.6".into(),
+            asu_url: None,
+            packages: vec![],
+            cosign_pub_pem: Some(pub_pem),
+            health_gate_secs: Some(0),
+            reconnect_timeout_secs: Some(2),
+            local_images,
+            local_wire_id: None,
+        };
+
+        let (tx, mut rx) = watch::channel(false);
+        let ops = Arc::new(MockWireOps {
+            flashed: Mutex::new(Vec::new()),
+            health_script: Mutex::new(HashMap::new()),
+            default_health: Mutex::new(HashMap::from([
+                ("leaf".into(), healthy("25.12.6", 1)),
+                ("mid".into(), healthy("25.12.6", 2)),
+                ("gw".into(), healthy("25.12.6", 3)),
+            ])),
+            fail_flash: Mutex::new(HashMap::new()),
+            abort_on_flash: Some(("leaf".into(), tx)),
+        });
+
+        let run = execute_upgrade_run_with_poll(
+            &store,
+            &dir.path().join("cache"),
+            ops.as_ref(),
+            "run-abort",
+            &nodes,
+            &req,
+            &mut rx,
+            Duration::from_millis(10),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(run.state, "aborted");
+        assert_eq!(ops.flashed(), vec!["leaf"]);
+        let mid = run.wires.iter().find(|w| w.wire_id == "mid").unwrap();
+        assert_eq!(mid.state, "aborted");
+    }
+}

@@ -46,6 +46,13 @@ pub fn package_set_hash(packages: &[String]) -> String {
     hex::encode(hasher.finalize())[..16].to_string()
 }
 
+/// Cached sysupgrade image path paired with its ASU metadata (including SHA-256).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CachedImage {
+    pub path: PathBuf,
+    pub image: Image,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 struct Entry {
     key: String,
@@ -72,6 +79,11 @@ impl Cache {
 
     /// Returns the cached image path for a request, if present on disk.
     pub fn lookup(&self, req: &BuildRequest) -> Option<PathBuf> {
+        self.lookup_with_meta(req).map(|c| c.path)
+    }
+
+    /// Returns the cached image path and ASU metadata for a request, if present on disk.
+    pub fn lookup_with_meta(&self, req: &BuildRequest) -> Option<CachedImage> {
         let key = cache_key(req);
         let raw = fs::read(self.path(&key, ".json")).ok()?;
         let entry: Entry = serde_json::from_slice(&raw).ok()?;
@@ -80,7 +92,10 @@ impl Cache {
             // Metadata without the image it describes: treat as a miss.
             return None;
         }
-        Some(file)
+        Some(CachedImage {
+            path: file,
+            image: entry.image,
+        })
     }
 
     /// Writes an image and its metadata under the request's key. The image is
@@ -167,8 +182,20 @@ impl Client {
     /// Returns a path to the sysupgrade image for `req`, building and
     /// downloading it only on a cache miss.
     pub async fn build_cached(&self, cache: &Cache, req: &BuildRequest) -> Result<PathBuf> {
-        if let Some(path) = cache.lookup(req) {
-            return Ok(path);
+        self.build_cached_with_meta(cache, req)
+            .await
+            .map(|c| c.path)
+    }
+
+    /// Returns the cached sysupgrade image path and ASU metadata (including
+    /// its verified `sha256`), building and downloading only on a cache miss.
+    pub async fn build_cached_with_meta(
+        &self,
+        cache: &Cache,
+        req: &BuildRequest,
+    ) -> Result<CachedImage> {
+        if let Some(cached) = cache.lookup_with_meta(req) {
+            return Ok(cached);
         }
 
         let res = self.build(req).await?;
@@ -204,7 +231,10 @@ impl Client {
         }
 
         cache.write_meta(&key, req, &res, &img, &final_path)?;
-        Ok(final_path)
+        Ok(CachedImage {
+            path: final_path,
+            image: img,
+        })
     }
 }
 
@@ -272,10 +302,18 @@ mod tests {
         let mut payload = io::Cursor::new(b"firmware-bytes");
         let stored = cache.store(&req, &res, &img, &mut payload).unwrap();
         assert_eq!(cache.lookup(&req), Some(stored.clone()));
+        assert_eq!(
+            cache.lookup_with_meta(&req),
+            Some(CachedImage {
+                path: stored.clone(),
+                image: img.clone(),
+            })
+        );
         assert_eq!(fs::read(&stored).unwrap(), b"firmware-bytes");
 
         // Removing the image file turns lookup into a miss.
         fs::remove_file(&stored).unwrap();
         assert!(cache.lookup(&req).is_none());
+        assert!(cache.lookup_with_meta(&req).is_none());
     }
 }

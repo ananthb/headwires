@@ -728,6 +728,7 @@ mod tests {
             ],
             degraded: false,
             memtotal_kb: None,
+            ..Default::default()
         }
     }
 
