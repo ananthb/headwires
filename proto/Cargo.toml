@@ -12,7 +12,7 @@ blake2 = "0.10"
 ed25519-dalek = { version = "2", features = ["rand_core", "zeroize"] }
 hex = "0.4"
 p384 = { version = "0.13", features = ["ecdsa", "pkcs8", "pem"] }
-rand = "0.8"
+rand = "0.10"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
