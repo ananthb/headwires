@@ -14,7 +14,7 @@ use headwire_proto::ubus::{
 use serde_json::{Map, Value};
 
 pub use bootcount::{arm_stable, boot_sequence, bootcount_clear, bootcount_read};
-pub use store::{store_init, Paths};
+pub use store::{rollback_read, rollback_record, store_init, Paths, RollbackRecord};
 
 use store::{
     decode_tarball_b64, hw_reboot, link_target, manifest_read_generation, store_apply,
@@ -103,14 +103,29 @@ impl SafetyState {
         }
     }
 
-    pub fn confirm_expired(&mut self) {
+    pub fn confirm_expired(&mut self) -> RollbackRecord {
         eprintln!("headwire: commit-confirm window expired with no confirm, rolling back");
         self.confirm_deadline = None;
         let _ = fs::remove_file(&self.paths.pending);
 
+        let rec = match rollback_record(&self.paths, "confirm_timeout") {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("headwire: failed to record rollback: {e}");
+                let prev = rollback_read(&self.paths);
+                RollbackRecord {
+                    count: prev.count.saturating_add(1),
+                    last_reason: Some("confirm_timeout".to_string()),
+                    last_at_epoch_s: None,
+                }
+            }
+        };
+
         if store_revert_lastgood(&self.paths).is_err() {
             hw_reboot(&self.paths, "lastgood reload failed after rollback");
         }
+
+        rec
     }
 
     fn handle_apply(&mut self, args: &Map<String, Value>) -> i32 {
@@ -201,6 +216,12 @@ impl SafetyState {
             out.insert("lastgood".to_string(), Value::String(lastgood));
         }
 
+        let rb = rollback_read(&self.paths);
+        out.insert("rollback_count".to_string(), Value::Number(rb.count.into()));
+        if let Some(reason) = rb.last_reason {
+            out.insert("last_rollback_reason".to_string(), Value::String(reason));
+        }
+
         out
     }
 
@@ -228,5 +249,53 @@ impl SafetyState {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use store::link_set;
+
+    #[test]
+    fn confirm_expired_records_rollback_and_status_exposes_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+        fs::create_dir_all(p.join("etc/headwire/config/gen/1/bootstrap/config")).unwrap();
+        fs::create_dir_all(p.join("etc/headwire/config/gen/2/config")).unwrap();
+        fs::create_dir_all(p.join("var/run")).unwrap();
+        fs::create_dir_all(p.join("sbin")).unwrap();
+        fs::write(p.join("sbin/headwire-apply"), "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(
+            p.join("sbin/headwire-apply"),
+            fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+
+        let paths = Paths::new(p.to_str().unwrap());
+        store_init(&paths).unwrap();
+        link_set(&paths.bootstrap, "gen/1/bootstrap").unwrap();
+        link_set(&paths.lastgood, "gen/1").unwrap();
+        link_set(&paths.running, "gen/2").unwrap();
+
+        let mut state = SafetyState::new(paths.clone(), None);
+        let before = state.build_status();
+        assert_eq!(before.get("rollback_count"), Some(&Value::from(0)));
+        assert!(before.get("last_rollback_reason").is_none());
+
+        state.arm_confirm();
+        let rec = state.confirm_expired();
+        assert_eq!(rec.count, 1);
+        assert_eq!(rec.last_reason.as_deref(), Some("confirm_timeout"));
+        assert!(!state.confirm_pending());
+        assert_eq!(link_target(&paths.running).as_deref(), Some("gen/1"));
+
+        let after = state.build_status();
+        assert_eq!(after.get("rollback_count"), Some(&Value::from(1)));
+        assert_eq!(
+            after.get("last_rollback_reason"),
+            Some(&Value::String("confirm_timeout".to_string()))
+        );
     }
 }

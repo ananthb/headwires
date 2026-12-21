@@ -1254,6 +1254,11 @@ impl FabricEngine {
         out.insert("site_id".to_string(), json!(self.config.site_id));
         out.insert("root_id".to_string(), json!(root_str));
         out.insert("path_cost".to_string(), json!(self.path_cost));
+        out.insert("hop_count".to_string(), json!(self.hop_count));
+        out.insert(
+            "parent_id".to_string(),
+            json!(self.upstream_peer_id.map(hex::encode)),
+        );
         out.insert("is_root".to_string(), json!(self.is_root));
         out.insert("serving_dhcp".to_string(), json!(self.serving_dhcp));
         out.insert(
@@ -3471,6 +3476,8 @@ mod tests {
         let st = s.engine.status_json(&s.bridge);
         assert_eq!(st["ports"]["lan1"]["role"], "pending");
         assert_eq!(st["ports"]["lan1"]["bridged"], false);
+        assert_eq!(st["hop_count"], 0);
+        assert!(st["parent_id"].is_null());
     }
 
     fn make_mesh_node(
@@ -3607,6 +3614,8 @@ mod tests {
         // status_json exposes Phase 4 fields including decodable vendor_ie_hex.
         let st = n.engine.status_json(&n.bridge);
         assert_eq!(st["uplink_state"], "wireless");
+        assert_eq!(st["hop_count"], 1);
+        assert_eq!(st["parent_id"], hex::encode(parent));
         assert_eq!(st["meshing"], true);
         assert_eq!(st["downstream_count"], 0);
         assert_eq!(st["wireless"]["associated"], true);
@@ -4050,6 +4059,9 @@ mod tests {
         assert_eq!(ann.hop_count, 2);
         assert_eq!(ann.path_len, 3);
         assert_eq!(&ann.path[..3], &[self_id, p1, root]);
+        let st = n.engine.status_json(&n.bridge);
+        assert_eq!(st["hop_count"], 2);
+        assert_eq!(st["parent_id"], hex::encode(p1));
     }
 
     #[test]

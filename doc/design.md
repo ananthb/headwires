@@ -1627,27 +1627,68 @@ and chains want revocation, which wants a clock these devices do not have (§3).
 
 Never the whole fabric at once, and never a parent before its children.
 
-1. Compute tree depth from the parent relationships the HEAD already
-   tracks.
+1. Compute tree depth from the `parent_id`, `is_root`, and `hop_count` fields
+   the HEAD collects from `headwire.fabric status`.
 2. Wave = WIREs at equal depth with no parent-child relationship between them.
-3. Upgrade deepest-first, gateway last.
-4. Health gate between waves: WIRE back online, expected version, uplink stable
-   60 s. Any failure halts the run.
+3. Resolve firmware images for every participating WIRE (pre-staged local
+   image/bundle sidecars or upstream ASU build cache plus `.sigstore.json`).
+4. Verify every image's **P-384 Sigstore cosign signature** on the HEAD *before*
+   staging or flashing any WIRE. A missing or invalid bundle halts the run with
+   zero WIREs touched.
+5. Upgrade deepest-first, gateway last.
+6. Health gate between waves: WIRE reconnected (`session_seq` tracked so a
+   reconnect restarts the timer), `firmware_version` matching `target_release`,
+   `confirm_pending == false`, and finite fabric `path_cost`, held continuously
+   for `60 s` (reconnect timeout `300 s`). Any failure halts the run without
+   starting subsequent waves.
 
-Config is not preserved — only the bootstrap blob, via `sysupgrade.conf`. The
-HEAD re-pushes everything once the WIRE reconnects.
+**Mandatory P-384 Sigstore cosign verification.** Both HEAD and WIRE verify
+firmware images in pure Rust (`headwire-proto::cosign`) in a single streaming
+pass computing SHA-256 and SHA-384 digests in O(1) memory, supporting Sigstore
+Bundle v0.1/v0.2/v0.3 (`messageSignature`) and legacy cosign bundles
+(`base64Signature`) with ASN.1 DER ECDSA-P384 signatures. Verification pins the
+official `https://headwires.net/cosign.pub` P-384 SPKI PEM key; on a WIRE,
+`/etc/headwire/cosign.pub` overrides the pinned key when present (for tests or
+private signing domains).
+
+**On-device config preservation (`keep_config=true`).** `head` invokes `flash`
+with `keep_config=true` so OpenWrt `sysupgrade` preserves only the files listed
+in `keep.d-headwire` (`/etc/headwire/bootstrap.json`, `/etc/headwire/identity`,
+and `/etc/headwire/wires.signed`). `/etc/headwire/config/` and
+`/etc/headwire/bootcount` are intentionally excluded from `keep.d-headwire`, and
+the HEAD re-pushes `/etc/config/*` wholesale once the WIRE reconnects — so no
+stale config generation or pre-upgrade boot counter survives a firmware upgrade.
 
 **On-device upgrade control plane (`headwire.upgrade`).** `headwire` exposes
 `headwire.upgrade` on ubus alongside `headwire.safety`:
 
-- `check(path, sha256)`: streams SHA-256 verification of the staged image,
-  parses OpenWrt's `fwtool` metadata trailer (`FWx0` / `FWIMAGE_INFO`), and
-  verifies that `supported_devices` includes `/tmp/sysinfo/board_name`.
-  Returns `{"compatible": true, "board": ..., "version": ...}`.
-- `flash(path, sha256, keep_config=true)`: refuses with `NOT_SUPPORTED` if a
-  config commit-confirm window is currently pending, runs the full `check`
-  verification pipeline, and invokes `/sbin/sysupgrade` (passing `-n` when
-  `keep_config` is `false`).
+- `stage_begin(sha256, total_size)`: refuses with `NOT_SUPPORTED` if a config
+  commit-confirm window is pending, rejects sizes outside `(0, 128 MiB]`, and
+  opens `/tmp/headwire-upgrade.bin.part` (`0600`).
+- `stage_chunk(offset, data_b64)`: appends sequential base64-encoded chunks up
+  to `256 KiB` decoded per call over the Noise/ubus tunnel while updating the
+  streaming SHA-256 digest.
+- `stage_finish(bundle_b64)`: verifies total size, streaming SHA-256, P-384
+  Sigstore cosign signature (via `bundle_b64` or sidecar `.sigstore.json`),
+  OpenWrt `fwtool` metadata trailer (`FWx0` / `FWIMAGE_INFO`), and board
+  compatibility against `/tmp/sysinfo/board_name`; then writes
+  `/tmp/headwire-upgrade.bin.sigstore.json` (`0600`) and atomically renames
+  `.part` into `/tmp/headwire-upgrade.bin`.
+- `stage_abort()`: discards any active staging session and deletes `.part`.
+- `check(path, sha256, bundle_b64?)`: runs the single-pass cosign, SHA-256,
+  `fwtool`, and board-compatibility verification pipeline and returns
+  `{"compatible": true, "board": ..., "version": ..., "cosign_digest_alg": ...}`.
+- `flash(path, sha256, keep_config=true, bundle_b64?)`: refuses with
+  `NOT_SUPPORTED` if a config commit-confirm window is currently pending, runs
+  the full `check` verification pipeline, and invokes `/sbin/sysupgrade`
+  (passing `-n` when `keep_config` is `false`).
+
+**Persistence, HTTP API, and CLI.** Upgrade runs and per-WIRE progress persist
+locally in SQLite WAL (`<state_dir>/upgrades.db`, not replicated over Raft).
+HTTP routes: `GET /api/upgrades`, `GET /api/upgrades/:run_id`,
+`POST /api/upgrades/start` (returns HTTP `202` with the initial run record), and
+`POST /api/upgrades/abort`. CLI: `head upgrade status [--run-id <id>] [--limit <n>]`
+and `head upgrade plan [--nodes <path>]`.
 
 **Upgrading the HEAD cluster** follows the same rule for the same reason: never
 all at once. Followers first, one at a time, each rejoining and catching up
@@ -1672,21 +1713,63 @@ wired and is now on wireless means a cable or PoE injector died and the fabric
 papered over it. Observed history beats declared intent for exactly this class
 of fault.
 
-Also worth surfacing:
+**Collection and storage.** Each WIRE exposes `headwire.device telemetry` on ubus,
+reporting `memtotal_kb`, `memavailable_kb`, `degraded`, `oom_kill_count` (from
+`/proc/vmstat` `oom_kill`, falling back to parsed kill count), per-process
+`oom_kills` (from `/var/run/headwire.oom_log` or `dmesg`), `rstp_tc_count` (from
+`/var/run/headwire.rstp_tc` or `br-fabric` `topology_change_detected`),
+`config_generation`, `config_drifted` and `drifted_files` (comparing
+`/etc/config/*` SHA-256 hashes against `running/manifest.json`, allowing
+`gateway/<name>` variants on promoted gateways), `rollback_count`,
+`last_rollback_reason`, and `firmware_version`. The HEAD polls connected WIREs
+every `60 s` (`TELEMETRY_POLL_INTERVAL_SECS = 60`), merges live fabric/backhaul
+state, evaluates alerts, and stores snapshots, baselines, uplink history,
+re-parent events, and alerts locally in SQLite WAL (`<state_dir>/telemetry.db`,
+deliberately not replicated, §7.4).
 
-- Available memory and OOM kill count per WIRE, with the killed process named.
-  With no RAM gate this is the primary signal that a device is out of its depth,
-  and it is the number the forums will actually need.
-- WIREs whose eligibility flags dropped after boot — indicates a device that
-  measured smaller than expected, or degraded (§2.3) without anyone noticing.
-- Achieved backhaul PHY rate per WIRE, and any WIRE parenting others below a
-  throughput threshold.
-- Backhaul tree depth per WIRE, and any WIRE at the two-hop cap
-- Re-parent rate — a WIRE re-parenting repeatedly indicates marginal RF
-- RSTP topology change counter — should be near zero; non-zero means the claim
-  protocol or role detection let something through
-- Config generation drift: WIREs not at the current generation
-- Watchdog rollbacks, as a hard error
+Signals and concrete thresholds:
+
+- **Wired → wireless transition** (`wired_to_wireless`) — fires whenever a WIRE
+  with prior wired history transitions to wireless uplink.
+- **Available memory and OOM kills** (`oom_kill`, `low_memory`) — OOM kill
+  counter increases emit an `error` alert naming the killed process(es);
+  available memory below `8 MiB` (`LOW_MEM_AVAILABLE_KB = 8192`) emits a
+  deduplicated `warning`. With no RAM gate this is the primary signal that a
+  device is out of its depth, and it is the number the forums will actually need.
+- **Eligibility flag drop** — WIREs whose `gateway_eligible`, `parent_eligible`,
+  or `degraded` baseline flags worsen after boot indicate a device that measured
+  smaller than expected or degraded (§2.3) without anyone noticing.
+- **Backhaul PHY rate** (`low_backhaul_phy_rate`) — any WIRE parenting
+  downstream WIREs (`downstream_count > 0`) below `150 Mbps`
+  (`BACKHAUL_MIN_PHY_RATE_MBPS = 150`) emits a deduplicated `warning`.
+- **Backhaul tree depth** (`two_hop_cap`) — wireless backhaul depth at the
+  2-hop cap (`MAX_WIRELESS_HOPS = 2`) emits a deduplicated `warning`.
+- **Re-parent rate** (`high_reparent_rate`) — `3` or more wireless re-parent
+  events within a sliding `10 min` window (`REPARENT_ALERT_THRESHOLD = 3`,
+  `REPARENT_WINDOW_SECS = 600`) emits a deduplicated `warning`.
+- **RSTP topology change counter** (`rstp_topology_change`) — should be near
+  zero; increases emit a `warning` indicating the claim protocol or role
+  detection let something through.
+- **Config drift** (`config_drift`) — generation mismatch against current HEAD
+  intent or SHA-256 mismatch on any `/etc/config/*` file emits a deduplicated
+  `warning` naming the drifted files.
+- **Watchdog rollbacks** (`watchdog_rollback`) — counter increases emit a
+  `critical` alert with the recorded rollback reason.
+
+**HTTP API, Prometheus exposition, and CLI.**
+
+- `GET /api/telemetry[?collect=true]` — optionally triggers an immediate poll
+  across connected WIREs and returns persisted `snapshots` and unacknowledged
+  `alerts`.
+- `GET /metrics` — serves Prometheus 0.0.4 text exposition
+  (`headwire_mem_available_bytes`, `headwire_oom_kills_total`,
+  `headwire_backhaul_phy_rate_mbps`, `headwire_tree_depth`,
+  `headwire_reparents_10m`, `headwire_rstp_topology_changes_total`,
+  `headwire_config_drifted`, `headwire_watchdog_rollbacks_total`, and
+  `headwire_alerts_active`).
+- `GET /api/alerts[?all=true][&limit=<n>]` and `POST /api/alerts/ack`
+  (`{ "id": <n> }` or `{ "all": true }`) — list and acknowledge alerts.
+- CLI: `head telemetry status [--all]` and `head telemetry metrics`.
 
 ---
 

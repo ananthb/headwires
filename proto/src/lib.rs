@@ -5,7 +5,9 @@
 //! - [`fabric`]: `0x8899` fabric announcements, link framing, chunked gossip, and Noise_XX link sessions
 //! - [`dpp`]: DPP P-384 identity & connector JWS, backhaul SSID derivation, beacon vendor IE codec, and OTA relay framing
 //! - [`ubus`]: pure-Rust OpenWrt `blob`/`blobmsg` codec and sync `ubusd` client + object provider
+//! - [`cosign`]: pure-Rust P-384 Sigstore cosign bundle verification
 
+pub mod cosign;
 pub mod dpp;
 pub mod fabric;
 pub mod id;

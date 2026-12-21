@@ -1,13 +1,15 @@
-//! On-device hardware discovery provider (`headwire.device`) (design §4, §5).
+//! On-device hardware discovery and health telemetry provider (`headwire.device`) (design §4, §5).
 //!
-//! Exposed on ubus as `headwire.device` with an `info` method that reads
-//! `<HW_PREFIX>/etc/board.json`, `<HW_PREFIX>/etc/config/wireless`, and falls
-//! back to `<HW_PREFIX>/sys/class/ieee80211/phy*` when no UCI wireless devices
-//! are present. Output matches `head::render::Device` verbatim.
+//! Exposed on ubus as `headwire.device` with `info`, `install_dpp`, and
+//! `telemetry` methods. `info` reads `<HW_PREFIX>/etc/board.json`,
+//! `<HW_PREFIX>/etc/config/wireless`, `<HW_PREFIX>/etc/openwrt_release` (or
+//! `/etc/os-release`), and falls back to `<HW_PREFIX>/sys/class/ieee80211/phy*`
+//! when no UCI wireless devices are present. Output matches `head::render::Device`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use anyhow::Result;
 use headwire_proto::ubus::{
@@ -16,9 +18,10 @@ use headwire_proto::ubus::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
 
 use crate::agent::identity;
-use crate::safety::Paths;
+use crate::safety::{rollback_read, Paths};
 
 const INSTALL_DPP_ARGS: &[ArgSpec] = &[
     ArgSpec {
@@ -44,6 +47,10 @@ pub const DEVICE_METHODS: &[MethodSpec] = &[
         name: "install_dpp",
         args: INSTALL_DPP_ARGS,
     },
+    MethodSpec {
+        name: "telemetry",
+        args: &[],
+    },
 ];
 
 /// One physical Ethernet port reported by `board.json`.
@@ -64,6 +71,10 @@ pub struct RadioInfo {
 /// §2.3 RAM threshold in KiB (64 MiB) below which a WIRE runs in degraded mode.
 pub const DEGRADED_MEM_THRESHOLD_KB: u64 = 65_536;
 
+/// Config files whose `/etc/config/<name>` may hold the `gateway/<name>` variant
+/// on a promoted gateway without counting as drift.
+const GATEWAY_OVERLAID_FILES: &[&str] = &["dhcp", "firewall", "mwan3", "sqm", "https-dns-proxy"];
+
 /// Hardware summary returned by `headwire.device.info` (matches `render::Device`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceInfo {
@@ -76,6 +87,56 @@ pub struct DeviceInfo {
     pub memtotal_kb: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub degraded: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub firmware_version: Option<String>,
+}
+
+/// Aggregated OOM kill count for a single process name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OomKillEntry {
+    pub process: String,
+    pub count: u64,
+}
+
+/// On-device health, drift, OOM, and RSTP telemetry returned by `headwire.device.telemetry`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceTelemetry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memtotal_kb: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memavailable_kb: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub degraded: Option<bool>,
+    pub oom_kill_count: u64,
+    pub oom_kills: Vec<OomKillEntry>,
+    pub rstp_tc_count: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_generation: Option<u64>,
+    pub config_drifted: bool,
+    pub drifted_files: Vec<String>,
+    pub rollback_count: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_rollback_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub firmware_version: Option<String>,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ReleaseInfo {
+    target: Option<String>,
+    firmware_version: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RunningManifest {
+    #[serde(default)]
+    generation: Option<u64>,
+    #[serde(default)]
+    files: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -108,16 +169,25 @@ struct BoardNetEntry {
     ports: Vec<String>,
 }
 
-/// Parses `MemTotal:` (in KiB) from `/proc/meminfo` text.
-pub fn parse_meminfo_total_kb(raw: &str) -> Option<u64> {
+fn parse_meminfo_field_kb(raw: &str, field: &str) -> Option<u64> {
     for line in raw.lines() {
         let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix("MemTotal:") {
+        if let Some(rest) = trimmed.strip_prefix(field) {
             let num = rest.split_whitespace().next()?;
             return num.parse::<u64>().ok();
         }
     }
     None
+}
+
+/// Parses `MemTotal:` (in KiB) from `/proc/meminfo` text.
+pub fn parse_meminfo_total_kb(raw: &str) -> Option<u64> {
+    parse_meminfo_field_kb(raw, "MemTotal:")
+}
+
+/// Parses `MemAvailable:` (in KiB) from `/proc/meminfo` text.
+pub fn parse_meminfo_available_kb(raw: &str) -> Option<u64> {
+    parse_meminfo_field_kb(raw, "MemAvailable:")
 }
 
 /// Reads `MemTotal` from `<HW_PREFIX>/proc/meminfo`, allowing `HW_MEMTOTAL_KB`
@@ -135,7 +205,117 @@ fn read_memtotal_kb(paths: &Paths) -> Option<u64> {
         .and_then(|raw| parse_meminfo_total_kb(&raw))
 }
 
-/// Discover board ID, Ethernet ports, and wireless radios under `paths`.
+/// Reads `MemAvailable` from `<HW_PREFIX>/proc/meminfo`, allowing
+/// `HW_MEMAVAILABLE_KB` override strictly when `HW_PREFIX` is non-empty.
+fn read_memavailable_kb(paths: &Paths) -> Option<u64> {
+    if paths.is_prefixed() {
+        if let Ok(val) = std::env::var("HW_MEMAVAILABLE_KB") {
+            if let Ok(kb) = val.trim().parse::<u64>() {
+                return Some(kb);
+            }
+        }
+    }
+    fs::read_to_string(&paths.meminfo)
+        .ok()
+        .and_then(|raw| parse_meminfo_available_kb(&raw))
+}
+
+fn parse_kv_file(raw: &str) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let Some((k, v)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let key = k.trim();
+        if key.is_empty() {
+            continue;
+        }
+        let val = v.trim();
+        let unquoted = if val.len() >= 2 && val.starts_with('\'') && val.ends_with('\'') {
+            val[1..val.len() - 1].to_string()
+        } else if val.len() >= 2 && val.starts_with('"') && val.ends_with('"') {
+            let inner = &val[1..val.len() - 1];
+            let mut out = String::with_capacity(inner.len());
+            let mut chars = inner.chars();
+            while let Some(c) = chars.next() {
+                if c == '\\' {
+                    if let Some(esc) = chars.next() {
+                        out.push(esc);
+                    }
+                } else {
+                    out.push(c);
+                }
+            }
+            out
+        } else {
+            val.to_string()
+        };
+        map.insert(key.to_string(), unquoted);
+    }
+    map
+}
+
+fn format_firmware_version(release: Option<&str>, revision: Option<&str>) -> Option<String> {
+    let rel = release.map(str::trim).filter(|s| !s.is_empty());
+    let rev = revision.map(str::trim).filter(|s| !s.is_empty());
+    match (rel, rev) {
+        (Some(r), Some(v)) => Some(format!("{r} ({v})")),
+        (Some(r), None) => Some(r.to_string()),
+        (None, Some(v)) => Some(v.to_string()),
+        (None, None) => None,
+    }
+}
+
+fn parse_release_info(raw: &str, is_openwrt_release: bool) -> ReleaseInfo {
+    let kv = parse_kv_file(raw);
+    if is_openwrt_release {
+        let target = kv
+            .get("DISTRIB_TARGET")
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let firmware_version = format_firmware_version(
+            kv.get("DISTRIB_RELEASE").map(String::as_str),
+            kv.get("DISTRIB_REVISION").map(String::as_str),
+        );
+        ReleaseInfo {
+            target,
+            firmware_version,
+        }
+    } else {
+        let target = kv
+            .get("OPENWRT_BOARD")
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let firmware_version = format_firmware_version(
+            kv.get("VERSION_ID").map(String::as_str),
+            kv.get("BUILD_ID").map(String::as_str),
+        );
+        ReleaseInfo {
+            target,
+            firmware_version,
+        }
+    }
+}
+
+fn read_release_info(paths: &Paths) -> Option<ReleaseInfo> {
+    if let Ok(raw) = fs::read_to_string(&paths.openwrt_release) {
+        return Some(parse_release_info(&raw, true));
+    }
+    if let Ok(raw) = fs::read_to_string(&paths.os_release) {
+        return Some(parse_release_info(&raw, false));
+    }
+    None
+}
+
+/// Discover board ID, Ethernet ports, wireless radios, and release info under `paths`.
 pub fn discover(paths: &Paths) -> DeviceInfo {
     let (board, ports) = read_board_json(&paths.board_json);
     let mut radios = read_wireless_uci(&paths.wireless_config);
@@ -145,6 +325,17 @@ pub fn discover(paths: &Paths) -> DeviceInfo {
     let dpp_netaccesskey_pub = identity::load_dpp_pub_hex(&paths.root);
     let memtotal_kb = read_memtotal_kb(paths);
     let degraded = memtotal_kb.map(|kb| kb < DEGRADED_MEM_THRESHOLD_KB);
+    let (target, profile, firmware_version) = match read_release_info(paths) {
+        Some(rel) => {
+            let prof = if !board.is_empty() && board != "unknown" {
+                Some(board.replace(',', "_"))
+            } else {
+                None
+            };
+            (rel.target, prof, rel.firmware_version)
+        }
+        None => (None, None, None),
+    };
     DeviceInfo {
         board,
         ports,
@@ -152,6 +343,161 @@ pub fn discover(paths: &Paths) -> DeviceInfo {
         dpp_netaccesskey_pub,
         memtotal_kb,
         degraded,
+        target,
+        profile,
+        firmware_version,
+    }
+}
+
+/// Parse kernel OOM killer lines (`Killed process <pid> (<comm>)`) into sorted per-process counts.
+pub fn parse_oom_kills(raw: &str) -> Vec<OomKillEntry> {
+    let mut counts: BTreeMap<String, u64> = BTreeMap::new();
+    for line in raw.lines() {
+        let Some((_, after)) = line.split_once("Killed process ") else {
+            continue;
+        };
+        let Some((pid_str, rest)) = after.split_once(' ') else {
+            continue;
+        };
+        if pid_str.is_empty() || !pid_str.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        if let Some(inner) = rest.strip_prefix('(') {
+            if let Some((comm, _)) = inner.split_once(')') {
+                let name = comm.trim();
+                if !name.is_empty() {
+                    *counts.entry(name.to_string()).or_insert(0) += 1;
+                }
+            }
+        }
+    }
+    counts
+        .into_iter()
+        .map(|(process, count)| OomKillEntry { process, count })
+        .collect()
+}
+
+fn read_oom_kills(paths: &Paths) -> Vec<OomKillEntry> {
+    if let Ok(raw) = fs::read_to_string(&paths.oom_log) {
+        return parse_oom_kills(&raw);
+    }
+    let dmesg_bin = if paths.is_prefixed() {
+        std::env::var("HW_DMESG_BIN")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| paths.dmesg_bin.clone())
+    } else {
+        paths.dmesg_bin.clone()
+    };
+    let Ok(out) = Command::new(dmesg_bin).output() else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    parse_oom_kills(&String::from_utf8_lossy(&out.stdout))
+}
+
+fn parse_vmstat_oom_kill(raw: &str) -> Option<u64> {
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("oom_kill ") {
+            return rest.trim().parse::<u64>().ok();
+        }
+    }
+    None
+}
+
+fn read_oom_kill_count(paths: &Paths, oom_kills: &[OomKillEntry]) -> u64 {
+    if let Ok(raw) = fs::read_to_string(&paths.vmstat) {
+        if let Some(n) = parse_vmstat_oom_kill(&raw) {
+            return n;
+        }
+    }
+    oom_kills.iter().map(|e| e.count).sum()
+}
+
+fn read_rstp_tc_count(paths: &Paths) -> u64 {
+    if let Ok(raw) = fs::read_to_string(&paths.rstp_tc) {
+        if let Ok(n) = raw.trim().parse::<u64>() {
+            return n;
+        }
+    }
+    if let Ok(raw) = fs::read_to_string(&paths.bridge_tc) {
+        if let Ok(n) = raw.trim().parse::<u64>() {
+            return n;
+        }
+    }
+    0
+}
+
+fn sha256_file_hex(path: &Path) -> Result<String> {
+    let bytes = fs::read(path)?;
+    Ok(hex::encode(Sha256::digest(&bytes)))
+}
+
+fn check_config_drift(paths: &Paths) -> (Option<u64>, bool, Vec<String>) {
+    let mpath = paths.running.join("manifest.json");
+    let Ok(raw) = fs::read(&mpath) else {
+        return (None, false, Vec::new());
+    };
+    let Ok(manifest) = serde_json::from_slice::<RunningManifest>(&raw) else {
+        return (None, false, Vec::new());
+    };
+    let generation = manifest.generation.filter(|&g| g > 0);
+    let mut drifted_files = Vec::new();
+    for (key, expected_sha) in &manifest.files {
+        let Some(name) = key.strip_prefix("config/") else {
+            continue;
+        };
+        if name.is_empty() || name.contains('/') || name == "." || name == ".." {
+            continue;
+        }
+        let target_path = paths.etc_config_dir.join(name);
+        let Ok(actual_sha) = sha256_file_hex(&target_path) else {
+            drifted_files.push(key.clone());
+            continue;
+        };
+        let matches_primary = actual_sha.eq_ignore_ascii_case(expected_sha);
+        let matches_gateway = !matches_primary
+            && GATEWAY_OVERLAID_FILES.contains(&name)
+            && manifest
+                .files
+                .get(&format!("gateway/{name}"))
+                .is_some_and(|gw_sha| actual_sha.eq_ignore_ascii_case(gw_sha));
+        if !matches_primary && !matches_gateway {
+            drifted_files.push(key.clone());
+        }
+    }
+    let config_drifted = !drifted_files.is_empty();
+    (generation, config_drifted, drifted_files)
+}
+
+/// Collect on-device health, drift, OOM, RSTP, and rollback telemetry under `paths`.
+pub fn collect_telemetry(paths: &Paths) -> DeviceTelemetry {
+    let memtotal_kb = read_memtotal_kb(paths);
+    let memavailable_kb = read_memavailable_kb(paths);
+    let degraded = memtotal_kb.map(|kb| kb < DEGRADED_MEM_THRESHOLD_KB);
+    let oom_kills = read_oom_kills(paths);
+    let oom_kill_count = read_oom_kill_count(paths, &oom_kills);
+    let rstp_tc_count = read_rstp_tc_count(paths);
+    let (config_generation, config_drifted, drifted_files) = check_config_drift(paths);
+    let rb = rollback_read(paths);
+    let firmware_version = read_release_info(paths).and_then(|r| r.firmware_version);
+    DeviceTelemetry {
+        memtotal_kb,
+        memavailable_kb,
+        degraded,
+        oom_kill_count,
+        oom_kills,
+        rstp_tc_count,
+        config_generation,
+        config_drifted,
+        drifted_files,
+        rollback_count: rb.count,
+        last_rollback_reason: rb.last_reason,
+        firmware_version,
     }
 }
 
@@ -161,6 +507,15 @@ pub fn handle_invoke(paths: &Paths, conn: &mut UbusConn, req: &InvokeRequest) ->
         "info" => {
             let info = discover(paths);
             let out = match serde_json::to_value(info) {
+                Ok(Value::Object(m)) => m,
+                _ => Map::new(),
+            };
+            conn.reply_data(req, &out)?;
+            conn.reply_status(req, STATUS_OK)?;
+        }
+        "telemetry" => {
+            let tel = collect_telemetry(paths);
+            let out = match serde_json::to_value(tel) {
                 Ok(Value::Object(m)) => m,
                 _ => Map::new(),
             };
@@ -774,6 +1129,9 @@ config wifi-device 'radio4'
             dpp_netaccesskey_pub: None,
             memtotal_kb: None,
             degraded: None,
+            target: None,
+            profile: None,
+            firmware_version: None,
         };
         let val = serde_json::to_value(&info).unwrap();
         assert_eq!(
@@ -826,5 +1184,170 @@ config wifi-device 'radio4'
         let ok = discover(&paths);
         assert_eq!(ok.memtotal_kb, Some(65_536));
         assert_eq!(ok.degraded, Some(false));
+    }
+
+    #[test]
+    fn discover_parses_openwrt_release_and_os_release_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(dir.path().to_str().unwrap());
+        fs::create_dir_all(paths.board_json.parent().unwrap()).unwrap();
+        fs::write(
+            &paths.board_json,
+            r#"{ "model": { "id": "glinet,gl-mt3000" } }"#,
+        )
+        .unwrap();
+
+        // /etc/openwrt_release preferred.
+        fs::write(
+            &paths.openwrt_release,
+            "DISTRIB_ID='OpenWrt'\nDISTRIB_RELEASE='25.12.6'\nDISTRIB_REVISION='r28000-abcdef'\nDISTRIB_TARGET='mediatek/filogic'\n",
+        )
+        .unwrap();
+        let info = discover(&paths);
+        assert_eq!(info.target.as_deref(), Some("mediatek/filogic"));
+        assert_eq!(info.profile.as_deref(), Some("glinet_gl-mt3000"));
+        assert_eq!(
+            info.firmware_version.as_deref(),
+            Some("25.12.6 (r28000-abcdef)")
+        );
+
+        // Fallback to /etc/os-release when openwrt_release is absent.
+        fs::remove_file(&paths.openwrt_release).unwrap();
+        fs::write(
+            &paths.os_release,
+            "NAME=\"OpenWrt\"\nVERSION_ID=\"25.12.5\"\nOPENWRT_BOARD=\"mediatek/filogic\"\n",
+        )
+        .unwrap();
+        let info2 = discover(&paths);
+        assert_eq!(info2.target.as_deref(), Some("mediatek/filogic"));
+        assert_eq!(info2.profile.as_deref(), Some("glinet_gl-mt3000"));
+        assert_eq!(info2.firmware_version.as_deref(), Some("25.12.5"));
+    }
+
+    #[test]
+    fn parse_oom_kills_and_rstp_tc_and_rollback_in_telemetry() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(dir.path().to_str().unwrap());
+        fs::create_dir_all(paths.meminfo.parent().unwrap()).unwrap();
+        fs::create_dir_all(paths.oom_log.parent().unwrap()).unwrap();
+        fs::create_dir_all(paths.bridge_tc.parent().unwrap()).unwrap();
+
+        fs::write(
+            &paths.meminfo,
+            "MemTotal:         131072 kB\nMemAvailable:      65536 kB\n",
+        )
+        .unwrap();
+        fs::write(
+            &paths.oom_log,
+            "[12.3] Out of memory: Killed process 421 (hostapd) total-vm:12000kB\n\
+             [15.0] Killed process 999 (dnsmasq) anon-rss:4096kB\n\
+             [18.1] Out of memory: Killed process 1234 (hostapd) total-vm:13000kB\n\
+             [19.0] unrelated kernel line\n",
+        )
+        .unwrap();
+        fs::write(&paths.bridge_tc, "3\n").unwrap();
+        fs::create_dir_all(&paths.root).unwrap();
+        crate::safety::rollback_record(&paths, "confirm_timeout").unwrap();
+
+        let tel = collect_telemetry(&paths);
+        assert_eq!(tel.memtotal_kb, Some(131_072));
+        assert_eq!(tel.memavailable_kb, Some(65_536));
+        assert_eq!(tel.degraded, Some(false));
+        assert_eq!(tel.oom_kill_count, 3);
+        assert_eq!(
+            tel.oom_kills,
+            vec![
+                OomKillEntry {
+                    process: "dnsmasq".to_string(),
+                    count: 1,
+                },
+                OomKillEntry {
+                    process: "hostapd".to_string(),
+                    count: 2,
+                },
+            ]
+        );
+        assert_eq!(tel.rstp_tc_count, 3);
+        assert_eq!(tel.rollback_count, 1);
+        assert_eq!(tel.last_rollback_reason.as_deref(), Some("confirm_timeout"));
+
+        // vmstat overrides OOM total count and headwire.rstp_tc overrides bridge sysfs.
+        fs::write(&paths.vmstat, "nr_free_pages 100\noom_kill 9\n").unwrap();
+        fs::write(&paths.rstp_tc, "7\n").unwrap();
+        let tel2 = collect_telemetry(&paths);
+        assert_eq!(tel2.oom_kill_count, 9);
+        assert_eq!(tel2.rstp_tc_count, 7);
+    }
+
+    #[test]
+    fn telemetry_drift_detection_clean_gateway_modified_and_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(dir.path().to_str().unwrap());
+        fs::create_dir_all(&paths.etc_config_dir).unwrap();
+        fs::create_dir_all(paths.running.as_path()).unwrap();
+
+        let net_base = b"config interface loopback\n";
+        let dhcp_base = b"config dnsmasq\n\toption ignore 1\n";
+        let dhcp_gw = b"config dnsmasq\n\toption authoritative 1\n";
+        let fw_base = b"config defaults\n";
+        let fw_gw = b"config defaults\n\toption masq 1\n";
+
+        let mut files = BTreeMap::new();
+        files.insert(
+            "config/network".to_string(),
+            hex::encode(Sha256::digest(net_base)),
+        );
+        files.insert(
+            "config/dhcp".to_string(),
+            hex::encode(Sha256::digest(dhcp_base)),
+        );
+        files.insert(
+            "gateway/dhcp".to_string(),
+            hex::encode(Sha256::digest(dhcp_gw)),
+        );
+        files.insert(
+            "config/firewall".to_string(),
+            hex::encode(Sha256::digest(fw_base)),
+        );
+        files.insert(
+            "gateway/firewall".to_string(),
+            hex::encode(Sha256::digest(fw_gw)),
+        );
+        let manifest = serde_json::json!({
+            "generation": 42,
+            "wire_id": "010203040506",
+            "files": files,
+        });
+        fs::write(
+            paths.running.join("manifest.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        // Clean non-gateway node.
+        fs::write(paths.etc_config_dir.join("network"), net_base).unwrap();
+        fs::write(paths.etc_config_dir.join("dhcp"), dhcp_base).unwrap();
+        fs::write(paths.etc_config_dir.join("firewall"), fw_base).unwrap();
+        let clean = collect_telemetry(&paths);
+        assert_eq!(clean.config_generation, Some(42));
+        assert!(!clean.config_drifted);
+        assert!(clean.drifted_files.is_empty());
+
+        // Promoted gateway using gateway/dhcp and gateway/firewall is NOT drifted.
+        fs::write(paths.etc_config_dir.join("dhcp"), dhcp_gw).unwrap();
+        fs::write(paths.etc_config_dir.join("firewall"), fw_gw).unwrap();
+        let gw = collect_telemetry(&paths);
+        assert!(!gw.config_drifted);
+        assert!(gw.drifted_files.is_empty());
+
+        // Modified network and missing firewall are reported as drifted.
+        fs::write(paths.etc_config_dir.join("network"), b"tampered\n").unwrap();
+        fs::remove_file(paths.etc_config_dir.join("firewall")).unwrap();
+        let drifted = collect_telemetry(&paths);
+        assert!(drifted.config_drifted);
+        assert_eq!(
+            drifted.drifted_files,
+            vec!["config/firewall".to_string(), "config/network".to_string()]
+        );
     }
 }

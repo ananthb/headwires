@@ -45,8 +45,9 @@ printf '#!/bin/sh\necho reboot >> "%s/rebooted"\n' "$P" > "$P/sbin/reboot"
 chmod +x "$P/sbin/headwire-apply" "$P/sbin/reboot"
 
 echo "== building headwire"
-cargo build --manifest-path "$repo/Cargo.toml" -p headwire --bin headwire >/dev/null
+cargo build --manifest-path "$repo/Cargo.toml" -p headwire --bin headwire --bin hwtest-cosign >/dev/null
 bin="${CARGO_TARGET_DIR:-$repo/target}/debug/headwire"
+cosign_helper="${CARGO_TARGET_DIR:-$repo/target}/debug/hwtest-cosign"
 
 ubusd -s "$sock" >/dev/null 2>&1 &
 ubusd_pid=$!
@@ -150,7 +151,7 @@ st=$(call status)
 printf '%s\n' "$st" | grep -q '"confirm_pending": false' || fail "confirm did not clear confirm_pending: $st"
 printf '%s\n' "$st" | grep -q '"generation": 42' || fail "confirm lost generation 42: $st"
 
-echo "== headwire.upgrade check: verifies SHA-256 + fwtool trailer + board compat"
+echo "== headwire.upgrade check: verifies SHA-256 + cosign + fwtool trailer + board compat"
 fw_img="$P/src/test-sysupgrade.bin"
 fw_meta='{"metadata_version":1,"supported_devices":["glinet,gl-mt3000"],"version":{"version":"25.12.5"}}'
 fw_meta_len=${#fw_meta}
@@ -166,14 +167,40 @@ fw_b3=$((fw_total & 255))
 } > "$fw_img"
 fw_sha=$(sha256sum "$fw_img" | awk '{print $1}')
 
+# Unsigned image must be refused.
+if call_upgrade check "{\"path\":\"$fw_img\",\"sha256\":\"$fw_sha\"}" >/dev/null 2>&1; then
+	fail "upgrade check accepted unsigned image"
+fi
+
+# Sign fixture with a freshly generated P-384 test keypair.
+"$cosign_helper" "$fw_img" "$P/etc/headwire/cosign.pub" "$fw_img.sigstore.json"
+
 chk=$(call_upgrade check "{\"path\":\"$fw_img\",\"sha256\":\"$fw_sha\"}")
 printf '%s\n' "$chk" | grep -q '"compatible": true' || fail "upgrade check not compatible: $chk"
 printf '%s\n' "$chk" | grep -q '"board": "glinet,gl-mt3000"' || fail "upgrade check wrong board: $chk"
 printf '%s\n' "$chk" | grep -q '"version": "25.12.5"' || fail "upgrade check wrong version: $chk"
 
+# Verify explicit bundle_b64 without sidecar also passes.
+fw_bundle_b64=$(base64 < "$fw_img.sigstore.json" | tr -d '\n')
+mv "$fw_img.sigstore.json" "$fw_img.sigstore.json.bak"
+if call_upgrade check "{\"path\":\"$fw_img\",\"sha256\":\"$fw_sha\"}" >/dev/null 2>&1; then
+	fail "upgrade check accepted image after sidecar removal"
+fi
+chk_b64=$(call_upgrade check "{\"path\":\"$fw_img\",\"sha256\":\"$fw_sha\",\"bundle_b64\":\"$fw_bundle_b64\"}")
+printf '%s\n' "$chk_b64" | grep -q '"compatible": true' || fail "upgrade check bundle_b64 not compatible: $chk_b64"
+mv "$fw_img.sigstore.json.bak" "$fw_img.sigstore.json"
+
 if call_upgrade check "{\"path\":\"$fw_img\",\"sha256\":\"0000000000000000000000000000000000000000000000000000000000000000\"}" >/dev/null 2>&1; then
 	fail "upgrade check accepted wrong sha256"
 fi
+
+# Wrong public key must be rejected.
+cp "$P/etc/headwire/cosign.pub" "$P/etc/headwire/cosign.pub.orig"
+"$cosign_helper" "$fw_img" "$P/etc/headwire/cosign.pub" "$P/src/other.sigstore.json"
+if call_upgrade check "{\"path\":\"$fw_img\",\"sha256\":\"$fw_sha\"}" >/dev/null 2>&1; then
+	fail "upgrade check accepted image signed by wrong key"
+fi
+mv "$P/etc/headwire/cosign.pub.orig" "$P/etc/headwire/cosign.pub"
 
 echo "== boot 6: bootstrap-only, then five minutes of uptime clears the count"
 stop

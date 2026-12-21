@@ -5,10 +5,12 @@ use std::io::Write;
 use std::os::unix::fs::{symlink, DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
 use base64::engine::general_purpose::STANDARD as B64_STANDARD;
 use base64::Engine;
+use serde::{Deserialize, Serialize};
 
 /// Cap on decoded inline tarball size (design §6.4).
 pub const HW_TARBALL_MAX: usize = 512 * 1024;
@@ -25,18 +27,30 @@ pub struct Paths {
     pub candidate: PathBuf,
     pub bootstrap: PathBuf,
     pub bootcount: PathBuf,
+    pub cosign_pub: PathBuf,
+    pub rollback_json: PathBuf,
     pub pending: PathBuf,
     pub booted: PathBuf,
     pub apply_tmp: PathBuf,
+    pub upgrade_stage_part: PathBuf,
+    pub upgrade_stage_final: PathBuf,
     pub apply_bin: PathBuf,
     pub reboot_bin: PathBuf,
     pub sysupgrade_bin: PathBuf,
     pub board_name: PathBuf,
     pub board_json: PathBuf,
+    pub openwrt_release: PathBuf,
+    pub os_release: PathBuf,
     pub meminfo: PathBuf,
+    pub vmstat: PathBuf,
+    pub oom_log: PathBuf,
+    pub rstp_tc: PathBuf,
+    pub bridge_tc: PathBuf,
+    pub etc_config_dir: PathBuf,
     pub wireless_config: PathBuf,
     pub ieee80211_dir: PathBuf,
     pub tar_bin: PathBuf,
+    pub dmesg_bin: PathBuf,
     pub tailscale_bin: PathBuf,
     pub ip_bin: PathBuf,
     pub ubus_sock: PathBuf,
@@ -66,18 +80,34 @@ impl Paths {
             candidate: join("/etc/headwire/config/candidate"),
             bootstrap: join("/etc/headwire/config/bootstrap"),
             bootcount: join("/etc/headwire/bootcount"),
+            cosign_pub: join("/etc/headwire/cosign.pub"),
+            rollback_json: join("/etc/headwire/rollback.json"),
             pending: join("/var/run/headwire.pending"),
             booted: join("/var/run/headwire.booted"),
             apply_tmp: join("/var/run/headwire-apply.tar.gz"),
+            upgrade_stage_part: join("/tmp/headwire-upgrade.bin.part"),
+            upgrade_stage_final: join("/tmp/headwire-upgrade.bin"),
             apply_bin: join("/sbin/headwire-apply"),
             reboot_bin: join("/sbin/reboot"),
             sysupgrade_bin: join("/sbin/sysupgrade"),
             board_name: join("/tmp/sysinfo/board_name"),
             board_json: join("/etc/board.json"),
+            openwrt_release: join("/etc/openwrt_release"),
+            os_release: join("/etc/os-release"),
             meminfo: join("/proc/meminfo"),
+            vmstat: join("/proc/vmstat"),
+            oom_log: join("/var/run/headwire.oom_log"),
+            rstp_tc: join("/var/run/headwire.rstp_tc"),
+            bridge_tc: join("/sys/class/net/br-fabric/bridge/topology_change_detected"),
+            etc_config_dir: join("/etc/config"),
             wireless_config: join("/etc/config/wireless"),
             ieee80211_dir: join("/sys/class/ieee80211"),
             tar_bin: join("/bin/tar"),
+            dmesg_bin: if p.is_empty() {
+                PathBuf::from("dmesg")
+            } else {
+                join("/bin/dmesg")
+            },
             tailscale_bin: if p.is_empty() {
                 PathBuf::from("tailscale")
             } else {
@@ -402,6 +432,72 @@ pub fn store_has_candidate(paths: &Paths) -> bool {
     link_target(&paths.candidate).is_some()
 }
 
+/// Persistent rollback counter and metadata stored at `<HW_PREFIX>/etc/headwire/rollback.json`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RollbackRecord {
+    #[serde(default)]
+    pub count: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_at_epoch_s: Option<u64>,
+}
+
+fn now_epoch_s() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Read `<HW_PREFIX>/etc/headwire/rollback.json`, returning default zeros if absent or invalid.
+pub fn rollback_read(paths: &Paths) -> RollbackRecord {
+    let Ok(bytes) = fs::read(&paths.rollback_json) else {
+        return RollbackRecord::default();
+    };
+    serde_json::from_slice(&bytes).unwrap_or_default()
+}
+
+/// Atomically increment and persist `<HW_PREFIX>/etc/headwire/rollback.json`.
+pub fn rollback_record(paths: &Paths, reason: &str) -> Result<RollbackRecord> {
+    mkdir_p_0700(&paths.root)?;
+    let prev = rollback_read(paths);
+    let rec = RollbackRecord {
+        count: prev.count.saturating_add(1),
+        last_reason: Some(reason.to_string()),
+        last_at_epoch_s: Some(now_epoch_s()),
+    };
+
+    let mut payload = serde_json::to_vec(&rec).context("serialize rollback record")?;
+    payload.push(b'\n');
+
+    let tmp = PathBuf::from(format!("{}.tmp", paths.rollback_json.display()));
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&tmp)
+        .with_context(|| format!("open {}", tmp.display()))?;
+    let write_res = f.write_all(&payload).and_then(|()| f.sync_all());
+    drop(f);
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("write/fsync {}", tmp.display()));
+    }
+    if let Err(e) = fs::rename(&tmp, &paths.rollback_json) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e).with_context(|| {
+            format!(
+                "rename {} -> {}",
+                tmp.display(),
+                paths.rollback_json.display()
+            )
+        });
+    }
+    Ok(rec)
+}
+
 /// Sync filesystems and invoke reboot when a rollback reload itself fails.
 pub fn hw_reboot(paths: &Paths, why: &str) {
     eprintln!("headwire: rebooting: {why}");
@@ -569,5 +665,24 @@ mod tests {
 
         fs::write(&p, r#"{"generation": "42"}"#).unwrap();
         assert_eq!(manifest_read_generation(&p), None);
+    }
+
+    #[test]
+    fn rollback_record_persists_and_increments() {
+        let (_dir, paths) = make_test_env();
+        let initial = rollback_read(&paths);
+        assert_eq!(initial, RollbackRecord::default());
+
+        let r1 = rollback_record(&paths, "confirm_timeout").unwrap();
+        assert_eq!(r1.count, 1);
+        assert_eq!(r1.last_reason.as_deref(), Some("confirm_timeout"));
+        assert!(r1.last_at_epoch_s.is_some());
+        assert_eq!(rollback_read(&paths), r1);
+
+        let r2 = rollback_record(&paths, "pending_crash").unwrap();
+        assert_eq!(r2.count, 2);
+        assert_eq!(r2.last_reason.as_deref(), Some("pending_crash"));
+        assert!(r2.last_at_epoch_s >= r1.last_at_epoch_s);
+        assert_eq!(rollback_read(&paths), r2);
     }
 }

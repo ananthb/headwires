@@ -17,6 +17,10 @@ path = "src/bin/test_dial.rs"
 name = "hwtest-provider"
 path = "src/bin/test_provider.rs"
 
+[[bin]]
+name = "hwtest-cosign"
+path = "src/bin/test_cosign.rs"
+
 [dependencies]
 anyhow = "1"
 base64 = "0.22"

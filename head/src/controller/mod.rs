@@ -10,21 +10,23 @@ pub use key::load_or_create_key;
 pub use tarball::pack_tarball;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
 use anyhow::{bail, Context, Result};
 use base64::Engine as _;
 use headwire_proto::dpp::DppRelayFrame;
+use headwire_proto::fabric::PATH_COST_NONE;
 use serde::Serialize;
 use serde_json::{Map, Value};
+use tokio::io::AsyncReadExt as _;
 use tokio::net::TcpListener;
 use tokio::sync::{watch, Mutex as AsyncMutex};
 use tokio::task::{JoinHandle, JoinSet};
 use tracing::{info, warn};
 
-use crate::{discovery, gateway, intent, registry, render, rf, ubus};
+use crate::{discovery, gateway, intent, registry, render, rf, telemetry, ubus, upgrade};
 
 /// Returned when an operation requires a connected WIRE session that is absent.
 #[derive(Debug, thiserror::Error)]
@@ -35,6 +37,11 @@ pub struct NoConnectedWireError(pub String);
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
 pub struct IntentAlreadyInitializedError(pub String);
+
+/// Returned when an upgrade run is requested while another upgrade is already running.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct UpgradeAlreadyRunningError(pub String);
 
 /// Parameters for initializing generation 1 via [`Controller::initial_setup`].
 #[derive(Debug, Clone)]
@@ -263,6 +270,14 @@ pub struct RfStatusSnapshot {
     pub roaming_summary: BTreeMap<String, WireRoamingSummary>,
 }
 
+/// Fleet telemetry and active alerts snapshot exposed by `GET /api/telemetry`
+/// and [`Controller::telemetry_snapshot`].
+#[derive(Debug, Clone, Serialize)]
+pub struct TelemetrySnapshot {
+    pub snapshots: Vec<telemetry::WireSnapshot>,
+    pub alerts: Vec<telemetry::Alert>,
+}
+
 /// Optional per-wire device lookup callback.
 pub type DeviceLookup = Arc<dyn Fn(&str) -> Option<render::Device> + Send + Sync>;
 
@@ -287,6 +302,7 @@ enum SessionReady {
 
 struct WireSession {
     wire_id: String,
+    seq: u64,
     session: Arc<gateway::Session>,
     feeder: gateway::StreamFeeder,
     ready_rx: watch::Receiver<SessionReady>,
@@ -294,15 +310,21 @@ struct WireSession {
 }
 
 struct ControllerInner {
+    state_dir: PathBuf,
     site_id: String,
     registry: Arc<registry::Registry>,
     intent: Arc<intent::Store>,
     rf: Arc<rf::RfStore>,
+    telemetry: Arc<telemetry::TelemetryStore>,
+    upgrades: Arc<upgrade::UpgradeStore>,
     device: Option<render::Device>,
     device_for: Option<DeviceLookup>,
     discovered_devices: StdMutex<HashMap<String, render::Device>>,
     reconcile_epoch: AtomicU64,
     pushed_epoch: StdMutex<HashMap<String, u64>>,
+    next_session_seq: AtomicU64,
+    next_upgrade_seq: AtomicU64,
+    active_upgrade: StdMutex<Option<(String, watch::Sender<bool>)>>,
     alerts: StdMutex<VecDeque<FabricAlert>>,
     dpp_relay_log: StdMutex<VecDeque<DppRelayEvent>>,
     disable_discovery: bool,
@@ -391,6 +413,8 @@ pub struct Controller {
     pub registry: Arc<registry::Registry>,
     pub intent: Arc<intent::Store>,
     pub rf: Arc<rf::RfStore>,
+    pub telemetry: Arc<telemetry::TelemetryStore>,
+    pub upgrades: Arc<upgrade::UpgradeStore>,
     pub gateway: Arc<gateway::Server>,
 
     inner: Arc<ControllerInner>,
@@ -398,8 +422,8 @@ pub struct Controller {
 
 impl Controller {
     /// Opens or initializes the controller's state directory (`head.key`,
-    /// `registry.db` + `signing.key`, `intent.db`, `rf.db` + `ft.key`) and
-    /// returns a ready [`Controller`].
+    /// `registry.db` + `signing.key`, `intent.db`, `rf.db` + `ft.key`,
+    /// `telemetry.db`, `upgrades.db`) and returns a ready [`Controller`].
     pub fn open(cfg: Config) -> Result<Self> {
         if cfg.state_dir.as_os_str().is_empty() {
             bail!("state directory is required");
@@ -423,16 +447,29 @@ impl Controller {
 
         let rf_store = Arc::new(rf::RfStore::open(&cfg.state_dir).context("open rf store")?);
 
+        let tel_store = Arc::new(
+            telemetry::TelemetryStore::open(&cfg.state_dir).context("open telemetry store")?,
+        );
+
+        let upg_store =
+            Arc::new(upgrade::UpgradeStore::open(&cfg.state_dir).context("open upgrade store")?);
+
         let inner = Arc::new(ControllerInner {
+            state_dir: cfg.state_dir.clone(),
             site_id: cfg.site_id.clone(),
             registry: Arc::clone(&reg),
             intent: Arc::clone(&store),
             rf: Arc::clone(&rf_store),
+            telemetry: Arc::clone(&tel_store),
+            upgrades: Arc::clone(&upg_store),
             device: cfg.device,
             device_for: cfg.device_for,
             discovered_devices: StdMutex::new(HashMap::new()),
             reconcile_epoch: AtomicU64::new(0),
             pushed_epoch: StdMutex::new(HashMap::new()),
+            next_session_seq: AtomicU64::new(1),
+            next_upgrade_seq: AtomicU64::new(1),
+            active_upgrade: StdMutex::new(None),
             alerts: StdMutex::new(VecDeque::new()),
             dpp_relay_log: StdMutex::new(VecDeque::new()),
             disable_discovery: cfg.disable_discovery,
@@ -468,6 +505,8 @@ impl Controller {
             registry: reg,
             intent: store,
             rf: rf_store,
+            telemetry: tel_store,
+            upgrades: upg_store,
             gateway: gw,
             inner,
         })
@@ -607,49 +646,7 @@ impl Controller {
         &self,
         wire_id: Option<&str>,
     ) -> Result<(Arc<WireSession>, Arc<ubus::Client>)> {
-        let ws = {
-            let tables = self.inner.sessions.lock().unwrap();
-            match wire_id.filter(|s| !s.is_empty()) {
-                Some(id) => {
-                    tables.by_wire.get(id).cloned().ok_or_else(|| {
-                        NoConnectedWireError(format!("wire {id} is not connected"))
-                    })?
-                }
-                None => {
-                    let mut ids: Vec<&String> = tables.by_wire.keys().collect();
-                    ids.sort();
-                    ids.first()
-                        .and_then(|id| tables.by_wire.get(*id).cloned())
-                        .ok_or_else(|| NoConnectedWireError("no wire is connected".to_string()))?
-                }
-            }
-        };
-
-        let mut rx = ws.ready_rx.clone();
-        let client = loop {
-            let state = rx.borrow().clone();
-            match state {
-                SessionReady::Pending => {
-                    tokio::select! {
-                        biased;
-                        _ = ws.session.wait_closed() => {
-                            return Err(NoConnectedWireError(format!("wire {} disconnected", ws.wire_id)).into());
-                        }
-                        res = rx.changed() => {
-                            if res.is_err() {
-                                return Err(NoConnectedWireError(format!("wire {} disconnected", ws.wire_id)).into());
-                            }
-                        }
-                    }
-                }
-                SessionReady::Ready(cl) => break cl,
-                SessionReady::Failed => {
-                    bail!("ubus session for wire {} is not ready", ws.wire_id);
-                }
-            }
-        };
-
-        Ok((ws, client))
+        wait_wire_client_inner(&self.inner, wire_id).await
     }
 
     /// Returns hardware info for the specified (or first connected) WIRE,
@@ -1249,8 +1246,32 @@ impl Controller {
             }
         });
 
+        let tel_inner = Arc::clone(&self.inner);
+        let mut tel_shutdown = shutdown.clone();
+        let tel_task = tokio::spawn(async move {
+            let interval = std::time::Duration::from_secs(telemetry::TELEMETRY_POLL_INTERVAL_SECS);
+            loop {
+                if *tel_shutdown.borrow() {
+                    break;
+                }
+                tokio::select! {
+                    _ = tokio::time::sleep(interval) => {
+                        if let Err(err) = collect_telemetry_inner(&tel_inner).await {
+                            warn!(%err, "periodic telemetry collection failed");
+                        }
+                    }
+                    res = tel_shutdown.changed() => {
+                        if res.is_err() || *tel_shutdown.borrow() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+
         let res = self.gateway.serve(listener, shutdown).await;
         replan_task.abort();
+        tel_task.abort();
         res
     }
 
@@ -1654,6 +1675,710 @@ impl Controller {
         self.reconcile_all().await;
         Ok(gen)
     }
+
+    /// Collects point-in-time §9 telemetry from every connected WIRE (and marks
+    /// disconnected intent WIREs as `connected = false`), ingests snapshots
+    /// into [`Self::telemetry`], and returns all updated snapshots sorted by
+    /// `wire_id`.
+    pub async fn collect_telemetry(&self) -> Result<Vec<telemetry::WireSnapshot>> {
+        collect_telemetry_inner(&self.inner).await
+    }
+
+    /// Returns all persisted WIRE telemetry snapshots and unacknowledged alerts.
+    pub fn telemetry_snapshot(&self) -> Result<TelemetrySnapshot> {
+        let snapshots = self
+            .telemetry
+            .snapshots()
+            .context("load telemetry snapshots")?;
+        let alerts = self
+            .telemetry
+            .alerts(false, 200)
+            .context("load telemetry alerts")?;
+        Ok(TelemetrySnapshot { snapshots, alerts })
+    }
+
+    /// Renders persisted WIRE telemetry snapshots and active alerts in
+    /// Prometheus 0.0.4 text exposition format.
+    pub fn prometheus_metrics(&self) -> Result<String> {
+        let snapshots = self
+            .telemetry
+            .snapshots()
+            .context("load telemetry snapshots")?;
+        let alerts = self
+            .telemetry
+            .alerts(false, 1000)
+            .context("load telemetry alerts")?;
+        Ok(telemetry::render_prometheus(&snapshots, &alerts))
+    }
+
+    /// Starts a depth-ordered §8 firmware upgrade run across all currently
+    /// connected WIREs in the background, returning the persisted initial
+    /// [`upgrade::UpgradeRun`] immediately.
+    pub async fn start_upgrade(&self, req: upgrade::UpgradeRequest) -> Result<upgrade::UpgradeRun> {
+        if req.target_release.trim().is_empty() {
+            bail!("target_release is required");
+        }
+        if let Some((active_id, _)) = self.inner.active_upgrade.lock().unwrap().as_ref() {
+            return Err(UpgradeAlreadyRunningError(format!(
+                "upgrade run {active_id} is already running"
+            ))
+            .into());
+        }
+
+        let nodes = gather_upgrade_nodes(&self.inner).await;
+        let waves = upgrade::compute_waves(&nodes);
+        upgrade::verify_wave_order(&waves, &nodes)?;
+
+        let seq = self.inner.next_upgrade_seq.fetch_add(1, Ordering::AcqRel);
+        let run_id = format!("upg-{}-{seq}", chrono::Utc::now().timestamp_millis());
+        let (abort_tx, mut abort_rx) = watch::channel(false);
+
+        let run = {
+            let mut active = self.inner.active_upgrade.lock().unwrap();
+            if let Some((active_id, _)) = active.as_ref() {
+                return Err(UpgradeAlreadyRunningError(format!(
+                    "upgrade run {active_id} is already running"
+                ))
+                .into());
+            }
+            let created = self
+                .inner
+                .upgrades
+                .create_run(&run_id, &req.target_release, &waves, &nodes)
+                .context("create upgrade run")?;
+            *active = Some((run_id.clone(), abort_tx));
+            created
+        };
+
+        let ops = Arc::clone(&self.inner);
+        let store = Arc::clone(&self.inner.upgrades);
+        let cache_dir = self.inner.state_dir.join("asu-cache");
+        let task_run_id = run_id.clone();
+        tokio::spawn(async move {
+            let _guard = ActiveUpgradeGuard {
+                inner: Arc::clone(&ops),
+                run_id: task_run_id.clone(),
+            };
+            if let Err(err) = upgrade::execute_prepared_upgrade_run(
+                &store,
+                &cache_dir,
+                &ops,
+                &task_run_id,
+                &nodes,
+                &waves,
+                &req,
+                &mut abort_rx,
+            )
+            .await
+            {
+                warn!(run_id = %task_run_id, %err, "upgrade run terminated with error");
+            }
+        });
+
+        Ok(run)
+    }
+
+    /// Signals the active upgrade run matching `run_id` to abort. Returns `true`
+    /// if `run_id` matched the currently active run.
+    pub fn abort_upgrade(&self, run_id: &str) -> Result<bool> {
+        let run_id = run_id.trim();
+        if run_id.is_empty() {
+            bail!("run_id is required");
+        }
+        let active = self.inner.active_upgrade.lock().unwrap();
+        if let Some((active_id, tx)) = active.as_ref() {
+            if active_id == run_id {
+                let _ = tx.send(true);
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Returns up to `limit` most recent persisted upgrade runs.
+    pub fn upgrade_runs(&self, limit: usize) -> Result<Vec<upgrade::UpgradeRun>> {
+        self.upgrades.list_runs(limit).context("list upgrade runs")
+    }
+
+    /// Returns a single persisted upgrade run by `run_id`, if present.
+    pub fn upgrade_run(&self, run_id: &str) -> Result<Option<upgrade::UpgradeRun>> {
+        self.upgrades.get_run(run_id).context("get upgrade run")
+    }
+}
+
+struct ActiveUpgradeGuard {
+    inner: Arc<ControllerInner>,
+    run_id: String,
+}
+
+impl Drop for ActiveUpgradeGuard {
+    fn drop(&mut self) {
+        let mut active = self.inner.active_upgrade.lock().unwrap();
+        if active.as_ref().is_some_and(|(id, _)| id == &self.run_id) {
+            *active = None;
+        }
+    }
+}
+
+async fn wait_wire_client_inner(
+    inner: &ControllerInner,
+    wire_id: Option<&str>,
+) -> Result<(Arc<WireSession>, Arc<ubus::Client>)> {
+    let ws = {
+        let tables = inner.sessions.lock().unwrap();
+        match wire_id.filter(|s| !s.is_empty()) {
+            Some(id) => tables
+                .by_wire
+                .get(id)
+                .cloned()
+                .ok_or_else(|| NoConnectedWireError(format!("wire {id} is not connected")))?,
+            None => {
+                let mut ids: Vec<&String> = tables.by_wire.keys().collect();
+                ids.sort();
+                ids.first()
+                    .and_then(|id| tables.by_wire.get(*id).cloned())
+                    .ok_or_else(|| NoConnectedWireError("no wire is connected".to_string()))?
+            }
+        }
+    };
+
+    let mut rx = ws.ready_rx.clone();
+    let client = loop {
+        let state = rx.borrow().clone();
+        match state {
+            SessionReady::Pending => {
+                tokio::select! {
+                    biased;
+                    _ = ws.session.wait_closed() => {
+                        return Err(NoConnectedWireError(format!("wire {} disconnected", ws.wire_id)).into());
+                    }
+                    res = rx.changed() => {
+                        if res.is_err() {
+                            return Err(NoConnectedWireError(format!("wire {} disconnected", ws.wire_id)).into());
+                        }
+                    }
+                }
+            }
+            SessionReady::Ready(cl) => break cl,
+            SessionReady::Failed => {
+                bail!("ubus session for wire {} is not ready", ws.wire_id);
+            }
+        }
+    };
+
+    Ok((ws, client))
+}
+
+async fn gather_upgrade_nodes(inner: &Arc<ControllerInner>) -> Vec<upgrade::WireNode> {
+    let list: Vec<Arc<WireSession>> = {
+        let tables = inner.sessions.lock().unwrap();
+        tables.by_wire.values().cloned().collect()
+    };
+
+    let mut join_set = JoinSet::new();
+    for ws in list {
+        let peer_inner = Arc::clone(inner);
+        join_set.spawn(async move {
+            let client = wait_session_ready(&ws).await?;
+            let dev = match peer_inner.cached_device_for_wire(&ws.wire_id) {
+                Some(d) => d,
+                None => match discover_device(&peer_inner, &ws.wire_id, &client).await {
+                    Ok(d) => d,
+                    Err(err) => {
+                        if !is_ubus_missing(&err) {
+                            warn!(wire_id = %ws.wire_id, %err, "device discovery failed while building upgrade nodes");
+                        }
+                        render::Device::default()
+                    }
+                },
+            };
+
+            let (parent_id, is_root, hop_count) = match tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                client.call("headwire.fabric", "status", Map::new()),
+            )
+            .await
+            {
+                Ok(Ok(reply)) => {
+                    let parent_id = reply
+                        .get("parent_id")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    let is_root = as_bool(reply.get("is_root"));
+                    let hop_count = as_i64(reply.get("hop_count"))
+                        .and_then(|v| u8::try_from(v).ok())
+                        .unwrap_or(0);
+                    (parent_id, is_root, hop_count)
+                }
+                Ok(Err(err)) if is_ubus_missing(&err) => (None, true, 0),
+                Ok(Err(err)) => {
+                    warn!(wire_id = %ws.wire_id, %err, "headwire.fabric status failed while planning upgrade");
+                    (None, false, 0)
+                }
+                Err(_) => {
+                    warn!(wire_id = %ws.wire_id, "headwire.fabric status timed out while planning upgrade");
+                    (None, false, 0)
+                }
+            };
+
+            Some(upgrade::WireNode {
+                wire_id: ws.wire_id.clone(),
+                parent_id,
+                is_root,
+                hop_count,
+                target: dev.target,
+                profile: dev.profile,
+                current_version: dev.firmware_version,
+            })
+        });
+    }
+
+    let mut nodes = Vec::new();
+    while let Some(res) = join_set.join_next().await {
+        if let Ok(Some(node)) = res {
+            nodes.push(node);
+        }
+    }
+    nodes.sort_by(|a, b| a.wire_id.cmp(&b.wire_id));
+    nodes
+}
+
+impl upgrade::UpgradeWireOps for Arc<ControllerInner> {
+    async fn stage_and_flash(
+        &self,
+        wire_id: &str,
+        image_path: &Path,
+        sha256: &str,
+        bundle_bytes: &[u8],
+    ) -> Result<()> {
+        let (ws, client) = wait_wire_client_inner(self, Some(wire_id)).await?;
+        let meta = tokio::fs::metadata(image_path)
+            .await
+            .with_context(|| format!("stat upgrade image {}", image_path.display()))?;
+        let total_size = meta.len();
+
+        let mut begin_args = Map::new();
+        begin_args.insert("sha256".to_string(), Value::String(sha256.to_string()));
+        begin_args.insert("total_size".to_string(), Value::from(total_size));
+        tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            client.call("headwire.upgrade", "stage_begin", begin_args),
+        )
+        .await
+        .context("headwire.upgrade stage_begin timed out")?
+        .context("headwire.upgrade stage_begin")?;
+
+        let stage_res: Result<String> = async {
+            let mut file = tokio::fs::File::open(image_path)
+                .await
+                .with_context(|| format!("open upgrade image {}", image_path.display()))?;
+            let mut buf = vec![0u8; upgrade::STAGE_CHUNK_BYTES];
+            let mut offset: u64 = 0;
+            loop {
+                let n = read_chunk(&mut file, &mut buf)
+                    .await
+                    .with_context(|| format!("read upgrade image {}", image_path.display()))?;
+                if n == 0 {
+                    break;
+                }
+                let mut chunk_args = Map::new();
+                chunk_args.insert("offset".to_string(), Value::from(offset));
+                chunk_args.insert(
+                    "data_b64".to_string(),
+                    Value::String(base64::engine::general_purpose::STANDARD.encode(&buf[..n])),
+                );
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(30),
+                    client.call("headwire.upgrade", "stage_chunk", chunk_args),
+                )
+                .await
+                .context("headwire.upgrade stage_chunk timed out")?
+                .context("headwire.upgrade stage_chunk")?;
+                offset += n as u64;
+            }
+
+            let mut finish_args = Map::new();
+            finish_args.insert(
+                "bundle_b64".to_string(),
+                Value::String(base64::engine::general_purpose::STANDARD.encode(bundle_bytes)),
+            );
+            let finish_reply = tokio::time::timeout(
+                std::time::Duration::from_secs(60),
+                client.call("headwire.upgrade", "stage_finish", finish_args),
+            )
+            .await
+            .context("headwire.upgrade stage_finish timed out")?
+            .context("headwire.upgrade stage_finish")?;
+
+            let staged_path = finish_reply
+                .get("path")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("/tmp/headwire-upgrade.bin")
+                .to_string();
+            Ok(staged_path)
+        }
+        .await;
+
+        let staged_path = match stage_res {
+            Ok(p) => p,
+            Err(err) => {
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    client.call("headwire.upgrade", "stage_abort", Map::new()),
+                )
+                .await;
+                return Err(err);
+            }
+        };
+
+        let mut flash_args = Map::new();
+        flash_args.insert("path".to_string(), Value::String(staged_path));
+        flash_args.insert("sha256".to_string(), Value::String(sha256.to_string()));
+        flash_args.insert("keep_config".to_string(), Value::Bool(true));
+
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            client.call("headwire.upgrade", "flash", flash_args),
+        )
+        .await
+        {
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(err)) if is_session_drop(&ws.session, &err) => {
+                info!(wire_id = %wire_id, %err, "session dropped during flash (expected reboot)");
+                Ok(())
+            }
+            Ok(Err(err)) => Err(err).context("headwire.upgrade flash"),
+            Err(_) => bail!("headwire.upgrade flash timed out"),
+        }
+    }
+
+    async fn check_wire_health(&self, wire_id: &str) -> Result<upgrade::WireHealth> {
+        let disconnected = upgrade::WireHealth {
+            connected: false,
+            session_seq: 0,
+            firmware_version: None,
+            uplink_finite: false,
+            confirm_pending: false,
+        };
+
+        let Some(ws) = self.sessions.lock().unwrap().by_wire.get(wire_id).cloned() else {
+            return Ok(disconnected);
+        };
+        if ws.session.is_closed() {
+            return Ok(disconnected);
+        }
+        let Some(client) = wait_session_ready(&ws).await else {
+            return Ok(disconnected);
+        };
+
+        let firmware_version = match tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            client.call("headwire.device", "info", Map::new()),
+        )
+        .await
+        {
+            Ok(Ok(reply)) => reply
+                .get("firmware_version")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            Ok(Err(err)) if is_ubus_missing(&err) => None,
+            Ok(Err(err)) if is_session_drop(&ws.session, &err) => return Ok(disconnected),
+            Ok(Err(err)) => {
+                warn!(wire_id = %wire_id, %err, "headwire.device info failed during health check");
+                None
+            }
+            Err(_) => {
+                warn!(wire_id = %wire_id, "headwire.device info timed out during health check");
+                None
+            }
+        };
+
+        let confirm_pending = match tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            client.call("headwire.safety", "status", Map::new()),
+        )
+        .await
+        {
+            Ok(Ok(reply)) => as_bool(reply.get("confirm_pending")),
+            Ok(Err(err)) if is_ubus_missing(&err) => false,
+            Ok(Err(err)) if is_session_drop(&ws.session, &err) => return Ok(disconnected),
+            Ok(Err(err)) => {
+                warn!(wire_id = %wire_id, %err, "headwire.safety status failed during health check");
+                false
+            }
+            Err(_) => {
+                warn!(wire_id = %wire_id, "headwire.safety status timed out during health check");
+                false
+            }
+        };
+
+        let uplink_finite = match tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            client.call("headwire.fabric", "status", Map::new()),
+        )
+        .await
+        {
+            Ok(Ok(reply)) => {
+                as_path_cost(reply.get("path_cost")).is_some_and(|c| c != PATH_COST_NONE)
+            }
+            Ok(Err(err)) if is_ubus_missing(&err) => true,
+            Ok(Err(err)) if is_session_drop(&ws.session, &err) => return Ok(disconnected),
+            Ok(Err(err)) => {
+                warn!(wire_id = %wire_id, %err, "headwire.fabric status failed during health check");
+                false
+            }
+            Err(_) => {
+                warn!(wire_id = %wire_id, "headwire.fabric status timed out during health check");
+                false
+            }
+        };
+
+        Ok(upgrade::WireHealth {
+            connected: true,
+            session_seq: ws.seq,
+            firmware_version,
+            uplink_finite,
+            confirm_pending,
+        })
+    }
+}
+
+async fn read_chunk(file: &mut tokio::fs::File, buf: &mut [u8]) -> std::io::Result<usize> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        let n = file.read(&mut buf[filled..]).await?;
+        if n == 0 {
+            break;
+        }
+        filled += n;
+    }
+    Ok(filled)
+}
+
+async fn collect_telemetry_inner(inner: &ControllerInner) -> Result<Vec<telemetry::WireSnapshot>> {
+    let expected_generation = inner.intent.current().ok().map(|(_, g)| g);
+    let intent_wire_ids: Vec<String> = inner
+        .intent
+        .current()
+        .ok()
+        .map(|(it, _)| it.wires.into_iter().map(|w| w.wire_id).collect())
+        .unwrap_or_default();
+
+    let list: Vec<Arc<WireSession>> = {
+        let tables = inner.sessions.lock().unwrap();
+        tables.by_wire.values().cloned().collect()
+    };
+
+    let mut join_set = JoinSet::new();
+    for ws in list {
+        join_set.spawn(async move {
+            let client = wait_session_ready(&ws).await?;
+            let mut snap = telemetry::WireSnapshot {
+                wire_id: ws.wire_id.clone(),
+                connected: true,
+                expected_generation,
+                ..Default::default()
+            };
+
+            // 1. headwire.device telemetry
+            match tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                client.call("headwire.device", "telemetry", Map::new()),
+            )
+            .await
+            {
+                Ok(Ok(reply)) => apply_device_telemetry(&mut snap, &reply),
+                Ok(Err(err)) if is_ubus_missing(&err) => {}
+                Ok(Err(err)) => {
+                    warn!(wire_id = %ws.wire_id, %err, "headwire.device telemetry failed");
+                }
+                Err(_) => {
+                    warn!(wire_id = %ws.wire_id, "headwire.device telemetry timed out");
+                }
+            }
+
+            // 2. headwire.fabric status
+            match tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                client.call("headwire.fabric", "status", Map::new()),
+            )
+            .await
+            {
+                Ok(Ok(reply)) => apply_fabric_telemetry(&mut snap, &reply),
+                Ok(Err(err)) if is_ubus_missing(&err) => {}
+                Ok(Err(err)) => {
+                    warn!(wire_id = %ws.wire_id, %err, "headwire.fabric status failed during telemetry poll");
+                }
+                Err(_) => {
+                    warn!(wire_id = %ws.wire_id, "headwire.fabric status timed out during telemetry poll");
+                }
+            }
+
+            // 3. headwire.backhaul status
+            match tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                client.call("headwire.backhaul", "status", Map::new()),
+            )
+            .await
+            {
+                Ok(Ok(reply)) => apply_backhaul_telemetry(&mut snap, &reply),
+                Ok(Err(err)) if is_ubus_missing(&err) => {}
+                Ok(Err(err)) => {
+                    warn!(wire_id = %ws.wire_id, %err, "headwire.backhaul status failed during telemetry poll");
+                }
+                Err(_) => {
+                    warn!(wire_id = %ws.wire_id, "headwire.backhaul status timed out during telemetry poll");
+                }
+            }
+
+            Some(snap)
+        });
+    }
+
+    let mut seen = std::collections::HashSet::new();
+    let mut snapshots = Vec::new();
+    while let Some(res) = join_set.join_next().await {
+        if let Ok(Some(mut snap)) = res {
+            seen.insert(snap.wire_id.clone());
+            inner
+                .telemetry
+                .ingest_snapshot(&mut snap)
+                .with_context(|| format!("ingest telemetry for {}", snap.wire_id))?;
+            snapshots.push(snap);
+        }
+    }
+
+    for wid in intent_wire_ids {
+        if !seen.contains(&wid) {
+            let mut snap = inner
+                .telemetry
+                .snapshot(&wid)
+                .with_context(|| format!("load previous telemetry for {wid}"))?
+                .unwrap_or_else(|| telemetry::WireSnapshot {
+                    wire_id: wid.clone(),
+                    ..Default::default()
+                });
+            snap.collected_at.clear();
+            snap.connected = false;
+            snap.expected_generation = expected_generation;
+            inner
+                .telemetry
+                .ingest_snapshot(&mut snap)
+                .with_context(|| format!("ingest disconnected telemetry for {wid}"))?;
+            snapshots.push(snap);
+        }
+    }
+
+    snapshots.sort_by(|a, b| a.wire_id.cmp(&b.wire_id));
+    Ok(snapshots)
+}
+
+fn apply_device_telemetry(snap: &mut telemetry::WireSnapshot, reply: &Map<String, Value>) {
+    snap.memtotal_kb = reply.get("memtotal_kb").and_then(Value::as_u64);
+    snap.memavailable_kb = reply.get("memavailable_kb").and_then(Value::as_u64);
+    if let Some(d) = reply.get("degraded").and_then(Value::as_bool) {
+        snap.degraded = Some(d);
+    }
+    if let Some(c) = reply.get("oom_kill_count").and_then(Value::as_u64) {
+        snap.oom_kill_count = c;
+    }
+    if let Some(val) = reply.get("oom_kills") {
+        if let Ok(entries) = serde_json::from_value::<Vec<telemetry::OomKillEntry>>(val.clone()) {
+            snap.oom_kills = entries;
+        }
+    }
+    if let Some(tc) = reply.get("rstp_tc_count").and_then(Value::as_u64) {
+        snap.rstp_tc_count = tc;
+    }
+    snap.config_generation = reply.get("config_generation").and_then(Value::as_u64);
+    if let Some(drifted) = reply.get("config_drifted").and_then(Value::as_bool) {
+        snap.config_drifted = drifted;
+    }
+    if let Some(val) = reply.get("drifted_files") {
+        if let Ok(files) = serde_json::from_value::<Vec<String>>(val.clone()) {
+            snap.drifted_files = files;
+        }
+    }
+    if let Some(rb) = reply.get("rollback_count").and_then(Value::as_u64) {
+        snap.rollback_count = rb;
+    }
+    snap.last_rollback_reason = reply
+        .get("last_rollback_reason")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    snap.firmware_version = reply
+        .get("firmware_version")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+}
+
+fn apply_fabric_telemetry(snap: &mut telemetry::WireSnapshot, reply: &Map<String, Value>) {
+    if let Some(v) = reply.get("gateway_eligible").and_then(Value::as_bool) {
+        snap.gateway_eligible = Some(v);
+    }
+    if let Some(v) = reply.get("parent_eligible").and_then(Value::as_bool) {
+        snap.parent_eligible = Some(v);
+    }
+    if let Some(v) = reply.get("degraded").and_then(Value::as_bool) {
+        snap.degraded = Some(snap.degraded.unwrap_or(false) || v);
+    }
+    snap.uplink_state = reply
+        .get("uplink_state")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    snap.path_cost = as_path_cost(reply.get("path_cost"));
+    snap.parent_id = reply
+        .get("parent_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    snap.hop_count = as_i64(reply.get("hop_count")).and_then(|v| u8::try_from(v).ok());
+    if let Some(dc) = as_i64(reply.get("downstream_count")).and_then(|v| u32::try_from(v).ok()) {
+        snap.downstream_count = dc;
+    }
+}
+
+fn apply_backhaul_telemetry(snap: &mut telemetry::WireSnapshot, reply: &Map<String, Value>) {
+    let rate = reply
+        .get("incumbent_parent")
+        .and_then(|p| p.get("phy_rate_mbps"))
+        .or_else(|| reply.get("backhaul_phy_rate_mbps"))
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+        .filter(|&v| v > 0);
+    if rate.is_some() {
+        snap.backhaul_phy_rate_mbps = rate;
+    }
+}
+
+fn as_path_cost(v: Option<&Value>) -> Option<u32> {
+    match v {
+        Some(Value::Number(n)) => {
+            if let Some(u) = n.as_u64() {
+                if u >= u64::from(PATH_COST_NONE) {
+                    Some(PATH_COST_NONE)
+                } else {
+                    Some(u as u32)
+                }
+            } else if let Some(i) = n.as_i64() {
+                if i < 0 {
+                    Some(PATH_COST_NONE)
+                } else {
+                    Some(i.min(i64::from(u32::MAX)) as u32)
+                }
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
 }
 
 async fn reconcile_all_inner(inner: &Arc<ControllerInner>) {
@@ -1862,9 +2587,11 @@ fn on_session_up_impl(inner: Arc<ControllerInner>, sess: Arc<gateway::Session>) 
     let conn = gateway::StreamConn::new(Arc::clone(&sess));
     let feeder = conn.feeder();
     let (ready_tx, ready_rx) = watch::channel(SessionReady::Pending);
+    let seq = inner.next_session_seq.fetch_add(1, Ordering::AcqRel);
 
     let ws = Arc::new(WireSession {
         wire_id: sess.wire_id.clone(),
+        seq,
         session: Arc::clone(&sess),
         feeder,
         ready_rx,
@@ -1988,6 +2715,10 @@ async fn sync_fabric_on_connect(
 ) -> Vec<JoinHandle<()>> {
     let mut handles = Vec::new();
 
+    let has_safety = client
+        .lookup("headwire.safety")
+        .await
+        .is_ok_and(|objs| !objs.is_empty());
     let has_fabric = client
         .lookup("headwire.fabric")
         .await
@@ -2003,6 +2734,13 @@ async fn sync_fabric_on_connect(
         let _ = fetch_device_and_deliver_dpp(&inner, &wire_id, &client, false).await;
     }
 
+    if has_safety {
+        handles.push(tokio::spawn(subscribe_safety(
+            Arc::clone(&inner),
+            wire_id.clone(),
+            Arc::clone(&client),
+        )));
+    }
     if has_fabric {
         if let Some(h) =
             subscribe_fabric(Arc::clone(&inner), wire_id.clone(), Arc::clone(&client)).await
@@ -2016,6 +2754,78 @@ async fn sync_fabric_on_connect(
         }
     }
     handles
+}
+
+fn classify_fabric_alert(
+    data: &Map<String, Value>,
+    message: &str,
+) -> (telemetry::AlertSeverity, String) {
+    let explicit_kind = data
+        .get("kind")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let lower_msg = message.to_ascii_lowercase();
+    if explicit_kind == Some("wired_to_wireless") || lower_msg.contains("wired_to_wireless") {
+        (
+            telemetry::AlertSeverity::Error,
+            "wired_to_wireless".to_string(),
+        )
+    } else if explicit_kind == Some("rogue_dhcp")
+        || lower_msg.contains("rogue dhcp")
+        || lower_msg.contains("rogue_dhcp")
+    {
+        (telemetry::AlertSeverity::Critical, "rogue_dhcp".to_string())
+    } else {
+        (
+            telemetry::AlertSeverity::Warning,
+            explicit_kind.unwrap_or("fabric_alert").to_string(),
+        )
+    }
+}
+
+async fn subscribe_safety(inner: Arc<ControllerInner>, wire_id: String, client: Arc<ubus::Client>) {
+    let mut rx = match tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        client.subscribe("headwire.safety"),
+    )
+    .await
+    {
+        Ok(Ok(rx)) => rx,
+        Ok(Err(err)) if is_ubus_missing(&err) => return,
+        Ok(Err(err)) => {
+            warn!(wire_id = %wire_id, %err, "subscribe headwire.safety failed");
+            return;
+        }
+        Err(_) => {
+            warn!(wire_id = %wire_id, "subscribe headwire.safety timed out");
+            return;
+        }
+    };
+
+    while let Some(note) = rx.recv().await {
+        if note.method == "rollback" {
+            let reason = note
+                .data
+                .get("reason")
+                .or_else(|| note.data.get("message"))
+                .and_then(Value::as_str)
+                .unwrap_or("confirm_timeout");
+            let msg = match note.data.get("count").and_then(Value::as_u64) {
+                Some(count) => format!("watchdog rollback #{count}: {reason}"),
+                None => format!("watchdog rollback: {reason}"),
+            };
+            warn!(wire_id = %wire_id, alert = %msg, "safety rollback notification");
+            if let Err(err) = inner.telemetry.record_alert(
+                &wire_id,
+                telemetry::AlertSeverity::Critical,
+                "watchdog_rollback",
+                &msg,
+            ) {
+                warn!(wire_id = %wire_id, %err, "failed to persist watchdog_rollback alert");
+            }
+        }
+    }
 }
 
 async fn subscribe_fabric(
@@ -2118,7 +2928,14 @@ async fn subscribe_fabric(
                         .and_then(Value::as_str)
                         .map(str::to_string)
                         .unwrap_or_else(|| Value::Object(note.data.clone()).to_string());
-                    warn!(wire_id = %wire_id, alert = %message, "fabric alert");
+                    let (severity, kind) = classify_fabric_alert(&note.data, &message);
+                    warn!(wire_id = %wire_id, %kind, alert = %message, "fabric alert");
+                    if let Err(err) = inner
+                        .telemetry
+                        .record_alert(&wire_id, severity, &kind, &message)
+                    {
+                        warn!(wire_id = %wire_id, %err, "failed to persist fabric alert");
+                    }
                     inner.push_alert(wire_id.clone(), message);
                 }
                 _ => {}
@@ -2153,23 +2970,46 @@ async fn subscribe_backhaul(
 
     let handle = tokio::spawn(async move {
         while let Some(note) = rx.recv().await {
-            if note.method == "dpp_relay_rx" {
-                match serde_json::from_value::<DppRelayFrame>(Value::Object(note.data.clone())) {
-                    Ok(frame) => {
-                        info!(
-                            wire_id = %wire_id,
-                            enrollee_mac = %frame.enrollee_mac,
-                            freq_mhz = frame.freq_mhz,
-                            frame_type = frame.frame_type,
-                            bootstrap_method = %frame.bootstrap_method,
-                            "received OTA DPP relay frame"
-                        );
-                        inner.push_dpp_relay(wire_id.clone(), frame);
-                    }
-                    Err(err) => {
-                        warn!(wire_id = %wire_id, %err, "malformed dpp_relay_rx payload");
+            match note.method.as_str() {
+                "dpp_relay_rx" => {
+                    match serde_json::from_value::<DppRelayFrame>(Value::Object(note.data.clone()))
+                    {
+                        Ok(frame) => {
+                            info!(
+                                wire_id = %wire_id,
+                                enrollee_mac = %frame.enrollee_mac,
+                                freq_mhz = frame.freq_mhz,
+                                frame_type = frame.frame_type,
+                                bootstrap_method = %frame.bootstrap_method,
+                                "received OTA DPP relay frame"
+                            );
+                            inner.push_dpp_relay(wire_id.clone(), frame);
+                        }
+                        Err(err) => {
+                            warn!(wire_id = %wire_id, %err, "malformed dpp_relay_rx payload");
+                        }
                     }
                 }
+                "parent_change" => {
+                    let old_parent = note
+                        .data
+                        .get("old_parent")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty());
+                    let new_parent = note
+                        .data
+                        .get("new_parent")
+                        .or_else(|| note.data.get("parent_id"))
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty());
+                    if let Err(err) = inner
+                        .telemetry
+                        .record_reparent(&wire_id, old_parent, new_parent)
+                    {
+                        warn!(wire_id = %wire_id, %err, "failed to persist reparent event");
+                    }
+                }
+                _ => {}
             }
         }
     });
@@ -2505,7 +3345,7 @@ async fn reconcile(
 }
 
 fn is_session_drop(session: &gateway::Session, err: &anyhow::Error) -> bool {
-    if err.downcast_ref::<ubus::StatusError>().is_some() {
+    if err.chain().any(|cause| cause.is::<ubus::StatusError>()) {
         return false;
     }
     if session.is_closed() {
@@ -2916,6 +3756,11 @@ pub(crate) mod tests {
                         put_plain_attr_u32(&mut st, ATTR_STATUS, 0);
                         self.write_ubus_msg(UBUS_MSG_STATUS, seq, obj_id, &st);
                     }
+                    6 | 8 => {
+                        let mut st = Vec::new();
+                        put_plain_attr_u32(&mut st, ATTR_STATUS, ubus::STATUS_NOT_FOUND as u32);
+                        self.write_ubus_msg(UBUS_MSG_STATUS, seq, 0, &st);
+                    }
                     _ => {}
                 }
             }
@@ -3007,6 +3852,11 @@ pub(crate) mod tests {
                         put_plain_attr_u32(&mut st, ATTR_STATUS, 0);
                         self.write_ubus_msg(UBUS_MSG_STATUS, seq, obj_id, &st);
                     }
+                    6 | 8 => {
+                        let mut st = Vec::new();
+                        put_plain_attr_u32(&mut st, ATTR_STATUS, ubus::STATUS_NOT_FOUND as u32);
+                        self.write_ubus_msg(UBUS_MSG_STATUS, seq, 0, &st);
+                    }
                     _ => {}
                 }
             }
@@ -3031,31 +3881,33 @@ pub(crate) mod tests {
             const ATTR_OBJ_PATH: u8 = 2;
             const ATTR_OBJ_ID: u8 = 3;
             const ATTR_METHOD: u8 = 4;
+            const ATTR_TARGET: u8 = headwire_proto::ubus::UBUS_ATTR_TARGET;
             const ATTR_DATA: u8 = 7;
 
             const SAFETY_OBJ_ID: u32 = 0x1234_5678;
             const DEVICE_OBJ_ID: u32 = 0x1234_5679;
             const TAILSCALE_OBJ_ID: u32 = 0x1234_567a;
             const FABRIC_OBJ_ID: u32 = 0x1234_567b;
-            const SUB_OBJ_ID: u32 = 0x2000_0001;
 
             self.write_ubus_msg(UBUS_MSG_HELLO, 0, 1, &[]);
 
-            let mut subscribed = false;
+            let mut next_sub_id: u32 = 0x2000_0001;
+            let mut fabric_sub_id: Option<u32> = None;
             let mut queued_notes: VecDeque<(String, Map<String, Value>)> = VecDeque::new();
             let mut note_seq: u16 = 1;
 
-            let send_note = |mw: &Self, seq: &mut u16, method: &str, data: &Map<String, Value>| {
-                if let Ok(enc) = ubus::encode_msg(data) {
-                    let mut inv = Vec::new();
-                    put_plain_attr_u32(&mut inv, ATTR_OBJ_ID, SUB_OBJ_ID);
-                    put_plain_attr_string(&mut inv, ATTR_METHOD, method);
-                    put_plain_attr(&mut inv, ATTR_DATA, &enc);
-                    let s = *seq;
-                    *seq = seq.wrapping_add(1);
-                    mw.write_ubus_msg(UBUS_MSG_INVOKE, s, FABRIC_OBJ_ID, &inv);
-                }
-            };
+            let send_note =
+                |mw: &Self, seq: &mut u16, sub_id: u32, method: &str, data: &Map<String, Value>| {
+                    if let Ok(enc) = ubus::encode_msg(data) {
+                        let mut inv = Vec::new();
+                        put_plain_attr_u32(&mut inv, ATTR_OBJ_ID, sub_id);
+                        put_plain_attr_string(&mut inv, ATTR_METHOD, method);
+                        put_plain_attr(&mut inv, ATTR_DATA, &enc);
+                        let s = *seq;
+                        *seq = seq.wrapping_add(1);
+                        mw.write_ubus_msg(UBUS_MSG_INVOKE, s, FABRIC_OBJ_ID, &inv);
+                    }
+                };
 
             loop {
                 tokio::select! {
@@ -3090,20 +3942,36 @@ pub(crate) mod tests {
                                 self.write_ubus_msg(UBUS_MSG_STATUS, seq, 0, &st);
                             }
                             UBUS_MSG_ADD_OBJECT => {
+                                let sub_id = next_sub_id;
+                                next_sub_id += 1;
                                 let mut data = Vec::new();
-                                put_plain_attr_u32(&mut data, ATTR_OBJ_ID, SUB_OBJ_ID);
+                                put_plain_attr_u32(&mut data, ATTR_OBJ_ID, sub_id);
                                 self.write_ubus_msg(UBUS_MSG_DATA, seq, 0, &data);
                                 let mut st = Vec::new();
                                 put_plain_attr_u32(&mut st, ATTR_STATUS, 0);
                                 self.write_ubus_msg(UBUS_MSG_STATUS, seq, 0, &st);
                             }
                             UBUS_MSG_SUBSCRIBE => {
-                                subscribed = true;
+                                let sub_id = attrs
+                                    .get(&ATTR_OBJ_ID)
+                                    .filter(|raw| raw.len() >= 4)
+                                    .map(|raw| u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]))
+                                    .unwrap_or(0);
+                                let target_id = attrs
+                                    .get(&ATTR_TARGET)
+                                    .filter(|raw| raw.len() >= 4)
+                                    .map(|raw| u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]))
+                                    .unwrap_or(FABRIC_OBJ_ID);
+                                if target_id == FABRIC_OBJ_ID && sub_id != 0 {
+                                    fabric_sub_id = Some(sub_id);
+                                }
                                 let mut st = Vec::new();
                                 put_plain_attr_u32(&mut st, ATTR_STATUS, 0);
                                 self.write_ubus_msg(UBUS_MSG_STATUS, seq, 0, &st);
-                                while let Some((m, d)) = queued_notes.pop_front() {
-                                    send_note(&self, &mut note_seq, &m, &d);
+                                if let Some(sid) = fabric_sub_id {
+                                    while let Some((m, d)) = queued_notes.pop_front() {
+                                        send_note(&self, &mut note_seq, sid, &m, &d);
+                                    }
                                 }
                             }
                             UBUS_MSG_INVOKE => {
@@ -3147,8 +4015,8 @@ pub(crate) mod tests {
                         }
                     }
                     Some((method, data)) = notify_rx.recv() => {
-                        if subscribed {
-                            send_note(&self, &mut note_seq, &method, &data);
+                        if let Some(sid) = fabric_sub_id {
+                            send_note(&self, &mut note_seq, sid, &method, &data);
                         } else {
                             queued_notes.push_back((method, data));
                         }
@@ -3210,6 +4078,7 @@ pub(crate) mod tests {
             };
 
             let target_id_for = |obj: &str| match obj {
+                "headwire.safety" => SAFETY_OBJ_ID,
                 "headwire.backhaul" => BACKHAUL_OBJ_ID,
                 _ => FABRIC_OBJ_ID,
             };
@@ -4456,6 +5325,700 @@ pub(crate) mod tests {
 
         let _ = mw_a_close.send(true);
         let _ = mw_b_close.send(true);
+        let _ = shutdown_tx.send(true);
+        ctrl.close();
+    }
+
+    impl MockWire {
+        pub(crate) async fn serve_mock_ubus_full<F>(
+            mut self,
+            mut notify_rx: mpsc::Receiver<(String, String, Map<String, Value>)>,
+            mut handler: F,
+        ) where
+            F: FnMut(
+                &str,
+                &str,
+                Option<&Map<String, Value>>,
+            ) -> (Option<Map<String, Value>>, i32, bool),
+        {
+            const UBUS_MSG_HELLO: u8 = 0;
+            const UBUS_MSG_STATUS: u8 = 1;
+            const UBUS_MSG_DATA: u8 = 2;
+            const UBUS_MSG_LOOKUP: u8 = 4;
+            const UBUS_MSG_INVOKE: u8 = 5;
+            const UBUS_MSG_ADD_OBJECT: u8 = 6;
+            const UBUS_MSG_SUBSCRIBE: u8 = 8;
+
+            const ATTR_STATUS: u8 = 1;
+            const ATTR_OBJ_PATH: u8 = 2;
+            const ATTR_OBJ_ID: u8 = 3;
+            const ATTR_METHOD: u8 = 4;
+            const ATTR_TARGET: u8 = headwire_proto::ubus::UBUS_ATTR_TARGET;
+            const ATTR_DATA: u8 = 7;
+
+            const SAFETY_OBJ_ID: u32 = 0x1234_5678;
+            const DEVICE_OBJ_ID: u32 = 0x1234_5679;
+            const TAILSCALE_OBJ_ID: u32 = 0x1234_567a;
+            const FABRIC_OBJ_ID: u32 = 0x1234_567b;
+            const BACKHAUL_OBJ_ID: u32 = 0x1234_567c;
+            const UPGRADE_OBJ_ID: u32 = 0x1234_567e;
+
+            self.write_ubus_msg(UBUS_MSG_HELLO, 0, 1, &[]);
+
+            let mut next_sub_id: u32 = 0x2000_0001;
+            let mut subs: HashMap<u32, u32> = HashMap::new();
+            let mut queued_notes: VecDeque<(String, String, Map<String, Value>)> = VecDeque::new();
+            let mut note_seq: u16 = 1;
+
+            let send_note = |mw: &Self,
+                             seq: &mut u16,
+                             target: u32,
+                             sub_id: u32,
+                             method: &str,
+                             data: &Map<String, Value>| {
+                if let Ok(enc) = ubus::encode_msg(data) {
+                    let mut inv = Vec::new();
+                    put_plain_attr_u32(&mut inv, ATTR_OBJ_ID, sub_id);
+                    put_plain_attr_string(&mut inv, ATTR_METHOD, method);
+                    put_plain_attr(&mut inv, ATTR_DATA, &enc);
+                    let s = *seq;
+                    *seq = seq.wrapping_add(1);
+                    mw.write_ubus_msg(UBUS_MSG_INVOKE, s, target, &inv);
+                }
+            };
+
+            let target_id_for = |obj: &str| match obj {
+                "headwire.safety" => SAFETY_OBJ_ID,
+                "headwire.backhaul" => BACKHAUL_OBJ_ID,
+                "headwire.upgrade" => UPGRADE_OBJ_ID,
+                _ => FABRIC_OBJ_ID,
+            };
+
+            loop {
+                tokio::select! {
+                    biased;
+                    msg = self.read_ubus_msg() => {
+                        let Ok((typ, seq, _peer, body)) = msg else {
+                            break;
+                        };
+                        let attrs = parse_plain_attrs(&body);
+                        match typ {
+                            UBUS_MSG_LOOKUP => {
+                                let path = attrs
+                                    .get(&ATTR_OBJ_PATH)
+                                    .and_then(|raw| raw.strip_suffix(&[0]))
+                                    .map(|b| String::from_utf8_lossy(b).into_owned())
+                                    .unwrap_or_default();
+                                for (name, id) in [
+                                    ("headwire.safety", SAFETY_OBJ_ID),
+                                    ("headwire.device", DEVICE_OBJ_ID),
+                                    ("headwire.tailscale", TAILSCALE_OBJ_ID),
+                                    ("headwire.fabric", FABRIC_OBJ_ID),
+                                    ("headwire.backhaul", BACKHAUL_OBJ_ID),
+                                    ("headwire.upgrade", UPGRADE_OBJ_ID),
+                                ] {
+                                    if path.is_empty() || path == name {
+                                        let mut data = Vec::new();
+                                        put_plain_attr_string(&mut data, ATTR_OBJ_PATH, name);
+                                        put_plain_attr_u32(&mut data, ATTR_OBJ_ID, id);
+                                        self.write_ubus_msg(UBUS_MSG_DATA, seq, 0, &data);
+                                    }
+                                }
+                                let mut st = Vec::new();
+                                put_plain_attr_u32(&mut st, ATTR_STATUS, 0);
+                                self.write_ubus_msg(UBUS_MSG_STATUS, seq, 0, &st);
+                            }
+                            UBUS_MSG_ADD_OBJECT => {
+                                let sub_id = next_sub_id;
+                                next_sub_id += 1;
+                                let mut data = Vec::new();
+                                put_plain_attr_u32(&mut data, ATTR_OBJ_ID, sub_id);
+                                self.write_ubus_msg(UBUS_MSG_DATA, seq, 0, &data);
+                                let mut st = Vec::new();
+                                put_plain_attr_u32(&mut st, ATTR_STATUS, 0);
+                                self.write_ubus_msg(UBUS_MSG_STATUS, seq, 0, &st);
+                            }
+                            UBUS_MSG_SUBSCRIBE => {
+                                let sub_id = attrs
+                                    .get(&ATTR_OBJ_ID)
+                                    .filter(|raw| raw.len() >= 4)
+                                    .map(|raw| u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]))
+                                    .unwrap_or(0);
+                                let target_id = attrs
+                                    .get(&ATTR_TARGET)
+                                    .filter(|raw| raw.len() >= 4)
+                                    .map(|raw| u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]))
+                                    .unwrap_or(FABRIC_OBJ_ID);
+                                if sub_id != 0 {
+                                    subs.insert(target_id, sub_id);
+                                }
+                                let mut st = Vec::new();
+                                put_plain_attr_u32(&mut st, ATTR_STATUS, 0);
+                                self.write_ubus_msg(UBUS_MSG_STATUS, seq, 0, &st);
+
+                                let pending = std::mem::take(&mut queued_notes);
+                                for (obj, method, data) in pending {
+                                    let tid = target_id_for(&obj);
+                                    if let Some(&sid) = subs.get(&tid) {
+                                        send_note(&self, &mut note_seq, tid, sid, &method, &data);
+                                    } else {
+                                        queued_notes.push_back((obj, method, data));
+                                    }
+                                }
+                            }
+                            UBUS_MSG_INVOKE => {
+                                let obj_id = attrs
+                                    .get(&ATTR_OBJ_ID)
+                                    .filter(|raw| raw.len() >= 4)
+                                    .map(|raw| u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]))
+                                    .unwrap_or(SAFETY_OBJ_ID);
+                                let obj_name = match obj_id {
+                                    DEVICE_OBJ_ID => "headwire.device",
+                                    TAILSCALE_OBJ_ID => "headwire.tailscale",
+                                    FABRIC_OBJ_ID => "headwire.fabric",
+                                    BACKHAUL_OBJ_ID => "headwire.backhaul",
+                                    UPGRADE_OBJ_ID => "headwire.upgrade",
+                                    _ => "headwire.safety",
+                                };
+                                let method = attrs
+                                    .get(&ATTR_METHOD)
+                                    .and_then(|raw| raw.strip_suffix(&[0]))
+                                    .map(|b| String::from_utf8_lossy(b).into_owned())
+                                    .unwrap_or_default();
+                                let args = attrs
+                                    .get(&ATTR_DATA)
+                                    .and_then(|raw| ubus::decode_msg(raw).ok());
+
+                                let (reply, status, drop_conn) =
+                                    handler(obj_name, &method, args.as_ref());
+                                if drop_conn {
+                                    self.close();
+                                    return;
+                                }
+                                if let Some(reply_map) = reply {
+                                    if let Ok(enc) = ubus::encode_msg(&reply_map) {
+                                        let mut resp = Vec::new();
+                                        put_plain_attr(&mut resp, ATTR_DATA, &enc);
+                                        self.write_ubus_msg(UBUS_MSG_DATA, seq, obj_id, &resp);
+                                    }
+                                }
+                                let mut st = Vec::new();
+                                put_plain_attr_u32(&mut st, ATTR_STATUS, status as u32);
+                                self.write_ubus_msg(UBUS_MSG_STATUS, seq, obj_id, &st);
+                            }
+                            _ => {}
+                        }
+                    }
+                    Some((obj, method, data)) = notify_rx.recv() => {
+                        let tid = target_id_for(&obj);
+                        if let Some(&sid) = subs.get(&tid) {
+                            send_note(&self, &mut note_seq, tid, sid, &method, &data);
+                        } else {
+                            queued_notes.push_back((obj, method, data));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_telemetry_collection_subscriptions_and_prometheus() {
+        const SITE_ID: &str = "tel-site";
+        let dir = TempDir::new().unwrap();
+        let ctrl = Arc::new(
+            Controller::open(Config {
+                state_dir: dir.path().to_path_buf(),
+                site_id: SITE_ID.to_string(),
+                device: None,
+                device_for: None,
+                disable_discovery: true,
+            })
+            .unwrap(),
+        );
+
+        let key_a = gateway::generate_keypair();
+        let key_b = gateway::generate_keypair();
+        let pa = ctrl
+            .registry
+            .report_pending(&key_a.public, "self", "lan1")
+            .unwrap()
+            .unwrap();
+        let pb = ctrl
+            .registry
+            .report_pending(&key_b.public, "self", "lan1")
+            .unwrap()
+            .unwrap();
+        ctrl.registry.approve(&pa.wire_id, "tester").unwrap();
+        ctrl.registry.approve(&pb.wire_id, "tester").unwrap();
+
+        let it = intent::Intent {
+            site: intent::Site {
+                site_id: SITE_ID.to_string(),
+                name: "Telemetry".to_string(),
+                domain: "lan".to_string(),
+                country: "US".to_string(),
+                mgmt_vlan: 4094,
+                meshing: true,
+                ..Default::default()
+            },
+            wires: vec![
+                intent::Wire {
+                    wire_id: pa.wire_id.clone(),
+                    pubkey: hex::encode(key_a.public),
+                    name: "ap-a".to_string(),
+                    ..Default::default()
+                },
+                intent::Wire {
+                    wire_id: pb.wire_id.clone(),
+                    pubkey: hex::encode(key_b.public),
+                    name: "ap-b".to_string(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let gen1 = ctrl.intent.propose(&it, "tester", "initial").unwrap();
+        let gen2 = ctrl.intent.propose(&it, "tester", "second").unwrap();
+        assert!(gen2 > gen1);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let gw = Arc::clone(&ctrl.gateway);
+        tokio::spawn(async move {
+            let _ = gw.serve(listener, shutdown_rx).await;
+        });
+
+        let (note_tx, note_rx) = mpsc::channel::<(String, String, Map<String, Value>)>(16);
+        let parent_id_hex = pb.wire_id.clone();
+        let mw_a = MockWire::dial(addr, &key_a, &ctrl.static_key.public, SITE_ID).await;
+        let mw_a_close = mw_a.close_tx.clone();
+        tokio::spawn(async move {
+            mw_a.serve_mock_ubus_full(note_rx, move |obj, method, _args| match (obj, method) {
+                ("headwire.device", "info") => {
+                    let mut m = Map::new();
+                    m.insert("board".to_string(), json!("mock-ap"));
+                    m.insert("ports".to_string(), json!([]));
+                    m.insert("radios".to_string(), json!([]));
+                    m.insert("firmware_version".to_string(), json!("25.12.5"));
+                    (Some(m), 0, false)
+                }
+                ("headwire.device", "telemetry") => {
+                    let mut m = Map::new();
+                    m.insert("memtotal_kb".to_string(), json!(262_144));
+                    m.insert("memavailable_kb".to_string(), json!(4_096));
+                    m.insert("oom_kill_count".to_string(), json!(2));
+                    m.insert(
+                        "oom_kills".to_string(),
+                        json!([{ "process": "hostapd", "count": 2 }]),
+                    );
+                    m.insert("rstp_tc_count".to_string(), json!(3));
+                    m.insert("config_generation".to_string(), json!(gen1));
+                    m.insert("config_drifted".to_string(), json!(false));
+                    m.insert("drifted_files".to_string(), json!([]));
+                    m.insert("rollback_count".to_string(), json!(1));
+                    m.insert("last_rollback_reason".to_string(), json!("confirm_timeout"));
+                    m.insert("firmware_version".to_string(), json!("25.12.5"));
+                    (Some(m), 0, false)
+                }
+                ("headwire.fabric", "status") => {
+                    let mut m = Map::new();
+                    m.insert("gateway_eligible".to_string(), json!(true));
+                    m.insert("parent_eligible".to_string(), json!(true));
+                    m.insert("degraded".to_string(), json!(false));
+                    m.insert("uplink_state".to_string(), json!("wireless"));
+                    m.insert("path_cost".to_string(), json!(150));
+                    m.insert("parent_id".to_string(), json!(parent_id_hex));
+                    m.insert("hop_count".to_string(), json!(2));
+                    m.insert("downstream_count".to_string(), json!(1));
+                    (Some(m), 0, false)
+                }
+                ("headwire.backhaul", "status") => {
+                    let mut m = Map::new();
+                    m.insert(
+                        "incumbent_parent".to_string(),
+                        json!({ "wire_id": parent_id_hex, "phy_rate_mbps": 100 }),
+                    );
+                    (Some(m), 0, false)
+                }
+                ("headwire.safety", "status") => {
+                    let mut m = Map::new();
+                    m.insert("generation".to_string(), json!(gen2));
+                    m.insert("confirm_pending".to_string(), json!(false));
+                    (Some(m), 0, false)
+                }
+                _ => (None, 0, false),
+            })
+            .await;
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while ctrl.connected_wires().is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("wire A did not connect");
+
+        // Push fabric alerts (wired_to_wireless, rogue_dhcp, generic), safety rollback, and 3 reparents.
+        let mut a1 = Map::new();
+        a1.insert(
+            "message".to_string(),
+            json!("wired_to_wireless: failed over to parent deadbeef"),
+        );
+        note_tx
+            .send(("headwire.fabric".into(), "alert".into(), a1))
+            .await
+            .unwrap();
+
+        let mut a2 = Map::new();
+        a2.insert(
+            "message".to_string(),
+            json!("rogue DHCP: non-root peer abcdef advertising serving_dhcp on lan1"),
+        );
+        note_tx
+            .send(("headwire.fabric".into(), "alert".into(), a2))
+            .await
+            .unwrap();
+
+        let mut a3 = Map::new();
+        a3.insert("message".to_string(), json!("handshake timeout on lan2"));
+        note_tx
+            .send(("headwire.fabric".into(), "alert".into(), a3))
+            .await
+            .unwrap();
+
+        let mut rb = Map::new();
+        rb.insert("count".to_string(), json!(2));
+        rb.insert("reason".to_string(), json!("confirm_timeout"));
+        note_tx
+            .send(("headwire.safety".into(), "rollback".into(), rb))
+            .await
+            .unwrap();
+
+        for i in 0..3 {
+            let mut pc = Map::new();
+            pc.insert("old_parent".to_string(), json!(format!("p{i}")));
+            pc.insert("new_parent".to_string(), json!(format!("p{}", i + 1)));
+            note_tx
+                .send(("headwire.backhaul".into(), "parent_change".into(), pc))
+                .await
+                .unwrap();
+        }
+
+        // Wait until all 5 notification-driven alerts are persisted.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let alerts = ctrl.telemetry.alerts(false, 100).unwrap();
+                let has_w2w = alerts.iter().any(|a| {
+                    a.kind == "wired_to_wireless" && a.severity == telemetry::AlertSeverity::Error
+                });
+                let has_rogue = alerts.iter().any(|a| {
+                    a.kind == "rogue_dhcp" && a.severity == telemetry::AlertSeverity::Critical
+                });
+                let has_generic = alerts.iter().any(|a| {
+                    a.kind == "fabric_alert" && a.severity == telemetry::AlertSeverity::Warning
+                });
+                let has_rb = alerts.iter().any(|a| {
+                    a.kind == "watchdog_rollback"
+                        && a.severity == telemetry::AlertSeverity::Critical
+                });
+                let has_reparent = alerts.iter().any(|a| {
+                    a.kind == "high_reparent_rate"
+                        && a.severity == telemetry::AlertSeverity::Warning
+                });
+                if has_w2w && has_rogue && has_generic && has_rb && has_reparent {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("expected subscription alerts were not persisted");
+
+        // Collect fleet telemetry (WIRE A connected, WIRE B disconnected).
+        let snaps = ctrl.collect_telemetry().await.unwrap();
+        assert_eq!(snaps.len(), 2);
+        let sa = snaps.iter().find(|s| s.wire_id == pa.wire_id).unwrap();
+        let sb = snaps.iter().find(|s| s.wire_id == pb.wire_id).unwrap();
+        assert!(sa.connected);
+        assert_eq!(sa.memavailable_kb, Some(4_096));
+        assert_eq!(sa.oom_kill_count, 2);
+        assert_eq!(sa.backhaul_phy_rate_mbps, Some(100));
+        assert_eq!(sa.hop_count, Some(2));
+        assert_eq!(sa.reparent_count_10m, 3);
+        assert_eq!(sa.expected_generation, Some(gen2));
+        assert!(sa.config_drifted);
+        assert!(!sb.connected);
+
+        let prom = ctrl.prometheus_metrics().unwrap();
+        assert!(prom.contains(&format!(
+            "headwire_mem_available_bytes{{wire_id=\"{}\"}} 4194304",
+            pa.wire_id
+        )));
+        assert!(prom.contains(&format!(
+            "headwire_backhaul_phy_rate_mbps{{wire_id=\"{}\"}} 100",
+            pa.wire_id
+        )));
+        assert!(prom.contains(&format!(
+            "headwire_config_drifted{{wire_id=\"{}\"}} 1",
+            pa.wire_id
+        )));
+        assert!(prom.contains(&format!(
+            "headwire_alerts_active{{wire_id=\"{}\",severity=\"critical\",kind=\"watchdog_rollback\"}}",
+            pa.wire_id
+        )));
+        assert!(prom.contains(&format!(
+            "headwire_alerts_active{{wire_id=\"{}\",severity=\"critical\",kind=\"rogue_dhcp\"}}",
+            pa.wire_id
+        )));
+
+        let _ = mw_a_close.send(true);
+        let _ = shutdown_tx.send(true);
+        ctrl.close();
+    }
+
+    #[tokio::test]
+    async fn test_upgrade_wire_ops_chunking_reboot_drop_and_conflict() {
+        use sha2::{Digest, Sha256};
+
+        const SITE_ID: &str = "upg-site";
+        let dir = TempDir::new().unwrap();
+        let ctrl = Arc::new(
+            Controller::open(Config {
+                state_dir: dir.path().to_path_buf(),
+                site_id: SITE_ID.to_string(),
+                device: None,
+                device_for: None,
+                disable_discovery: true,
+            })
+            .unwrap(),
+        );
+
+        let (sk, pub_pem) = headwire_proto::cosign::generate_test_cosign_keypair();
+        let img_bytes = vec![0x42u8; upgrade::STAGE_CHUNK_BYTES + 1234];
+        let img_path = dir.path().join("fw.bin");
+        std::fs::write(&img_path, &img_bytes).unwrap();
+        let sha = hex::encode(Sha256::digest(&img_bytes));
+        let bundle = headwire_proto::cosign::sign_cosign_bundle(&sk, &img_bytes).unwrap();
+        let bundle_path = dir.path().join("fw.bin.sigstore.json");
+        std::fs::write(&bundle_path, bundle.as_bytes()).unwrap();
+
+        let dev_key = gateway::generate_keypair();
+        let p = ctrl
+            .registry
+            .report_pending(&dev_key.public, "self", "lan1")
+            .unwrap()
+            .unwrap();
+        ctrl.registry.approve(&p.wire_id, "tester").unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let gw = Arc::clone(&ctrl.gateway);
+        tokio::spawn(async move {
+            let _ = gw.serve(listener, shutdown_rx).await;
+        });
+
+        let received = Arc::new(StdMutex::new(Vec::<u8>::new()));
+        let recv_cb = Arc::clone(&received);
+        let chunks = Arc::new(StdMutex::new(0usize));
+        let chunks_cb = Arc::clone(&chunks);
+        let flash_args_seen = Arc::new(StdMutex::new(None::<Map<String, Value>>));
+        let flash_cb = Arc::clone(&flash_args_seen);
+
+        let (_note_tx, note_rx) = mpsc::channel::<(String, String, Map<String, Value>)>(4);
+        let mw = MockWire::dial(addr, &dev_key, &ctrl.static_key.public, SITE_ID).await;
+        let mw_close = mw.close_tx.clone();
+        tokio::spawn(async move {
+            mw.serve_mock_ubus_full(note_rx, move |obj, method, args| match (obj, method) {
+                ("headwire.device", "info") => {
+                    let mut m = Map::new();
+                    m.insert("board".to_string(), json!("mock-gw"));
+                    m.insert("ports".to_string(), json!([]));
+                    m.insert("radios".to_string(), json!([]));
+                    m.insert("target".to_string(), json!("mediatek/filogic"));
+                    m.insert("profile".to_string(), json!("glinet_gl-mt3000"));
+                    m.insert("firmware_version".to_string(), json!("25.12.5"));
+                    (Some(m), 0, false)
+                }
+                ("headwire.safety", "status") => {
+                    let mut m = Map::new();
+                    m.insert("confirm_pending".to_string(), json!(false));
+                    (Some(m), 0, false)
+                }
+                ("headwire.fabric", "status") => {
+                    let mut m = Map::new();
+                    m.insert("is_root".to_string(), json!(true));
+                    m.insert("path_cost".to_string(), json!(0));
+                    m.insert("hop_count".to_string(), json!(0));
+                    (Some(m), 0, false)
+                }
+                ("headwire.upgrade", "stage_begin") => (Some(Map::new()), 0, false),
+                ("headwire.upgrade", "stage_chunk") => {
+                    *chunks_cb.lock().unwrap() += 1;
+                    if let Some(b64) = args.and_then(|a| a.get("data_b64")).and_then(Value::as_str)
+                    {
+                        let data = base64::engine::general_purpose::STANDARD
+                            .decode(b64)
+                            .unwrap();
+                        recv_cb.lock().unwrap().extend_from_slice(&data);
+                    }
+                    (Some(Map::new()), 0, false)
+                }
+                ("headwire.upgrade", "stage_finish") => {
+                    let mut m = Map::new();
+                    m.insert("path".to_string(), json!("/tmp/headwire-upgrade.bin"));
+                    (Some(m), 0, false)
+                }
+                ("headwire.upgrade", "flash") => {
+                    if let Some(a) = args {
+                        *flash_cb.lock().unwrap() = Some(a.clone());
+                    }
+                    // Simulate reboot drop during sysupgrade flash -> must be treated as Ok.
+                    (None, 0, true)
+                }
+                _ => (None, 0, false),
+            })
+            .await;
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while ctrl.connected_wires().is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("wire did not connect");
+
+        // Verify check_wire_health returns connected + version + finite uplink.
+        let h = upgrade::UpgradeWireOps::check_wire_health(&ctrl.inner, &p.wire_id)
+            .await
+            .unwrap();
+        assert!(h.connected);
+        assert!(h.session_seq >= 1);
+        assert_eq!(h.firmware_version.as_deref(), Some("25.12.5"));
+        assert!(h.uplink_finite);
+        assert!(!h.confirm_pending);
+
+        // Verify chunked streaming and reboot-drop tolerance on flash.
+        upgrade::UpgradeWireOps::stage_and_flash(
+            &ctrl.inner,
+            &p.wire_id,
+            &img_path,
+            &sha,
+            bundle.as_bytes(),
+        )
+        .await
+        .expect("flash drop should be treated as expected reboot");
+        assert_eq!(*chunks.lock().unwrap(), 2);
+        assert_eq!(*received.lock().unwrap(), img_bytes);
+        let fa = flash_args_seen.lock().unwrap().clone().unwrap();
+        assert_eq!(fa["path"], "/tmp/headwire-upgrade.bin");
+        assert_eq!(fa["sha256"], sha);
+        assert_eq!(fa["keep_config"], true);
+
+        // Wait until the reboot-dropped session is cleaned up before reconnecting.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !ctrl.connected_wires().is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("dropped wire session was not cleaned up");
+
+        // Reconnect with STATUS_NOT_SUPPORTED on flash -> must propagate error and halt run.
+        let (_note_tx2, note_rx2) = mpsc::channel::<(String, String, Map<String, Value>)>(4);
+        let mw2 = MockWire::dial(addr, &dev_key, &ctrl.static_key.public, SITE_ID).await;
+        let mw2_close = mw2.close_tx.clone();
+        tokio::spawn(async move {
+            mw2.serve_mock_ubus_full(note_rx2, move |obj, method, _args| match (obj, method) {
+                ("headwire.device", "info") => {
+                    let mut m = Map::new();
+                    m.insert("board".to_string(), json!("mock-gw"));
+                    m.insert("ports".to_string(), json!([]));
+                    m.insert("radios".to_string(), json!([]));
+                    m.insert("firmware_version".to_string(), json!("25.12.5"));
+                    (Some(m), 0, false)
+                }
+                ("headwire.fabric", "status") => {
+                    let mut m = Map::new();
+                    m.insert("is_root".to_string(), json!(true));
+                    m.insert("path_cost".to_string(), json!(0));
+                    m.insert("hop_count".to_string(), json!(0));
+                    (Some(m), 0, false)
+                }
+                ("headwire.upgrade", "stage_begin") | ("headwire.upgrade", "stage_chunk") => {
+                    (Some(Map::new()), 0, false)
+                }
+                ("headwire.upgrade", "stage_finish") => {
+                    let mut m = Map::new();
+                    m.insert("path".to_string(), json!("/tmp/headwire-upgrade.bin"));
+                    (Some(m), 0, false)
+                }
+                ("headwire.upgrade", "flash") => (None, ubus::STATUS_NOT_SUPPORTED, false),
+                _ => (None, 0, false),
+            })
+            .await;
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while ctrl.connected_wires().is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("wire did not reconnect");
+
+        let mut local_images = BTreeMap::new();
+        local_images.insert(
+            "default".to_string(),
+            upgrade::LocalUpgradeImage {
+                path: img_path,
+                sha256: sha,
+                bundle_path,
+            },
+        );
+        let started = ctrl
+            .start_upgrade(upgrade::UpgradeRequest {
+                target_release: "25.12.6".to_string(),
+                asu_url: None,
+                packages: vec![],
+                cosign_pub_pem: Some(pub_pem),
+                health_gate_secs: Some(0),
+                reconnect_timeout_secs: Some(2),
+                local_images,
+                local_wire_id: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(started.state, "pending");
+
+        // Wait for the explicit STATUS_NOT_SUPPORTED failure to halt the run.
+        let finished = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(run) = ctrl.upgrade_run(&started.run_id).unwrap() {
+                    if run.state == "halted" {
+                        return run;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("upgrade run did not halt on STATUS_NOT_SUPPORTED");
+        assert!(finished
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("flash failed"));
+
+        // Ensure abort_upgrade returns false once inactive.
+        assert!(!ctrl.abort_upgrade(&started.run_id).unwrap());
+
+        let _ = mw_close.send(true);
+        let _ = mw2_close.send(true);
         let _ = shutdown_tx.send(true);
         ctrl.close();
     }
