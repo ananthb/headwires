@@ -9,7 +9,7 @@ pub use bootstrap::bootstrap_json;
 pub use key::load_or_create_key;
 pub use tarball::pack_tarball;
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -323,6 +323,7 @@ struct ControllerInner {
     device: Option<render::Device>,
     device_for: Option<DeviceLookup>,
     discovered_devices: StdMutex<HashMap<String, render::Device>>,
+    wire_head_nodes: StdMutex<HashMap<String, (u64, String)>>,
     reconcile_epoch: AtomicU64,
     pushed_epoch: StdMutex<HashMap<String, u64>>,
     next_session_seq: AtomicU64,
@@ -502,6 +503,7 @@ impl Controller {
             device: cfg.device,
             device_for: cfg.device_for,
             discovered_devices: StdMutex::new(HashMap::new()),
+            wire_head_nodes: StdMutex::new(HashMap::new()),
             reconcile_epoch: AtomicU64::new(0),
             pushed_epoch: StdMutex::new(HashMap::new()),
             next_session_seq: AtomicU64::new(1),
@@ -566,15 +568,32 @@ impl Controller {
 
     /// Returns the current cluster status snapshot as JSON.
     pub fn cluster_status(&self) -> Value {
+        let approved_wires = self
+            .inner
+            .registry
+            .approved_list()
+            .map(|v| v.len())
+            .unwrap_or(0);
+        let target_voters = raft::target_voters_for_fleet_size(approved_wires);
         match &self.inner.cluster {
             Some(c) => {
                 let st = c.status();
                 let is_leader = c.is_leader();
+                let caught_up_learners = c.caught_up_learners();
                 let mut val =
                     serde_json::to_value(st).unwrap_or_else(|_| Value::Object(Map::new()));
                 if let Some(obj) = val.as_object_mut() {
                     obj.insert("clustered".to_string(), Value::Bool(true));
                     obj.insert("is_leader".to_string(), Value::Bool(is_leader));
+                    obj.insert(
+                        "auto_ha".to_string(),
+                        serde_json::json!({
+                            "approved_wires": approved_wires,
+                            "target_voters": target_voters,
+                            "caught_up_learners": caught_up_learners,
+                            "max_voters": raft::MAX_CLUSTER_VOTERS,
+                        }),
+                    );
                 }
                 val
             }
@@ -591,6 +610,12 @@ impl Controller {
                 "voters": [],
                 "learners": [],
                 "nodes": {},
+                "auto_ha": {
+                    "approved_wires": approved_wires,
+                    "target_voters": target_voters,
+                    "caught_up_learners": [],
+                    "max_voters": raft::MAX_CLUSTER_VOTERS,
+                },
             }),
         }
     }
@@ -613,7 +638,7 @@ impl Controller {
         Ok(c.status())
     }
 
-    /// Promotes the specified voter set (enforcing 1/3/5 odd voter sizes per §7.4).
+    /// Promotes the specified voter set (enforcing 1/3/5/7 odd voter sizes per §7.4).
     pub async fn cluster_promote_voters(&self, voter_ids: Vec<u64>) -> Result<raft::ClusterStatus> {
         let Some(ref c) = self.inner.cluster else {
             bail!("clustering is not enabled");
@@ -1386,6 +1411,7 @@ impl Controller {
         let mut rpc_task: Option<JoinHandle<Result<()>>> = None;
         let mut leader_task: Option<JoinHandle<()>> = None;
         let mut applied_task: Option<JoinHandle<()>> = None;
+        let mut auto_ha_task: Option<JoinHandle<()>> = None;
 
         if let Some(ref cluster) = self.inner.cluster {
             let mut metrics_rx = cluster.subscribe_metrics();
@@ -1499,6 +1525,32 @@ impl Controller {
                     }
                 }
             }));
+
+            let auto_ha_inner = Arc::clone(&self.inner);
+            let auto_ha_cluster = Arc::clone(cluster);
+            let mut auto_ha_shutdown = shutdown.clone();
+            auto_ha_task = Some(tokio::spawn(async move {
+                let interval = std::time::Duration::from_secs(2);
+                loop {
+                    if *auto_ha_shutdown.borrow() {
+                        break;
+                    }
+                    tokio::select! {
+                        _ = tokio::time::sleep(interval) => {
+                            if auto_ha_inner.is_leader()
+                                && !auto_ha_cluster.status().learners.is_empty()
+                            {
+                                reconcile_auto_ha(&auto_ha_inner).await;
+                            }
+                        }
+                        res = auto_ha_shutdown.changed() => {
+                            if res.is_err() || *auto_ha_shutdown.borrow() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }));
         }
 
         let replan_inner = Arc::clone(&self.inner);
@@ -1578,6 +1630,10 @@ impl Controller {
             let _ = t.await;
         }
         if let Some(t) = applied_task {
+            t.abort();
+            let _ = t.await;
+        }
+        if let Some(t) = auto_ha_task {
             t.abort();
             let _ = t.await;
         }
@@ -1757,6 +1813,72 @@ impl Controller {
         if self.is_leader() {
             self.push_wires_blob_to_all(ver, blob.clone()).await;
             push_stored_deny_macs_if_leader(&self.inner).await;
+
+            if let Some(ref cluster) = self.inner.cluster {
+                let mapped = self
+                    .inner
+                    .wire_head_nodes
+                    .lock()
+                    .unwrap()
+                    .get(wire_id)
+                    .cloned();
+                if let Some((node_id, head_id)) = mapped {
+                    if node_id != cluster.node_id() {
+                        let st = cluster.status();
+                        let voters: BTreeSet<u64> = st.voters.into_iter().collect();
+                        let mut ready_to_remove = true;
+                        if voters.contains(&node_id) {
+                            let caught_up = cluster.caught_up_learners();
+                            if let Some(next_voters) = raft::compute_voter_replacement_set(
+                                &voters,
+                                node_id,
+                                &caught_up,
+                                cluster.node_id(),
+                            ) {
+                                info!(
+                                    wire_id = %wire_id,
+                                    removed_node = node_id,
+                                    ?voters,
+                                    ?next_voters,
+                                    "auto-ha: replacing revoked voter before removal"
+                                );
+                                if let Err(err) = cluster.promote_voters(next_voters).await {
+                                    warn!(
+                                        wire_id = %wire_id,
+                                        node_id,
+                                        %err,
+                                        "auto-ha: failed to replace voter for revoked wire"
+                                    );
+                                    ready_to_remove = false;
+                                }
+                            } else {
+                                warn!(
+                                    wire_id = %wire_id,
+                                    node_id,
+                                    "auto-ha: cannot compute replacement voter set for revoked wire"
+                                );
+                                ready_to_remove = false;
+                            }
+                        }
+                        if ready_to_remove {
+                            match cluster.remove_member(node_id, &head_id, revoked_by).await {
+                                Ok((hver, hblob)) => {
+                                    self.inner.wire_head_nodes.lock().unwrap().remove(wire_id);
+                                    self.push_heads_blob_to_all(hver, hblob).await;
+                                }
+                                Err(err) => {
+                                    warn!(
+                                        wire_id = %wire_id,
+                                        node_id,
+                                        %err,
+                                        "auto-ha: failed to remove cluster member for revoked wire"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
         Ok((ver, blob))
     }
@@ -2667,6 +2789,135 @@ async fn on_become_leader(inner: &Arc<ControllerInner>) {
         warn!(%err, "failed to push heads.signed on leader transition");
     }
     reconcile_all_inner(inner).await;
+    reconcile_auto_ha(inner).await;
+}
+
+async fn maybe_assimilate_head(inner: &Arc<ControllerInner>, wire_id: &str, dev: &render::Device) {
+    if !inner.is_leader() {
+        return;
+    }
+    let Some(ref cluster) = inner.cluster else {
+        return;
+    };
+    if dev.head_capable != Some(true) {
+        return;
+    }
+    let Some(pk_hex) = dev.head_pubkey.as_deref() else {
+        return;
+    };
+    let pk_raw = match hex::decode(pk_hex.trim()) {
+        Ok(raw) if raw.len() == 32 => raw,
+        _ => {
+            warn!(wire_id = %wire_id, "auto-ha: ignoring invalid head_pubkey");
+            return;
+        }
+    };
+    let Ok(pk_bytes): Result<[u8; 32], _> = pk_raw.try_into() else {
+        return;
+    };
+    let approved = match inner.registry.approved_list() {
+        Ok(list) => list.into_iter().any(|a| a.wire_id == wire_id),
+        Err(err) => {
+            warn!(wire_id = %wire_id, %err, "auto-ha: failed to verify wire approval");
+            return;
+        }
+    };
+    if !approved {
+        warn!(wire_id = %wire_id, "auto-ha: refusing to assimilate unapproved wire");
+        return;
+    }
+
+    let node_id = dev
+        .head_node_id
+        .unwrap_or_else(|| headwire_proto::id::node_id_from_wire_id_hex(wire_id).unwrap_or(1));
+    let head_id = hex::encode(headwire_proto::id::wire_id(&pk_bytes));
+    inner
+        .wire_head_nodes
+        .lock()
+        .unwrap()
+        .insert(wire_id.to_string(), (node_id, head_id));
+
+    if node_id != cluster.node_id() && !cluster.status().nodes.contains_key(&node_id) {
+        let non_empty = |opt: &Option<String>| {
+            opt.as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        };
+        let raft_opt = non_empty(&dev.head_raft_addr);
+        let mgmt_opt = non_empty(&dev.head_mgmt_endpoint);
+        let http_opt = non_empty(&dev.head_http_addr);
+        let fallback_ip = if raft_opt.is_none() || mgmt_opt.is_none() || http_opt.is_none() {
+            let mgmt_vlan = inner
+                .intent
+                .current()
+                .ok()
+                .map(|(it, _)| it.site.mgmt_vlan)
+                .filter(|&v| v > 0)
+                .unwrap_or(10);
+            match render::mgmt_addr(&inner.site_id, mgmt_vlan, wire_id) {
+                Ok(ip) => Some(ip),
+                Err(err) => {
+                    warn!(wire_id = %wire_id, %err, "auto-ha: failed to derive fallback mgmt ULA");
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+
+        let meta = raft::HeadNodeMeta {
+            raft_addr: raft_opt.unwrap_or_else(|| {
+                format!("[{}]:{}", fallback_ip.unwrap(), raft::DEFAULT_RAFT_PORT)
+            }),
+            http_addr: http_opt.unwrap_or_else(|| format!("[{}]:80", fallback_ip.unwrap())),
+            mgmt_endpoint: mgmt_opt
+                .unwrap_or_else(|| format!("[{}]:{}", fallback_ip.unwrap(), gateway::MGMT_PORT)),
+            pubkey_hex: hex::encode(pk_bytes),
+        };
+        match cluster.add_member(node_id, meta, "auto-ha").await {
+            Ok((ver, blob)) => {
+                info!(
+                    wire_id = %wire_id,
+                    node_id,
+                    version = ver,
+                    "auto-ha: assimilated head-capable wire as learner"
+                );
+                push_heads_blob_to_all_inner(inner, ver, blob).await;
+            }
+            Err(err) => {
+                warn!(wire_id = %wire_id, node_id, %err, "auto-ha: failed to add learner");
+            }
+        }
+    }
+
+    reconcile_auto_ha(inner).await;
+}
+
+async fn reconcile_auto_ha(inner: &Arc<ControllerInner>) {
+    if !inner.is_leader() {
+        return;
+    }
+    let Some(ref cluster) = inner.cluster else {
+        return;
+    };
+    let approved_wires = inner.registry.approved_list().map(|v| v.len()).unwrap_or(0);
+    let target = raft::target_voters_for_fleet_size(approved_wires);
+    let st = cluster.status();
+    let voters: BTreeSet<u64> = st.voters.into_iter().collect();
+    let caught_up = cluster.caught_up_learners();
+    if let Some(new_voters) = raft::compute_auto_ha_voter_set(&voters, &caught_up, target) {
+        info!(
+            approved_wires,
+            target_voters = target,
+            ?voters,
+            ?new_voters,
+            "auto-ha: promoting caught-up learners"
+        );
+        if let Err(err) = cluster.promote_voters(new_voters).await {
+            warn!(%err, "auto-ha: voter promotion failed");
+        }
+    }
 }
 
 fn disconnect_revoked_wire(inner: &ControllerInner, wire_id: &str) {
@@ -3135,6 +3386,16 @@ async fn run_session(
 
     let sub_tasks =
         sync_fabric_on_connect(Arc::clone(&inner), ws.wire_id.clone(), Arc::clone(&client)).await;
+
+    if inner.is_leader() && inner.cluster.is_some() {
+        match discover_device(&inner, &ws.wire_id, &client).await {
+            Ok(dev) => maybe_assimilate_head(&inner, &ws.wire_id, &dev).await,
+            Err(err) if is_ubus_missing(&err) => {}
+            Err(err) => {
+                warn!(wire_id = %ws.wire_id, %err, "auto-ha: device discovery on connect failed");
+            }
+        }
+    }
 
     if let Err(err) = reconcile(&inner, &ws, &client).await {
         warn!(wire_id = %ws.wire_id, %err, "initial reconcile failed");
@@ -3994,21 +4255,30 @@ pub(crate) mod tests {
     fn test_load_or_create_key() {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("sub").join("head.key");
+        let pub_path = dir.path().join("sub").join("head.pub");
 
         let k1 = load_or_create_key(&path).expect("create key");
         assert_eq!(k1.private.len(), 32);
         assert_eq!(k1.public.len(), 32);
+
+        let expected_pub = format!("{}\n", hex::encode(k1.public));
+        assert_eq!(std::fs::read_to_string(&pub_path).unwrap(), expected_pub);
 
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             let perm = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
             assert_eq!(perm, 0o600, "key permissions = {perm:o}, want 0600");
+            let pub_perm = std::fs::metadata(&pub_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(pub_perm, 0o644, "pub permissions = {pub_perm:o}, want 0644");
         }
 
+        // Remove/corrupt head.pub and confirm reload restores it.
+        std::fs::write(&pub_path, "stale\n").unwrap();
         let k2 = load_or_create_key(&path).expect("reload key");
         assert_eq!(k1.private, k2.private);
         assert_eq!(k1.public, k2.public);
+        assert_eq!(std::fs::read_to_string(&pub_path).unwrap(), expected_pub);
 
         let bad_path = dir.path().join("bad.key");
         std::fs::write(&bad_path, b"short").unwrap();
@@ -7040,5 +7310,316 @@ pub(crate) mod tests {
         stop_clustered_ctrl(n1).await;
         stop_clustered_ctrl(n2).await;
         stop_clustered_ctrl(n3).await;
+    }
+
+    fn spawn_head_capable_wire(
+        mw: MockWire,
+        notify_rx: mpsc::Receiver<(String, String, Map<String, Value>)>,
+        target: &ClusteredTestCtrl,
+        node_id: u64,
+    ) -> Arc<StdMutex<WireCallLog>> {
+        let log = Arc::new(StdMutex::new(WireCallLog::default()));
+        let log_cb = Arc::clone(&log);
+        let head_pub = hex::encode(target.ctrl.static_key.public);
+        let raft_addr = target.raft_addr.clone();
+        let mgmt_addr = target.gw_addr.to_string();
+        tokio::spawn(async move {
+            mw.serve_mock_ubus_full(notify_rx, move |obj, method, args| match (obj, method) {
+                ("headwire.device", "info") => {
+                    let mut m = Map::new();
+                    m.insert("board".to_string(), json!("mock-head-wire"));
+                    m.insert("ports".to_string(), json!([]));
+                    m.insert("radios".to_string(), json!([]));
+                    m.insert("head_capable".to_string(), json!(true));
+                    m.insert("head_node_id".to_string(), json!(node_id));
+                    m.insert("head_pubkey".to_string(), json!(head_pub));
+                    m.insert("head_raft_addr".to_string(), json!(raft_addr));
+                    m.insert("head_mgmt_endpoint".to_string(), json!(mgmt_addr));
+                    m.insert("head_http_addr".to_string(), json!(""));
+                    (Some(m), 0, false)
+                }
+                ("headwire.device", "update_heads") => {
+                    if let Some(b64) = args.and_then(|a| a.get("blob_b64")).and_then(Value::as_str)
+                    {
+                        if let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(b64) {
+                            log_cb.lock().unwrap().heads_blobs.push(raw);
+                        }
+                    }
+                    let mut m = Map::new();
+                    m.insert("updated".to_string(), json!(true));
+                    (Some(m), 0, false)
+                }
+                ("headwire.fabric", "update_wires") => {
+                    if let Some(b64) = args.and_then(|a| a.get("blob_b64")).and_then(Value::as_str)
+                    {
+                        if let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(b64) {
+                            log_cb.lock().unwrap().wires_blobs.push(raw);
+                        }
+                    }
+                    (Some(Map::new()), 0, false)
+                }
+                ("headwire.fabric", "pending") => {
+                    let mut m = Map::new();
+                    m.insert("pending".to_string(), json!([]));
+                    (Some(m), 0, false)
+                }
+                ("headwire.backhaul", "set_deny_macs") => {
+                    log_cb.lock().unwrap().deny_macs_calls += 1;
+                    (Some(Map::new()), 0, false)
+                }
+                _ => (None, 0, false),
+            })
+            .await;
+        });
+        log
+    }
+
+    #[tokio::test]
+    async fn test_auto_ha_assimilates_and_promotes_without_manual_promote() {
+        const SITE_ID: &str = "auto-ha-promote-site";
+        let site8 = registry::site_id8(SITE_ID);
+
+        let n1 = spawn_clustered_ctrl(1, SITE_ID, true).await;
+        let n2 = spawn_clustered_ctrl(2, SITE_ID, false).await;
+        let n3 = spawn_clustered_ctrl(3, SITE_ID, false).await;
+
+        assert_eq!(wait_for_ctrl_leader(&[&n1, &n2, &n3], None).await, 1);
+        let seed_verify = n1.ctrl.registry.verify_key();
+
+        let status0 = n1.ctrl.cluster_status();
+        assert_eq!(status0["auto_ha"]["approved_wires"], json!(0));
+        assert_eq!(status0["auto_ha"]["target_voters"], json!(3));
+        assert_eq!(status0["auto_ha"]["max_voters"], json!(7));
+        assert_eq!(status0["auto_ha"]["caught_up_learners"], json!([]));
+
+        // Unapproved wire must not be assimilated even if head_capable is true.
+        let unapproved_key = gateway::generate_keypair();
+        let unapproved_wid = hex::encode(registry::wire_id(&unapproved_key.public));
+        let unapproved_dev = render::Device {
+            head_capable: Some(true),
+            head_node_id: Some(99),
+            head_pubkey: Some(hex::encode(n2.ctrl.static_key.public)),
+            head_raft_addr: Some(n2.raft_addr.clone()),
+            head_mgmt_endpoint: Some(n2.gw_addr.to_string()),
+            ..Default::default()
+        };
+        maybe_assimilate_head(&n1.ctrl.inner, &unapproved_wid, &unapproved_dev).await;
+        assert!(!n1.ctrl.cluster().unwrap().status().nodes.contains_key(&99));
+        assert!(!n1
+            .ctrl
+            .inner
+            .wire_head_nodes
+            .lock()
+            .unwrap()
+            .contains_key(&unapproved_wid));
+
+        // Approve two WIREs (with empty intent — gen 0) and connect them to leader n1.
+        let key2 = gateway::generate_keypair();
+        let key3 = gateway::generate_keypair();
+        for k in [&key2, &key3] {
+            n1.ctrl
+                .cluster()
+                .unwrap()
+                .submit(raft::ClusterCommand::ReportPendingWire {
+                    pubkey: k.public,
+                    reported_by: "seed".to_string(),
+                    observed_port: "lan1".to_string(),
+                })
+                .await
+                .unwrap();
+            let wid = hex::encode(registry::wire_id(&k.public));
+            n1.ctrl.approve_wire(&wid, "op").await.unwrap();
+        }
+        let status_approved = n1.ctrl.cluster_status();
+        assert_eq!(status_approved["auto_ha"]["approved_wires"], json!(2));
+        assert_eq!(status_approved["auto_ha"]["target_voters"], json!(3));
+
+        // Connect node 2: assimilated as learner, voters stay [1].
+        let (_tx2, rx2) = mpsc::channel(8);
+        let mw2 = MockWire::dial(n1.gw_addr, &key2, &n1.ctrl.static_key.public, SITE_ID).await;
+        let mw2_close = mw2.close_tx.clone();
+        let log2 = spawn_head_capable_wire(mw2, rx2, &n2, 2);
+
+        tokio::time::timeout(Duration::from_secs(6), async {
+            loop {
+                let st = n1.ctrl.cluster().unwrap().status();
+                if st.learners == vec![2] && st.voters == vec![1] {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("node 2 was not assimilated as learner");
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let ok = log2.lock().unwrap().heads_blobs.iter().any(|blob| {
+                    registry::verify_heads(blob, &seed_verify, site8, 0)
+                        .is_ok_and(|(entries, _)| entries.len() == 2)
+                });
+                if ok {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("updated heads.signed with 2 entries was not pushed");
+
+        // Connect node 3: auto-assimilated and auto-promoted to [1, 2, 3].
+        let (_tx3, rx3) = mpsc::channel(8);
+        let mw3 = MockWire::dial(n1.gw_addr, &key3, &n1.ctrl.static_key.public, SITE_ID).await;
+        let mw3_close = mw3.close_tx.clone();
+        let _log3 = spawn_head_capable_wire(mw3, rx3, &n3, 3);
+
+        tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                let st = n1.ctrl.cluster().unwrap().status();
+                if st.voters == vec![1, 2, 3] && st.learners.is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        })
+        .await
+        .expect("cluster did not auto-promote to [1, 2, 3]");
+
+        let (_, heads_blob) = n1.ctrl.registry.heads_signed().unwrap();
+        let (entries, _) = registry::verify_heads(&heads_blob, &seed_verify, site8, 0).unwrap();
+        assert_eq!(entries.len(), 3);
+
+        let _ = mw2_close.send(true);
+        let _ = mw3_close.send(true);
+        stop_clustered_ctrl(n1).await;
+        stop_clustered_ctrl(n2).await;
+        stop_clustered_ctrl(n3).await;
+    }
+
+    #[tokio::test]
+    async fn test_auto_ha_preserves_warm_learner_and_replaces_revoked_voter() {
+        const SITE_ID: &str = "auto-ha-replace-site";
+        let site8 = registry::site_id8(SITE_ID);
+
+        let n1 = spawn_clustered_ctrl(1, SITE_ID, true).await;
+        let n2 = spawn_clustered_ctrl(2, SITE_ID, false).await;
+        let n3 = spawn_clustered_ctrl(3, SITE_ID, false).await;
+        let n4 = spawn_clustered_ctrl(4, SITE_ID, false).await;
+
+        assert_eq!(wait_for_ctrl_leader(&[&n1, &n2, &n3, &n4], None).await, 1);
+        let seed_verify = n1.ctrl.registry.verify_key();
+        let hid2 = registry::wire_id(&n2.ctrl.static_key.public);
+        let hid3 = registry::wire_id(&n3.ctrl.static_key.public);
+        let hid4 = registry::wire_id(&n4.ctrl.static_key.public);
+
+        let key2 = gateway::generate_keypair();
+        let key3 = gateway::generate_keypair();
+        let key4 = gateway::generate_keypair();
+        for k in [&key2, &key3, &key4] {
+            n1.ctrl
+                .cluster()
+                .unwrap()
+                .submit(raft::ClusterCommand::ReportPendingWire {
+                    pubkey: k.public,
+                    reported_by: "seed".to_string(),
+                    observed_port: "lan1".to_string(),
+                })
+                .await
+                .unwrap();
+            let wid = hex::encode(registry::wire_id(&k.public));
+            n1.ctrl.approve_wire(&wid, "op").await.unwrap();
+        }
+        let wid2 = hex::encode(registry::wire_id(&key2.public));
+        let wid3 = hex::encode(registry::wire_id(&key3.public));
+
+        // Connect 2 and 3 first so voters deterministically become [1, 2, 3].
+        let (_tx2, rx2) = mpsc::channel(8);
+        let mw2 = MockWire::dial(n1.gw_addr, &key2, &n1.ctrl.static_key.public, SITE_ID).await;
+        let mw2_close = mw2.close_tx.clone();
+        let _log2 = spawn_head_capable_wire(mw2, rx2, &n2, 2);
+
+        let (_tx3, rx3) = mpsc::channel(8);
+        let mw3 = MockWire::dial(n1.gw_addr, &key3, &n1.ctrl.static_key.public, SITE_ID).await;
+        let mw3_close = mw3.close_tx.clone();
+        let _log3 = spawn_head_capable_wire(mw3, rx3, &n3, 3);
+
+        tokio::time::timeout(Duration::from_secs(8), async {
+            while n1.ctrl.cluster().unwrap().status().voters != vec![1, 2, 3] {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        })
+        .await
+        .expect("cluster did not promote [1, 2, 3]");
+
+        // Connect 4 as a warm learner; it must stay a learner without being evicted.
+        let (_tx4, rx4) = mpsc::channel(8);
+        let mw4 = MockWire::dial(n1.gw_addr, &key4, &n1.ctrl.static_key.public, SITE_ID).await;
+        let mw4_close = mw4.close_tx.clone();
+        let log4 = spawn_head_capable_wire(mw4, rx4, &n4, 4);
+
+        tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                let st = n1.ctrl.cluster().unwrap().status();
+                let caught_up = n1.ctrl.cluster().unwrap().caught_up_learners();
+                if st.voters == vec![1, 2, 3] && st.learners == vec![4] && caught_up == vec![4] {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        })
+        .await
+        .expect("node 4 did not become a caught-up warm learner");
+
+        // Confirm promoting [1, 2, 3] directly also preserves warm learner 4.
+        let promoted = n1.ctrl.cluster_promote_voters(vec![1, 2, 3]).await.unwrap();
+        assert_eq!(promoted.voters, vec![1, 2, 3]);
+        assert_eq!(promoted.learners, vec![4]);
+
+        // Revoking voter 2's WIRE must atomically swap in warm learner 4 and remove node 2.
+        let heads_before_revoke2 = log4.lock().unwrap().heads_blobs.len();
+        n1.ctrl.revoke_wire(&wid2, "admin").await.unwrap();
+
+        let st_after_revoke2 = n1.ctrl.cluster().unwrap().status();
+        assert_eq!(st_after_revoke2.voters, vec![1, 3, 4]);
+        assert!(st_after_revoke2.learners.is_empty());
+        assert!(!st_after_revoke2.nodes.contains_key(&2));
+
+        let (_, heads_blob2) = n1.ctrl.registry.heads_signed().unwrap();
+        let (entries2, _) = registry::verify_heads(&heads_blob2, &seed_verify, site8, 0).unwrap();
+        assert_eq!(entries2.len(), 3);
+        assert!(!entries2.iter().any(|h| h.head_id == hid2));
+        assert!(entries2.iter().any(|h| h.head_id == hid3));
+        assert!(entries2.iter().any(|h| h.head_id == hid4));
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while log4.lock().unwrap().heads_blobs.len() <= heads_before_revoke2 {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("updated heads.signed was not pushed after voter replacement");
+
+        // Revoking voter 3's WIRE with no spare caught-up learner steps down 3 -> 1,
+        // demoting node 4 to learner while removing only node 3 (via RemoveNodes).
+        n1.ctrl.revoke_wire(&wid3, "admin").await.unwrap();
+
+        let st_after_revoke3 = n1.ctrl.cluster().unwrap().status();
+        assert_eq!(st_after_revoke3.voters, vec![1]);
+        assert_eq!(st_after_revoke3.learners, vec![4]);
+        assert!(!st_after_revoke3.nodes.contains_key(&3));
+
+        let (_, heads_blob3) = n1.ctrl.registry.heads_signed().unwrap();
+        let (entries3, _) = registry::verify_heads(&heads_blob3, &seed_verify, site8, 0).unwrap();
+        assert_eq!(entries3.len(), 2);
+        assert!(!entries3.iter().any(|h| h.head_id == hid3));
+        assert!(entries3.iter().any(|h| h.head_id == hid4));
+
+        let _ = mw2_close.send(true);
+        let _ = mw3_close.send(true);
+        let _ = mw4_close.send(true);
+        stop_clustered_ctrl(n1).await;
+        stop_clustered_ctrl(n2).await;
+        stop_clustered_ctrl(n3).await;
+        stop_clustered_ctrl(n4).await;
     }
 }

@@ -64,6 +64,18 @@ pub struct Device {
     pub profile: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub firmware_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_capable: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_node_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_pubkey: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_raft_addr: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_mgmt_endpoint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_http_addr: Option<String>,
 }
 
 /// Manifest identifies a rendered set: which intent generation, for which

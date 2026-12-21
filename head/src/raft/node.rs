@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use openraft::error::{ClientWriteError, RaftError};
-use openraft::{Raft, RaftMetrics, ServerState, SnapshotPolicy};
+use openraft::{ChangeMembers, Raft, RaftMetrics, ServerState, SnapshotPolicy};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, watch};
 
@@ -242,12 +242,40 @@ impl ClusterNode {
         &self.raft
     }
 
+    pub fn node_id(&self) -> u64 {
+        self.cfg.node_id
+    }
+
     pub fn is_leader(&self) -> bool {
         self.raft.metrics().borrow().state.is_leader()
     }
 
     pub fn leader_id(&self) -> Option<u64> {
         self.raft.metrics().borrow().current_leader
+    }
+
+    /// Returns sorted learner node IDs whose replication log is caught up with the leader
+    /// (within 8 entries). Returns an empty vector when this node is not the leader.
+    pub fn caught_up_learners(&self) -> Vec<u64> {
+        let m = self.raft.metrics().borrow().clone();
+        let Some(repl) = m.replication else {
+            return Vec::new();
+        };
+        let leader_last = m.last_log_index.unwrap_or(0);
+        let mut out: Vec<u64> = m
+            .membership_config
+            .membership()
+            .learner_ids()
+            .filter(|nid| {
+                leader_last == 0
+                    || matches!(
+                        repl.get(nid),
+                        Some(Some(matched)) if matched.index.saturating_add(8) >= leader_last
+                    )
+            })
+            .collect();
+        out.sort_unstable();
+        out
     }
 
     pub fn leader_meta(&self) -> Option<HeadNodeMeta> {
@@ -413,11 +441,12 @@ impl ClusterNode {
     }
 
     /// Promotes the given set of node IDs to voters after enforcing the odd-size rule (§7.4).
+    /// Retains any non-voter learners and demoted voters as learners so warm standbys are not evicted.
     pub async fn promote_voters(&self, voter_ids: BTreeSet<u64>) -> Result<()> {
         validate_cluster_size(voter_ids.len())?;
         match tokio::time::timeout(
             MEMBERSHIP_TIMEOUT,
-            self.raft.change_membership(voter_ids, false),
+            self.raft.change_membership(voter_ids, true),
         )
         .await
         {
@@ -451,15 +480,28 @@ impl ClusterNode {
             validate_cluster_size(voters.len())?;
             tokio::time::timeout(
                 MEMBERSHIP_TIMEOUT,
-                self.raft.change_membership(voters, false),
+                self.raft.change_membership(voters, true),
             )
             .await
             .map_err(|_| NoQuorumError("remove_member timed out waiting for quorum".to_string()))?
-            .context("remove voter from Raft membership")?;
+            .context("demote voter from Raft membership")?;
+            tokio::time::timeout(
+                MEMBERSHIP_TIMEOUT,
+                self.raft.change_membership(
+                    ChangeMembers::RemoveNodes(BTreeSet::from([node_id])),
+                    false,
+                ),
+            )
+            .await
+            .map_err(|_| NoQuorumError("remove_member timed out waiting for quorum".to_string()))?
+            .context("remove demoted voter from Raft membership")?;
         } else if is_learner {
             tokio::time::timeout(
                 MEMBERSHIP_TIMEOUT,
-                self.raft.change_membership(voters, false),
+                self.raft.change_membership(
+                    ChangeMembers::RemoveNodes(BTreeSet::from([node_id])),
+                    false,
+                ),
             )
             .await
             .map_err(|_| NoQuorumError("remove_member timed out waiting for quorum".to_string()))?
@@ -654,10 +696,10 @@ mod tests {
 
     #[test]
     fn cluster_size_validation_enforces_odd_sizes() {
-        for ok in [1usize, 3, 5] {
+        for ok in [1usize, 3, 5, 7] {
             assert!(validate_cluster_size(ok).is_ok(), "size {ok} must be valid");
         }
-        for bad in [0usize, 2, 4, 6, 7] {
+        for bad in [0usize, 2, 4, 6, 8, 9] {
             let err = validate_cluster_size(bad).unwrap_err();
             assert!(
                 err.downcast_ref::<InvalidClusterSizeError>().is_some(),

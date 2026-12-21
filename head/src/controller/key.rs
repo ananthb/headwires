@@ -11,9 +11,11 @@ static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Loads a 32-byte raw X25519 private key from `path` and derives its public
 /// key, or generates a new keypair via [`gateway::generate_keypair`] and
-/// atomically persists the private key with mode `0600`.
+/// atomically persists the private key with mode `0600`. In both cases the
+/// matching `.pub` sidecar (64 lowercase hex chars + `\n`, mode `0644`) is
+/// atomically written beside `path`.
 pub fn load_or_create_key(path: &Path) -> Result<Keypair> {
-    match fs::read(path) {
+    let key = match fs::read(path) {
         Ok(raw) => {
             if raw.len() != 32 {
                 bail!(
@@ -23,47 +25,67 @@ pub fn load_or_create_key(path: &Path) -> Result<Keypair> {
                 );
             }
             let priv_bytes: [u8; 32] = raw.try_into().unwrap();
-            Ok(gateway::keypair_from_private(priv_bytes))
+            gateway::keypair_from_private(priv_bytes)
         }
         Err(e) if e.kind() == ErrorKind::NotFound => {
             let dir = path.parent().unwrap_or_else(|| Path::new("."));
             create_dir_0700(dir)?;
 
             let key = gateway::generate_keypair();
-            let pid = std::process::id();
-            let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-            let tmp_path = dir.join(format!(".head-key-{pid}-{seq}"));
-
-            let write_res = (|| -> Result<()> {
-                let mut opts = OpenOptions::new();
-                opts.write(true).create_new(true);
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::OpenOptionsExt;
-                    opts.mode(0o600);
-                }
-                let mut file = opts
-                    .open(&tmp_path)
-                    .with_context(|| format!("create temp key {}", tmp_path.display()))?;
-                file.write_all(&key.private)?;
-                file.sync_all()?;
-                Ok(())
-            })();
-
-            if let Err(err) = write_res {
-                let _ = fs::remove_file(&tmp_path);
-                return Err(err);
-            }
-
-            if let Err(err) = fs::rename(&tmp_path, path) {
-                let _ = fs::remove_file(&tmp_path);
-                return Err(err).with_context(|| format!("rename key to {}", path.display()));
-            }
-
-            Ok(key)
+            write_atomic(path, &key.private, ".head-key", 0o600)
+                .with_context(|| format!("write key to {}", path.display()))?;
+            key
         }
-        Err(e) => Err(e.into()),
+        Err(e) => return Err(e.into()),
+    };
+
+    let pub_path = path.with_extension("pub");
+    let pub_hex = format!("{}\n", hex::encode(key.public));
+    write_atomic(&pub_path, pub_hex.as_bytes(), ".head-pub", 0o644)
+        .with_context(|| format!("write public key to {}", pub_path.display()))?;
+
+    Ok(key)
+}
+
+fn write_atomic(path: &Path, bytes: &[u8], tmp_prefix: &str, mode: u32) -> Result<()> {
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let pid = std::process::id();
+    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = dir.join(format!("{tmp_prefix}-{pid}-{seq}"));
+
+    let write_res = (|| -> Result<()> {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(mode);
+        }
+        let mut file = opts
+            .open(&tmp_path)
+            .with_context(|| format!("create temp file {}", tmp_path.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(mode))
+                .with_context(|| format!("chmod temp file {}", tmp_path.display()))?;
+        }
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
     }
+
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err).with_context(|| format!("rename temp file to {}", path.display()));
+    }
+
+    Ok(())
 }
 
 fn create_dir_0700(dir: &Path) -> Result<()> {

@@ -31,6 +31,37 @@ pub fn fingerprint(id: [u8; 6]) -> String {
     format!("{}-{}-{}", &h[0..4], &h[4..8], &h[8..12])
 }
 
+/// Derives a deterministic Raft `node_id` from a 6-byte `wire_id` using
+/// big-endian byte order, clamping `0` to `1` so the result is always `>= 1`.
+pub fn node_id_from_wire_id(wire_id: [u8; 6]) -> u64 {
+    let id = ((wire_id[0] as u64) << 40)
+        | ((wire_id[1] as u64) << 32)
+        | ((wire_id[2] as u64) << 24)
+        | ((wire_id[3] as u64) << 16)
+        | ((wire_id[4] as u64) << 8)
+        | (wire_id[5] as u64);
+    if id == 0 {
+        1
+    } else {
+        id
+    }
+}
+
+/// Parses a 12-hex-character `wire_id` string and derives its Raft `node_id`.
+pub fn node_id_from_wire_id_hex(wire_id_hex: &str) -> Result<u64, String> {
+    let bytes = hex::decode(wire_id_hex)
+        .map_err(|e| format!("invalid wire_id hex {wire_id_hex:?}: {e}"))?;
+    let raw: [u8; 6] = bytes
+        .try_into()
+        .map_err(|_| format!("wire_id hex {wire_id_hex:?} must be 12 hex characters"))?;
+    Ok(node_id_from_wire_id(raw))
+}
+
+/// Derives a deterministic Raft `node_id` from an X25519 static public key.
+pub fn node_id_from_pubkey(pub_key: &[u8]) -> u64 {
+    node_id_from_wire_id(wire_id(pub_key))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -58,5 +89,29 @@ mod tests {
             fingerprint([0xab, 0xcd, 0x01, 0x23, 0x45, 0xef]),
             "abcd-0123-45ef"
         );
+    }
+
+    #[test]
+    fn node_id_derivation_is_deterministic_nonzero_and_roundtrips_hex() {
+        let raw = [0x01, 0x02, 0x03, 0x04, 0x05, 0x06];
+        assert_eq!(node_id_from_wire_id(raw), 0x0102_0304_0506);
+        assert_eq!(node_id_from_wire_id([0u8; 6]), 1);
+        assert_eq!(node_id_from_wire_id_hex("000000000000"), Ok(1));
+
+        let hex_lower = hex::encode(raw);
+        let hex_upper = hex_lower.to_ascii_uppercase();
+        assert_eq!(node_id_from_wire_id_hex(&hex_lower), Ok(0x0102_0304_0506));
+        assert_eq!(node_id_from_wire_id_hex(&hex_upper), Ok(0x0102_0304_0506));
+        assert!(node_id_from_wire_id_hex("0102").is_err());
+        assert!(node_id_from_wire_id_hex("01020304050607").is_err());
+        assert!(node_id_from_wire_id_hex("zzzzzzzzzzzz").is_err());
+
+        let pubkey = [0x42u8; 32];
+        let wid = wire_id(&pubkey);
+        let nid = node_id_from_pubkey(&pubkey);
+        assert_eq!(nid, node_id_from_wire_id(wid));
+        assert_eq!(Ok(nid), node_id_from_wire_id_hex(&hex::encode(wid)));
+        assert_eq!(nid, node_id_from_pubkey(&pubkey));
+        assert!(nid >= 1);
     }
 }

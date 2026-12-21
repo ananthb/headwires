@@ -44,6 +44,10 @@ enum Commands {
     Telemetry(TelemetryArgs),
     /// Inspect persisted firmware upgrade runs or compute upgrade waves (§8)
     Upgrade(UpgradeArgs),
+    /// Derive the deterministic Raft node_id from a WIRE public key
+    NodeId(NodeIdArgs),
+    /// Derive the deterministic management IPv6 address from a site_id and WIRE public key
+    MgmtAddr(MgmtAddrArgs),
 }
 
 #[derive(Args)]
@@ -332,6 +336,42 @@ enum UpgradeAction {
     },
 }
 
+#[derive(Args)]
+struct PubKeyArgs {
+    /// Path to static.pub (32 raw bytes or 64 hex characters)
+    #[arg(
+        long = "pub-file",
+        conflicts_with = "pubkey",
+        required_unless_present = "pubkey"
+    )]
+    pub_file: Option<PathBuf>,
+    /// X25519 public key (64 hex characters)
+    #[arg(
+        long,
+        conflicts_with = "pub_file",
+        required_unless_present = "pub_file"
+    )]
+    pubkey: Option<String>,
+}
+
+#[derive(Args)]
+struct NodeIdArgs {
+    #[command(flatten)]
+    key: PubKeyArgs,
+}
+
+#[derive(Args)]
+struct MgmtAddrArgs {
+    /// Site ID
+    #[arg(long)]
+    site: String,
+    #[command(flatten)]
+    key: PubKeyArgs,
+    /// Management VLAN ID
+    #[arg(long = "mgmt-vlan", default_value_t = 10)]
+    mgmt_vlan: i32,
+}
+
 #[tokio::main]
 async fn main() {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
@@ -353,6 +393,8 @@ async fn main() {
         Commands::Rf(args) => run_rf(args),
         Commands::Telemetry(args) => run_telemetry(args),
         Commands::Upgrade(args) => run_upgrade(args),
+        Commands::NodeId(args) => run_node_id(args),
+        Commands::MgmtAddr(args) => run_mgmt_addr(args),
     };
 
     if let Err(err) = res {
@@ -545,11 +587,7 @@ fn run_registry(args: RegistryArgs) -> Result<()> {
             Ok(())
         }
         RegistryAction::AddPending { pubkey, by } => {
-            let pub_bytes = hex::decode(pubkey.trim())
-                .map_err(|_| anyhow::anyhow!("--pubkey must be 64 hex characters (32 bytes)"))?;
-            if pub_bytes.len() != 32 {
-                bail!("--pubkey must be 64 hex characters (32 bytes)");
-            }
+            let pub_bytes = decode_pubkey_hex(&pubkey)?;
             match reg.report_pending(&pub_bytes, &by, "cli")? {
                 Some(p) => write_json(&p),
                 None => {
@@ -837,6 +875,64 @@ fn run_upgrade(args: UpgradeArgs) -> Result<()> {
     }
 }
 
+fn decode_pubkey_hex(s: &str) -> Result<[u8; 32]> {
+    let bytes = hex::decode(s.trim())
+        .map_err(|_| anyhow::anyhow!("--pubkey must be 64 hex characters (32 bytes)"))?;
+    let arr: [u8; 32] = bytes
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("--pubkey must be 64 hex characters (32 bytes)"))?;
+    Ok(arr)
+}
+
+fn load_pubkey(pub_file: Option<&Path>, pubkey: Option<&str>) -> Result<[u8; 32]> {
+    match (pub_file, pubkey) {
+        (Some(path), None) => {
+            let raw = fs::read(path).with_context(|| format!("read {}", path.display()))?;
+            if raw.len() == 32 {
+                let mut out = [0u8; 32];
+                out.copy_from_slice(&raw);
+                return Ok(out);
+            }
+            let text = std::str::from_utf8(&raw).with_context(|| {
+                format!(
+                    "{} must be 32 raw bytes or 64 hex characters",
+                    path.display()
+                )
+            })?;
+            decode_pubkey_hex(text).with_context(|| format!("parse {}", path.display()))
+        }
+        (None, Some(hex_str)) => decode_pubkey_hex(hex_str),
+        _ => bail!("specify exactly one of --pub-file or --pubkey"),
+    }
+}
+
+fn compute_node_id(args: &NodeIdArgs) -> Result<u64> {
+    let pub_bytes = load_pubkey(args.key.pub_file.as_deref(), args.key.pubkey.as_deref())?;
+    Ok(headwire_proto::id::node_id_from_pubkey(&pub_bytes))
+}
+
+fn run_node_id(args: NodeIdArgs) -> Result<()> {
+    println!("{}", compute_node_id(&args)?);
+    Ok(())
+}
+
+fn compute_mgmt_addr(args: &MgmtAddrArgs) -> Result<std::net::Ipv6Addr> {
+    if args.site.trim().is_empty() {
+        bail!("--site must not be empty");
+    }
+    if !(1..=4094).contains(&args.mgmt_vlan) {
+        bail!("--mgmt-vlan {} out of range (1-4094)", args.mgmt_vlan);
+    }
+    let pub_bytes = load_pubkey(args.key.pub_file.as_deref(), args.key.pubkey.as_deref())?;
+    let wire_id_hex = hex::encode(headwire_proto::id::wire_id(&pub_bytes));
+    render::mgmt_addr(&args.site, args.mgmt_vlan, &wire_id_hex)
+}
+
+fn run_mgmt_addr(args: MgmtAddrArgs) -> Result<()> {
+    println!("{}", compute_mgmt_addr(&args)?);
+    Ok(())
+}
+
 fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T> {
     let raw = fs::read(path).with_context(|| format!("read {}", path.display()))?;
     serde_json::from_slice(&raw).with_context(|| format!("parse {}", path.display()))
@@ -922,5 +1018,99 @@ mod tests {
         assert_eq!(derive_advertise_addr("[::]:7789"), "[::1]:7789");
         assert_eq!(derive_advertise_addr("10.0.0.1:7789"), "10.0.0.1:7789");
         assert_eq!(derive_advertise_addr(""), "");
+    }
+
+    #[test]
+    fn node_id_cli_parses_and_derives_from_raw_hex_and_pubkey() {
+        let dir = tempfile::tempdir().unwrap();
+        let pubkey = [0x42u8; 32];
+        let pub_hex = hex::encode(pubkey);
+        let expected = headwire_proto::id::node_id_from_pubkey(&pubkey);
+
+        let raw_path = dir.path().join("static.pub");
+        fs::write(&raw_path, pubkey).unwrap();
+        let cli_raw =
+            Cli::try_parse_from(["head", "node-id", "--pub-file", raw_path.to_str().unwrap()])
+                .unwrap();
+        let Commands::NodeId(args_raw) = cli_raw.command else {
+            panic!("expected NodeId subcommand");
+        };
+        assert_eq!(compute_node_id(&args_raw).unwrap(), expected);
+
+        let hex_path = dir.path().join("static.pub.hex");
+        fs::write(&hex_path, format!("  {pub_hex}\n")).unwrap();
+        let cli_hex_file =
+            Cli::try_parse_from(["head", "node-id", "--pub-file", hex_path.to_str().unwrap()])
+                .unwrap();
+        let Commands::NodeId(args_hex_file) = cli_hex_file.command else {
+            panic!("expected NodeId subcommand");
+        };
+        assert_eq!(compute_node_id(&args_hex_file).unwrap(), expected);
+
+        let cli_pubkey = Cli::try_parse_from(["head", "node-id", "--pubkey", &pub_hex]).unwrap();
+        let Commands::NodeId(args_pubkey) = cli_pubkey.command else {
+            panic!("expected NodeId subcommand");
+        };
+        assert_eq!(compute_node_id(&args_pubkey).unwrap(), expected);
+
+        assert!(Cli::try_parse_from(["head", "node-id"]).is_err());
+        assert!(Cli::try_parse_from([
+            "head",
+            "node-id",
+            "--pub-file",
+            raw_path.to_str().unwrap(),
+            "--pubkey",
+            &pub_hex,
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn mgmt_addr_cli_parses_and_derives_default_and_custom_vlan() {
+        let dir = tempfile::tempdir().unwrap();
+        let pubkey = [0x24u8; 32];
+        let pub_hex = hex::encode(pubkey);
+        let wire_id_hex = hex::encode(headwire_proto::id::wire_id(&pubkey));
+
+        let raw_path = dir.path().join("static.pub");
+        fs::write(&raw_path, pubkey).unwrap();
+
+        let cli_default = Cli::try_parse_from([
+            "head",
+            "mgmt-addr",
+            "--site",
+            "site-alpha",
+            "--pub-file",
+            raw_path.to_str().unwrap(),
+        ])
+        .unwrap();
+        let Commands::MgmtAddr(args_default) = cli_default.command else {
+            panic!("expected MgmtAddr subcommand");
+        };
+        assert_eq!(args_default.mgmt_vlan, 10);
+        assert_eq!(
+            compute_mgmt_addr(&args_default).unwrap(),
+            render::mgmt_addr("site-alpha", 10, &wire_id_hex).unwrap()
+        );
+
+        let cli_custom = Cli::try_parse_from([
+            "head",
+            "mgmt-addr",
+            "--site",
+            "site-alpha",
+            "--pubkey",
+            &pub_hex,
+            "--mgmt-vlan",
+            "99",
+        ])
+        .unwrap();
+        let Commands::MgmtAddr(args_custom) = cli_custom.command else {
+            panic!("expected MgmtAddr subcommand");
+        };
+        assert_eq!(args_custom.mgmt_vlan, 99);
+        assert_eq!(
+            compute_mgmt_addr(&args_custom).unwrap(),
+            render::mgmt_addr("site-alpha", 99, &wire_id_hex).unwrap()
+        );
     }
 }
