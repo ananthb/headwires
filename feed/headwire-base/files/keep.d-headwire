@@ -8,6 +8,7 @@
 /etc/headwire/bootstrap.json
 /etc/headwire/identity
 /etc/headwire/wires.signed
+/etc/headwire/heads.signed
 
 # Deliberately not preserved:
 #

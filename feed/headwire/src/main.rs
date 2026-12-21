@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 
 use headwire_proto::ubus::{Incoming, UbusConn};
 
-use crate::agent::AgentOpts;
+use crate::agent::{AgentControl, AgentOpts};
 use crate::device::DEVICE_METHODS;
 use crate::safety::{
     arm_stable, boot_sequence, bootcount_clear, store_init, Paths, SafetyState, SAFETY_METHODS,
@@ -207,7 +207,7 @@ fn main() -> ExitCode {
             ubus_path: sock_path,
             no_browse: opts.no_browse,
         };
-        if let Err(e) = agent::run(agent_opts, false) {
+        if let Err(e) = agent::run(agent_opts, false, None) {
             eprintln!("headwire: {e:#}");
             return ExitCode::FAILURE;
         }
@@ -227,7 +227,7 @@ fn main() -> ExitCode {
 
     // In unified mode, spawn the management transport supervisor thread after
     // safety boot_sequence() has completed.
-    if opts.mode == Mode::Unified {
+    let device_agent_ctrl = if opts.mode == Mode::Unified {
         if paths.root.join("gateway/tailscale.json").exists() {
             if let Err(e) = tailscale::reconcile(&paths) {
                 eprintln!("headwire: tailscale reconcile: {e}; retrying in background");
@@ -249,6 +249,8 @@ fn main() -> ExitCode {
             }
         }
         let allow_missing_seed = opts.seed_path.is_none();
+        let agent_ctrl = AgentControl::new(state_dir.join("heads.signed"));
+        let agent_ctrl_bg = agent_ctrl.clone();
         let agent_opts = AgentOpts {
             state_dir,
             seed_path: opts.seed_path,
@@ -256,11 +258,14 @@ fn main() -> ExitCode {
             no_browse: opts.no_browse,
         };
         thread::spawn(move || {
-            if let Err(e) = agent::run(agent_opts, allow_missing_seed) {
+            if let Err(e) = agent::run(agent_opts, allow_missing_seed, Some(agent_ctrl_bg)) {
                 eprintln!("headwire: agent supervisor stopped: {e:#}");
             }
         });
-    }
+        Some(agent_ctrl)
+    } else {
+        None
+    };
 
     let mut state = SafetyState::new(paths, stable_deadline);
     let mut staging = UpgradeStagingState::default();
@@ -357,7 +362,12 @@ fn main() -> ExitCode {
                         } else if req.obj_id == r.tailscale_id {
                             tailscale::handle_invoke(&state.paths, &mut r.conn, &req)
                         } else if req.obj_id == r.device_id {
-                            device::handle_invoke(&state.paths, &mut r.conn, &req)
+                            device::handle_invoke(
+                                &state.paths,
+                                device_agent_ctrl.as_ref(),
+                                &mut r.conn,
+                                &req,
+                            )
                         } else {
                             Ok(())
                         };

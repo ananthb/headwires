@@ -28,6 +28,7 @@ pub struct Paths {
     pub bootstrap: PathBuf,
     pub bootcount: PathBuf,
     pub cosign_pub: PathBuf,
+    pub heads_signed: PathBuf,
     pub rollback_json: PathBuf,
     pub pending: PathBuf,
     pub booted: PathBuf,
@@ -81,6 +82,7 @@ impl Paths {
             bootstrap: join("/etc/headwire/config/bootstrap"),
             bootcount: join("/etc/headwire/bootcount"),
             cosign_pub: join("/etc/headwire/cosign.pub"),
+            heads_signed: join("/etc/headwire/heads.signed"),
             rollback_json: join("/etc/headwire/rollback.json"),
             pending: join("/var/run/headwire.pending"),
             booted: join("/var/run/headwire.booted"),
@@ -227,10 +229,9 @@ pub fn write_file_0600(path: &Path, data: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// Strict RFC 4648 base64 decoder matching `hw_b64_decode` semantics:
-/// rejects empty input, whitespace, invalid chars, non-canonical padding,
-/// and decoded payloads exceeding `HW_TARBALL_MAX`.
-pub fn decode_tarball_b64(b64: &str) -> Result<Vec<u8>> {
+/// Strict RFC 4648 base64 decoder: rejects empty input, whitespace, invalid
+/// chars, non-canonical padding, and decoded payloads exceeding `max_bytes`.
+pub fn decode_b64_capped(b64: &str, max_bytes: usize, label: &str) -> Result<Vec<u8>> {
     if b64.is_empty() || (b64.len() & 3) != 0 {
         bail!("invalid base64 length");
     }
@@ -243,17 +244,24 @@ pub fn decode_tarball_b64(b64: &str) -> Result<Vec<u8>> {
         .take(2)
         .filter(|&&c| c == b'=')
         .count();
-    if max_out - pad > HW_TARBALL_MAX {
-        bail!("tarball_b64 exceeds {HW_TARBALL_MAX} bytes");
+    if max_out - pad > max_bytes {
+        bail!("{label} exceeds {max_bytes} bytes");
     }
 
     let decoded = B64_STANDARD
         .decode(b64)
-        .context("invalid base64 in tarball_b64")?;
-    if decoded.len() > HW_TARBALL_MAX {
-        bail!("tarball_b64 exceeds {HW_TARBALL_MAX} bytes");
+        .with_context(|| format!("invalid base64 in {label}"))?;
+    if decoded.len() > max_bytes {
+        bail!("{label} exceeds {max_bytes} bytes");
     }
     Ok(decoded)
+}
+
+/// Strict RFC 4648 base64 decoder matching `hw_b64_decode` semantics:
+/// rejects empty input, whitespace, invalid chars, non-canonical padding,
+/// and decoded payloads exceeding `HW_TARBALL_MAX`.
+pub fn decode_tarball_b64(b64: &str) -> Result<Vec<u8>> {
+    decode_b64_capped(b64, HW_TARBALL_MAX, "tarball_b64")
 }
 
 /// Read the top-level positive integer `"generation"` from a rendered `manifest.json` (§6.3).

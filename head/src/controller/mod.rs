@@ -22,11 +22,11 @@ use serde::Serialize;
 use serde_json::{Map, Value};
 use tokio::io::AsyncReadExt as _;
 use tokio::net::TcpListener;
-use tokio::sync::{watch, Mutex as AsyncMutex};
+use tokio::sync::{broadcast, watch, Mutex as AsyncMutex};
 use tokio::task::{JoinHandle, JoinSet};
 use tracing::{info, warn};
 
-use crate::{discovery, gateway, intent, registry, render, rf, telemetry, ubus, upgrade};
+use crate::{discovery, gateway, intent, raft, registry, render, rf, telemetry, ubus, upgrade};
 
 /// Returned when an operation requires a connected WIRE session that is absent.
 #[derive(Debug, thiserror::Error)]
@@ -291,6 +291,8 @@ pub struct Config {
     /// Optional per-wire device lookup.
     pub device_for: Option<DeviceLookup>,
     pub disable_discovery: bool,
+    /// Optional Raft cluster configuration (§7.4). `None` runs standalone.
+    pub cluster: Option<raft::ClusterConfig>,
 }
 
 #[derive(Clone)]
@@ -317,6 +319,7 @@ struct ControllerInner {
     rf: Arc<rf::RfStore>,
     telemetry: Arc<telemetry::TelemetryStore>,
     upgrades: Arc<upgrade::UpgradeStore>,
+    cluster: Option<Arc<raft::ClusterNode>>,
     device: Option<render::Device>,
     device_for: Option<DeviceLookup>,
     discovered_devices: StdMutex<HashMap<String, render::Device>>,
@@ -340,6 +343,13 @@ struct SessionTables {
 }
 
 impl ControllerInner {
+    fn is_leader(&self) -> bool {
+        match &self.cluster {
+            Some(c) => c.is_leader(),
+            None => true,
+        }
+    }
+
     fn static_device_for_wire(&self, wire_id: &str) -> Option<render::Device> {
         if let Some(ref f) = self.device_for {
             if let Some(dev) = f(wire_id) {
@@ -423,8 +433,9 @@ pub struct Controller {
 impl Controller {
     /// Opens or initializes the controller's state directory (`head.key`,
     /// `registry.db` + `signing.key`, `intent.db`, `rf.db` + `ft.key`,
-    /// `telemetry.db`, `upgrades.db`) and returns a ready [`Controller`].
-    pub fn open(cfg: Config) -> Result<Self> {
+    /// `telemetry.db`, `upgrades.db`, and `raft.db` when clustered) and returns
+    /// a ready [`Controller`].
+    pub async fn open(cfg: Config) -> Result<Self> {
         if cfg.state_dir.as_os_str().is_empty() {
             bail!("state directory is required");
         }
@@ -454,6 +465,31 @@ impl Controller {
         let upg_store =
             Arc::new(upgrade::UpgradeStore::open(&cfg.state_dir).context("open upgrade store")?);
 
+        let cluster = match cfg.cluster {
+            Some(mut cluster_cfg) => {
+                if cluster_cfg.site_id.is_empty() {
+                    cluster_cfg.site_id = cfg.site_id.clone();
+                }
+                if cluster_cfg.state_dir.as_os_str().is_empty() {
+                    cluster_cfg.state_dir = cfg.state_dir.clone();
+                }
+                if cluster_cfg.head_pubkey == [0u8; 32] {
+                    cluster_cfg.head_pubkey = static_key.public;
+                }
+                Some(
+                    raft::ClusterNode::open(
+                        cluster_cfg,
+                        Arc::clone(&reg),
+                        Arc::clone(&store),
+                        Arc::clone(&rf_store),
+                    )
+                    .await
+                    .context("open cluster node")?,
+                )
+            }
+            None => None,
+        };
+
         let inner = Arc::new(ControllerInner {
             state_dir: cfg.state_dir.clone(),
             site_id: cfg.site_id.clone(),
@@ -462,6 +498,7 @@ impl Controller {
             rf: Arc::clone(&rf_store),
             telemetry: Arc::clone(&tel_store),
             upgrades: Arc::clone(&upg_store),
+            cluster,
             device: cfg.device,
             device_for: cfg.device_for,
             discovered_devices: StdMutex::new(HashMap::new()),
@@ -515,6 +552,153 @@ impl Controller {
     /// Closes all active gateway sessions.
     pub fn close(&self) {
         self.gateway.close_all();
+    }
+
+    /// Returns `true` when running standalone or when this node currently holds Raft leadership.
+    pub fn is_leader(&self) -> bool {
+        self.inner.is_leader()
+    }
+
+    /// Returns the underlying Raft cluster node, if clustering is enabled.
+    pub fn cluster(&self) -> Option<&Arc<raft::ClusterNode>> {
+        self.inner.cluster.as_ref()
+    }
+
+    /// Returns the current cluster status snapshot as JSON.
+    pub fn cluster_status(&self) -> Value {
+        match &self.inner.cluster {
+            Some(c) => {
+                let st = c.status();
+                let is_leader = c.is_leader();
+                let mut val =
+                    serde_json::to_value(st).unwrap_or_else(|_| Value::Object(Map::new()));
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("clustered".to_string(), Value::Bool(true));
+                    obj.insert("is_leader".to_string(), Value::Bool(is_leader));
+                }
+                val
+            }
+            None => serde_json::json!({
+                "enabled": false,
+                "clustered": false,
+                "is_leader": true,
+                "role": "single",
+                "node_id": null,
+                "leader_id": null,
+                "leader_http_addr": null,
+                "current_term": 0,
+                "last_applied": null,
+                "voters": [],
+                "learners": [],
+                "nodes": {},
+            }),
+        }
+    }
+
+    /// Adds a cluster learner, enrolls it in `heads.signed`, and pushes the updated
+    /// `heads.signed` blob to connected WIREs (when executed on the leader).
+    pub async fn cluster_add_member(
+        &self,
+        node_id: u64,
+        meta: raft::HeadNodeMeta,
+        by: &str,
+    ) -> Result<raft::ClusterStatus> {
+        let Some(ref c) = self.inner.cluster else {
+            bail!("clustering is not enabled");
+        };
+        let (ver, blob) = c.add_member(node_id, meta, by).await?;
+        if self.is_leader() {
+            self.push_heads_blob_to_all(ver, blob).await;
+        }
+        Ok(c.status())
+    }
+
+    /// Promotes the specified voter set (enforcing 1/3/5 odd voter sizes per §7.4).
+    pub async fn cluster_promote_voters(&self, voter_ids: Vec<u64>) -> Result<raft::ClusterStatus> {
+        let Some(ref c) = self.inner.cluster else {
+            bail!("clustering is not enabled");
+        };
+        let set = voter_ids.into_iter().collect();
+        c.promote_voters(set).await?;
+        Ok(c.status())
+    }
+
+    /// Removes a cluster member from Raft membership and `heads.signed`, then pushes
+    /// the updated `heads.signed` blob to connected WIREs (when executed on the leader).
+    pub async fn cluster_remove_member(
+        &self,
+        node_id: u64,
+        head_id: &str,
+        by: &str,
+    ) -> Result<raft::ClusterStatus> {
+        let Some(ref c) = self.inner.cluster else {
+            bail!("clustering is not enabled");
+        };
+        let (ver, blob) = c.remove_member(node_id, head_id, by).await?;
+        if self.is_leader() {
+            self.push_heads_blob_to_all(ver, blob).await;
+        }
+        Ok(c.status())
+    }
+
+    /// Transfers Raft leadership to another voter without dropping active WIRE Noise sessions.
+    pub async fn cluster_step_down(&self) -> Result<()> {
+        let Some(ref c) = self.inner.cluster else {
+            bail!("clustering is not enabled");
+        };
+        c.step_down().await
+    }
+
+    /// Proposes a new intent generation (through Raft when clustered) and reconciles
+    /// all connected WIREs when this node is the leader.
+    pub async fn propose_intent(
+        &self,
+        it: &intent::Intent,
+        author: &str,
+        comment: &str,
+    ) -> Result<i64> {
+        let gen = match &self.inner.cluster {
+            Some(c) => match c
+                .submit(raft::ClusterCommand::ProposeIntent {
+                    intent: it.clone(),
+                    author: author.to_string(),
+                    comment: comment.to_string(),
+                })
+                .await?
+            {
+                raft::ClusterResponse::IntentGen(g) => g,
+                raft::ClusterResponse::Error(msg) => bail!("{msg}"),
+                other => bail!("unexpected ProposeIntent response: {other:?}"),
+            },
+            None => self.intent.propose(it, author, comment)?,
+        };
+        if self.is_leader() {
+            self.reconcile_all().await;
+        }
+        Ok(gen)
+    }
+
+    /// Rolls back intent to `target_gen` (through Raft when clustered) and reconciles
+    /// all connected WIREs when this node is the leader.
+    pub async fn rollback_intent(&self, target_gen: i64, author: &str) -> Result<i64> {
+        let gen = match &self.inner.cluster {
+            Some(c) => match c
+                .submit(raft::ClusterCommand::RollbackIntent {
+                    target_gen,
+                    author: author.to_string(),
+                })
+                .await?
+            {
+                raft::ClusterResponse::IntentGen(g) => g,
+                raft::ClusterResponse::Error(msg) => bail!("{msg}"),
+                other => bail!("unexpected RollbackIntent response: {other:?}"),
+            },
+            None => self.intent.rollback(target_gen, author)?,
+        };
+        if self.is_leader() {
+            self.reconcile_all().await;
+        }
+        Ok(gen)
     }
 
     /// Returns the sorted list of currently connected `wire_id`s.
@@ -739,14 +923,13 @@ impl Controller {
         }
 
         let gen = self
-            .intent
-            .propose(
+            .propose_intent(
                 &it,
                 "local-ui",
                 &format!("wifi_sta {} -> {}", uplink_name, req.ssid),
             )
+            .await
             .context("propose wifi_sta intent")?;
-        self.reconcile_all().await;
         Ok(gen)
     }
 
@@ -790,14 +973,13 @@ impl Controller {
         let name = target.name.clone();
 
         let gen = self
-            .intent
-            .propose(
+            .propose_intent(
                 &it,
                 "local-ui",
                 &format!("captive_portal {} = {}", name, enabled),
             )
+            .await
             .context("propose captive_portal intent")?;
-        self.reconcile_all().await;
         Ok(gen)
     }
 
@@ -1013,10 +1195,9 @@ impl Controller {
         };
 
         let gen = self
-            .intent
-            .propose(&it, "local-ui", "initial setup")
+            .propose_intent(&it, "local-ui", "initial setup")
+            .await
             .context("propose initial setup intent")?;
-        self.reconcile_all().await;
         Ok(gen)
     }
 
@@ -1078,10 +1259,9 @@ impl Controller {
         };
 
         let gen = self
-            .intent
-            .propose(&it, "local-ui", comment)
+            .propose_intent(&it, "local-ui", comment)
+            .await
             .context("propose tailscale intent")?;
-        self.reconcile_all().await;
         Ok(gen)
     }
 
@@ -1162,10 +1342,9 @@ impl Controller {
         };
 
         let gen = self
-            .intent
-            .propose(&it, "local-ui", &comment)
+            .propose_intent(&it, "local-ui", &comment)
+            .await
             .context("propose cellular intent")?;
-        self.reconcile_all().await;
         Ok(gen)
     }
 
@@ -1204,6 +1383,124 @@ impl Controller {
 
         info!(addr = %local_addr, site_id = %self.site_id, "controller listening");
 
+        let mut rpc_task: Option<JoinHandle<Result<()>>> = None;
+        let mut leader_task: Option<JoinHandle<()>> = None;
+        let mut applied_task: Option<JoinHandle<()>> = None;
+
+        if let Some(ref cluster) = self.inner.cluster {
+            let mut metrics_rx = cluster.subscribe_metrics();
+            let mut applied_rx = cluster.subscribe_applied();
+            let mut was_leader = cluster.is_leader();
+
+            cluster.bootstrap_if_needed().await?;
+
+            rpc_task = Some(tokio::spawn(
+                Arc::clone(cluster).serve_rpc(shutdown.clone()),
+            ));
+
+            let leader_inner = Arc::clone(&self.inner);
+            let mut leader_shutdown = shutdown.clone();
+            leader_task = Some(tokio::spawn(async move {
+                let initial_leader = metrics_rx.borrow().state.is_leader();
+                if !was_leader && initial_leader {
+                    on_become_leader(&leader_inner).await;
+                }
+                was_leader = initial_leader;
+
+                loop {
+                    if *leader_shutdown.borrow() {
+                        break;
+                    }
+                    tokio::select! {
+                        changed = metrics_rx.changed() => {
+                            if changed.is_err() {
+                                break;
+                            }
+                            let is_leader = metrics_rx.borrow().state.is_leader();
+                            if !was_leader && is_leader {
+                                on_become_leader(&leader_inner).await;
+                            }
+                            was_leader = is_leader;
+                        }
+                        res = leader_shutdown.changed() => {
+                            if res.is_err() || *leader_shutdown.borrow() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }));
+
+            let applied_inner = Arc::clone(&self.inner);
+            let mut applied_shutdown = shutdown.clone();
+            applied_task = Some(tokio::spawn(async move {
+                loop {
+                    if *applied_shutdown.borrow() {
+                        break;
+                    }
+                    tokio::select! {
+                        ev = applied_rx.recv() => {
+                            match ev {
+                                Ok(raft::AppliedEvent::IntentChanged(_)) => {
+                                    if applied_inner.is_leader() {
+                                        reconcile_all_inner(&applied_inner).await;
+                                    }
+                                }
+                                Ok(raft::AppliedEvent::WiresChanged { revoked_wire_id, .. }) => {
+                                    if let Some(ref wid) = revoked_wire_id {
+                                        disconnect_revoked_wire(&applied_inner, wid);
+                                    }
+                                    if applied_inner.is_leader() {
+                                        if let Err(err) = push_wires_to_all_inner(&applied_inner).await {
+                                            warn!(%err, "failed to push wires.signed after Raft apply");
+                                        }
+                                        if revoked_wire_id.is_some() {
+                                            push_stored_deny_macs_if_leader(&applied_inner).await;
+                                        }
+                                    }
+                                }
+                                Ok(raft::AppliedEvent::HeadsChanged(_)) => {
+                                    if applied_inner.is_leader() {
+                                        if let Err(err) = push_heads_to_all_inner(&applied_inner).await {
+                                            warn!(%err, "failed to push heads.signed after Raft apply");
+                                        }
+                                    }
+                                }
+                                Ok(raft::AppliedEvent::RevokedMacRecorded) => {
+                                    push_stored_deny_macs_if_leader(&applied_inner).await;
+                                }
+                                Ok(raft::AppliedEvent::RfPlanChanged(_)) => {
+                                    if applied_inner.is_leader() {
+                                        applied_inner.reconcile_epoch.fetch_add(1, Ordering::AcqRel);
+                                        reconcile_all_inner(&applied_inner).await;
+                                    }
+                                }
+                                Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                                    warn!(skipped, "Raft applied event receiver lagged; converging all WIREs");
+                                    if applied_inner.is_leader() {
+                                        if let Err(err) = push_wires_to_all_inner(&applied_inner).await {
+                                            warn!(%err, "failed to push wires.signed after lag");
+                                        }
+                                        if let Err(err) = push_heads_to_all_inner(&applied_inner).await {
+                                            warn!(%err, "failed to push heads.signed after lag");
+                                        }
+                                        applied_inner.reconcile_epoch.fetch_add(1, Ordering::AcqRel);
+                                        reconcile_all_inner(&applied_inner).await;
+                                    }
+                                }
+                                Err(broadcast::error::RecvError::Closed) => break,
+                            }
+                        }
+                        res = applied_shutdown.changed() => {
+                            if res.is_err() || *applied_shutdown.borrow() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }));
+        }
+
         let replan_inner = Arc::clone(&self.inner);
         let mut replan_shutdown = shutdown.clone();
         let replan_task = tokio::spawn(async move {
@@ -1220,6 +1517,10 @@ impl Controller {
                 );
                 tokio::select! {
                     _ = tokio::time::sleep(wait) => {
+                        if !replan_inner.is_leader() {
+                            info!("nightly RF re-plan skipped: not Raft leader");
+                            continue;
+                        }
                         match run_rf_plan_inner(&replan_inner, false).await {
                             Ok(res) => {
                                 info!(
@@ -1272,6 +1573,26 @@ impl Controller {
         let res = self.gateway.serve(listener, shutdown).await;
         replan_task.abort();
         tel_task.abort();
+        if let Some(t) = leader_task {
+            t.abort();
+            let _ = t.await;
+        }
+        if let Some(t) = applied_task {
+            t.abort();
+            let _ = t.await;
+        }
+        if let Some(t) = rpc_task {
+            match t.await {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => warn!(%err, "raft RPC server exited with error"),
+                Err(err) => warn!(%err, "raft RPC server task panicked"),
+            }
+        }
+        if let Some(ref cluster) = self.inner.cluster {
+            if let Err(err) = cluster.shutdown().await {
+                warn!(%err, "raft cluster shutdown failed");
+            }
+        }
         res
     }
 
@@ -1306,7 +1627,7 @@ impl Controller {
             Ok((it, _)) => {
                 let devices = self.inner.devices_for_intent(&it, None);
                 let site_roaming =
-                    rf::generate_site_roaming(&it, &devices, plan.as_ref(), self.rf.ft_secret());
+                    rf::generate_site_roaming(&it, &devices, plan.as_ref(), &self.rf.ft_secret());
                 site_roaming
                     .wires
                     .into_iter()
@@ -1361,135 +1682,88 @@ impl Controller {
     }
 
     /// Pushes the latest `wires.signed` list to every currently connected WIRE
-    /// that exposes `headwire.fabric`.
+    /// that exposes `headwire.fabric` (leader-only when clustered).
     pub async fn push_wires_to_all(&self) -> Result<()> {
-        let (ver, blob) = match self.registry.wires_signed() {
-            Ok(pair) => pair,
-            Err(err) if err.downcast_ref::<registry::NoListError>().is_some() => return Ok(()),
-            Err(err) => return Err(err).context("registry wires_signed"),
-        };
-        self.push_wires_blob_to_all(ver, blob).await;
-        Ok(())
+        push_wires_to_all_inner(&self.inner).await
     }
 
     async fn push_wires_blob_to_all(&self, ver: u64, blob: Vec<u8>) {
-        let list: Vec<Arc<WireSession>> = {
-            let tables = self.inner.sessions.lock().unwrap();
-            tables.by_wire.values().cloned().collect()
-        };
-        if list.is_empty() {
-            return;
-        }
-        let blob_b64 = Arc::new(base64::engine::general_purpose::STANDARD.encode(&blob));
-        let mut join_set = JoinSet::new();
-        for ws in list {
-            let b64 = Arc::clone(&blob_b64);
-            join_set.spawn(async move {
-                let Some(client) = wait_session_ready(&ws).await else {
-                    return;
-                };
-                let mut args = Map::new();
-                args.insert("blob_b64".to_string(), Value::String((*b64).clone()));
-                match tokio::time::timeout(
-                    std::time::Duration::from_secs(10),
-                    client.call("headwire.fabric", "update_wires", args),
-                )
-                .await
-                {
-                    Ok(Ok(_)) => {
-                        info!(wire_id = %ws.wire_id, version = ver, "pushed wires.signed");
-                    }
-                    Ok(Err(err)) if is_ubus_missing(&err) => {}
-                    Ok(Err(err)) => {
-                        warn!(wire_id = %ws.wire_id, version = ver, %err, "headwire.fabric update_wires failed");
-                    }
-                    Err(_) => {
-                        warn!(wire_id = %ws.wire_id, version = ver, "headwire.fabric update_wires timed out");
-                    }
-                }
-            });
-        }
-        while join_set.join_next().await.is_some() {}
+        push_wires_blob_to_all_inner(&self.inner, ver, blob).await;
     }
 
-    /// Enrolls a pending WIRE in the registry and pushes the newly signed
-    /// `wires.signed` list to all currently connected WIREs.
+    /// Pushes the latest `heads.signed` list to every currently connected WIRE
+    /// that exposes `headwire.device` (leader-only when clustered).
+    pub async fn push_heads_to_all(&self) -> Result<()> {
+        push_heads_to_all_inner(&self.inner).await
+    }
+
+    async fn push_heads_blob_to_all(&self, ver: u64, blob: Vec<u8>) {
+        push_heads_blob_to_all_inner(&self.inner, ver, blob).await;
+    }
+
+    /// Enrolls a pending WIRE in the registry (via Raft when clustered) and pushes
+    /// the newly signed `wires.signed` list to all currently connected WIREs when
+    /// this node is the leader.
     pub async fn approve_wire(&self, wire_id: &str, approved_by: &str) -> Result<(u64, Vec<u8>)> {
-        let (ver, blob) = self
-            .registry
-            .approve(wire_id, approved_by)
-            .with_context(|| format!("approve wire {wire_id}"))?;
-        self.push_wires_blob_to_all(ver, blob.clone()).await;
-        Ok((ver, blob))
-    }
-
-    /// Revokes an enrolled WIRE in the registry, closes its active management
-    /// session if connected, and pushes the newly signed `wires.signed` list to
-    /// all remaining connected WIREs.
-    pub async fn revoke_wire(&self, wire_id: &str, revoked_by: &str) -> Result<(u64, Vec<u8>)> {
-        let (ver, blob) = self
-            .registry
-            .revoke(wire_id, revoked_by)
-            .with_context(|| format!("revoke wire {wire_id}"))?;
-
-        let revoked_ws = {
-            let tables = self.inner.sessions.lock().unwrap();
-            tables.by_wire.get(wire_id).cloned()
-        };
-        if let Some(ws) = revoked_ws {
-            ws.session.close("wire revoked".to_string());
-            cleanup_session(&self.inner, &ws);
-        } else if let Some(sess) = self.gateway.session(wire_id) {
-            sess.close("wire revoked".to_string());
-        }
-
-        self.push_wires_blob_to_all(ver, blob.clone()).await;
-        if let Ok(macs) = self.registry.revoked_macs() {
-            if !macs.is_empty() {
-                self.push_deny_macs_to_all(macs).await;
-            }
-        }
-        Ok((ver, blob))
-    }
-
-    async fn push_deny_macs_to_all(&self, macs: Vec<String>) {
-        let list: Vec<Arc<WireSession>> = {
-            let tables = self.inner.sessions.lock().unwrap();
-            tables.by_wire.values().cloned().collect()
-        };
-        if list.is_empty() {
-            return;
-        }
-        let macs_val = Arc::new(macs.into_iter().map(Value::String).collect::<Vec<Value>>());
-        let mut join_set = JoinSet::new();
-        for ws in list {
-            let mv = Arc::clone(&macs_val);
-            join_set.spawn(async move {
-                let Some(client) = wait_session_ready(&ws).await else {
-                    return;
-                };
-                let mut args = Map::new();
-                args.insert("macs".to_string(), Value::Array((*mv).clone()));
-                match tokio::time::timeout(
-                    std::time::Duration::from_secs(10),
-                    client.call("headwire.backhaul", "set_deny_macs", args),
-                )
+        let (ver, blob) = match &self.inner.cluster {
+            Some(c) => match c
+                .submit(raft::ClusterCommand::ApproveWire {
+                    wire_id: wire_id.to_string(),
+                    approved_by: approved_by.to_string(),
+                })
                 .await
-                {
-                    Ok(Ok(_)) => {
-                        info!(wire_id = %ws.wire_id, "pushed backhaul deny_macs");
-                    }
-                    Ok(Err(err)) if is_ubus_missing(&err) => {}
-                    Ok(Err(err)) => {
-                        warn!(wire_id = %ws.wire_id, %err, "headwire.backhaul set_deny_macs failed");
-                    }
-                    Err(_) => {
-                        warn!(wire_id = %ws.wire_id, "headwire.backhaul set_deny_macs timed out");
-                    }
-                }
-            });
+                .with_context(|| format!("approve wire {wire_id}"))?
+            {
+                raft::ClusterResponse::SignedList { version, blob } => (version, blob),
+                raft::ClusterResponse::Error(msg) => bail!("approve wire {wire_id}: {msg}"),
+                other => bail!("unexpected ApproveWire response: {other:?}"),
+            },
+            None => self
+                .registry
+                .approve(wire_id, approved_by)
+                .with_context(|| format!("approve wire {wire_id}"))?,
+        };
+        if self.is_leader() {
+            self.push_wires_blob_to_all(ver, blob.clone()).await;
         }
-        while join_set.join_next().await.is_some() {}
+        Ok((ver, blob))
+    }
+
+    /// Revokes an enrolled WIRE in the registry (via Raft when clustered), closes
+    /// its active management session if connected, and pushes the newly signed
+    /// `wires.signed` list to all remaining connected WIREs when this node is the leader.
+    pub async fn revoke_wire(&self, wire_id: &str, revoked_by: &str) -> Result<(u64, Vec<u8>)> {
+        let (ver, blob) = match &self.inner.cluster {
+            Some(c) => match c
+                .submit(raft::ClusterCommand::RevokeWire {
+                    wire_id: wire_id.to_string(),
+                    revoked_by: revoked_by.to_string(),
+                })
+                .await
+                .with_context(|| format!("revoke wire {wire_id}"))?
+            {
+                raft::ClusterResponse::SignedList { version, blob } => (version, blob),
+                raft::ClusterResponse::Error(msg) => bail!("revoke wire {wire_id}: {msg}"),
+                other => bail!("unexpected RevokeWire response: {other:?}"),
+            },
+            None => self
+                .registry
+                .revoke(wire_id, revoked_by)
+                .with_context(|| format!("revoke wire {wire_id}"))?,
+        };
+
+        disconnect_revoked_wire(&self.inner, wire_id);
+
+        if self.is_leader() {
+            self.push_wires_blob_to_all(ver, blob.clone()).await;
+            push_stored_deny_macs_if_leader(&self.inner).await;
+        }
+        Ok((ver, blob))
+    }
+
+    #[cfg(test)]
+    async fn push_deny_macs_to_all(&self, macs: Vec<String>) {
+        push_deny_macs_to_all_inner(&self.inner, macs).await;
     }
 
     /// Invokes `headwire.fabric arm_port` on a connected WIRE (§5.11 strict
@@ -1669,10 +1943,9 @@ impl Controller {
         };
 
         let gen = self
-            .intent
-            .propose(&it, "local-ui", &comment)
+            .propose_intent(&it, "local-ui", &comment)
+            .await
             .context("propose meshing intent")?;
-        self.reconcile_all().await;
         Ok(gen)
     }
 
@@ -2381,7 +2654,211 @@ fn as_path_cost(v: Option<&Value>) -> Option<u32> {
     }
 }
 
+async fn on_become_leader(inner: &Arc<ControllerInner>) {
+    let node_id = inner.cluster.as_ref().map(|c| c.status().node_id);
+    info!(
+        ?node_id,
+        "became Raft leader; pushing signed lists and reconciling WIREs"
+    );
+    if let Err(err) = push_wires_to_all_inner(inner).await {
+        warn!(%err, "failed to push wires.signed on leader transition");
+    }
+    if let Err(err) = push_heads_to_all_inner(inner).await {
+        warn!(%err, "failed to push heads.signed on leader transition");
+    }
+    reconcile_all_inner(inner).await;
+}
+
+fn disconnect_revoked_wire(inner: &ControllerInner, wire_id: &str) {
+    let revoked_ws = {
+        let tables = inner.sessions.lock().unwrap();
+        tables.by_wire.get(wire_id).cloned()
+    };
+    if let Some(ws) = revoked_ws {
+        ws.session.close("wire revoked".to_string());
+        cleanup_session(inner, &ws);
+    }
+}
+
+async fn push_stored_deny_macs_if_leader(inner: &ControllerInner) {
+    if !inner.is_leader() {
+        return;
+    }
+    if let Ok(macs) = inner.registry.revoked_macs() {
+        if !macs.is_empty() {
+            push_deny_macs_to_all_inner(inner, macs).await;
+        }
+    }
+}
+
+async fn push_wires_to_all_inner(inner: &ControllerInner) -> Result<()> {
+    if !inner.is_leader() {
+        return Ok(());
+    }
+    let (ver, blob) = match inner.registry.wires_signed() {
+        Ok(pair) => pair,
+        Err(err) if err.downcast_ref::<registry::NoListError>().is_some() => return Ok(()),
+        Err(err) => return Err(err).context("registry wires_signed"),
+    };
+    push_wires_blob_to_all_inner(inner, ver, blob).await;
+    Ok(())
+}
+
+async fn push_wires_blob_to_all_inner(inner: &ControllerInner, ver: u64, blob: Vec<u8>) {
+    if !inner.is_leader() {
+        return;
+    }
+    let list: Vec<Arc<WireSession>> = {
+        let tables = inner.sessions.lock().unwrap();
+        tables.by_wire.values().cloned().collect()
+    };
+    if list.is_empty() {
+        return;
+    }
+    let blob_b64 = Arc::new(base64::engine::general_purpose::STANDARD.encode(&blob));
+    let mut join_set = JoinSet::new();
+    for ws in list {
+        let b64 = Arc::clone(&blob_b64);
+        join_set.spawn(async move {
+            let Some(client) = wait_session_ready(&ws).await else {
+                return;
+            };
+            let mut args = Map::new();
+            args.insert("blob_b64".to_string(), Value::String((*b64).clone()));
+            match tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                client.call("headwire.fabric", "update_wires", args),
+            )
+            .await
+            {
+                Ok(Ok(_)) => {
+                    info!(wire_id = %ws.wire_id, version = ver, "pushed wires.signed");
+                }
+                Ok(Err(err)) if is_ubus_missing(&err) => {}
+                Ok(Err(err)) => {
+                    warn!(wire_id = %ws.wire_id, version = ver, %err, "headwire.fabric update_wires failed");
+                }
+                Err(_) => {
+                    warn!(wire_id = %ws.wire_id, version = ver, "headwire.fabric update_wires timed out");
+                }
+            }
+        });
+    }
+    while join_set.join_next().await.is_some() {}
+}
+
+async fn push_heads_to_all_inner(inner: &ControllerInner) -> Result<()> {
+    if !inner.is_leader() {
+        return Ok(());
+    }
+    let (ver, blob) = match inner.registry.heads_signed() {
+        Ok(pair) => pair,
+        Err(err) if err.downcast_ref::<registry::NoListError>().is_some() => return Ok(()),
+        Err(err) => return Err(err).context("registry heads_signed"),
+    };
+    push_heads_blob_to_all_inner(inner, ver, blob).await;
+    Ok(())
+}
+
+async fn push_heads_blob_to_all_inner(inner: &ControllerInner, ver: u64, blob: Vec<u8>) {
+    if !inner.is_leader() {
+        return;
+    }
+    let list: Vec<Arc<WireSession>> = {
+        let tables = inner.sessions.lock().unwrap();
+        tables.by_wire.values().cloned().collect()
+    };
+    if list.is_empty() {
+        return;
+    }
+    let blob_b64 = Arc::new(base64::engine::general_purpose::STANDARD.encode(&blob));
+    let mut join_set = JoinSet::new();
+    for ws in list {
+        let b64 = Arc::clone(&blob_b64);
+        join_set.spawn(async move {
+            let Some(client) = wait_session_ready(&ws).await else {
+                return;
+            };
+            push_heads_b64_to_client(&ws.wire_id, &client, ver, &b64).await;
+        });
+    }
+    while join_set.join_next().await.is_some() {}
+}
+
+async fn push_heads_blob_to_client(wire_id: &str, client: &ubus::Client, ver: u64, blob: &[u8]) {
+    let b64 = base64::engine::general_purpose::STANDARD.encode(blob);
+    push_heads_b64_to_client(wire_id, client, ver, &b64).await;
+}
+
+async fn push_heads_b64_to_client(wire_id: &str, client: &ubus::Client, ver: u64, blob_b64: &str) {
+    let mut args = Map::new();
+    args.insert("blob_b64".to_string(), Value::String(blob_b64.to_string()));
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        client.call("headwire.device", "update_heads", args),
+    )
+    .await
+    {
+        Ok(Ok(_)) => {
+            info!(wire_id = %wire_id, version = ver, "pushed heads.signed");
+        }
+        Ok(Err(err)) if is_ubus_missing(&err) => {}
+        Ok(Err(err)) => {
+            warn!(wire_id = %wire_id, version = ver, %err, "headwire.device update_heads failed");
+        }
+        Err(_) => {
+            warn!(wire_id = %wire_id, version = ver, "headwire.device update_heads timed out");
+        }
+    }
+}
+
+async fn push_deny_macs_to_all_inner(inner: &ControllerInner, macs: Vec<String>) {
+    if !inner.is_leader() {
+        return;
+    }
+    let list: Vec<Arc<WireSession>> = {
+        let tables = inner.sessions.lock().unwrap();
+        tables.by_wire.values().cloned().collect()
+    };
+    if list.is_empty() {
+        return;
+    }
+    let macs_val = Arc::new(macs.into_iter().map(Value::String).collect::<Vec<Value>>());
+    let mut join_set = JoinSet::new();
+    for ws in list {
+        let mv = Arc::clone(&macs_val);
+        join_set.spawn(async move {
+            let Some(client) = wait_session_ready(&ws).await else {
+                return;
+            };
+            let mut args = Map::new();
+            args.insert("macs".to_string(), Value::Array((*mv).clone()));
+            match tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                client.call("headwire.backhaul", "set_deny_macs", args),
+            )
+            .await
+            {
+                Ok(Ok(_)) => {
+                    info!(wire_id = %ws.wire_id, "pushed backhaul deny_macs");
+                }
+                Ok(Err(err)) if is_ubus_missing(&err) => {}
+                Ok(Err(err)) => {
+                    warn!(wire_id = %ws.wire_id, %err, "headwire.backhaul set_deny_macs failed");
+                }
+                Err(_) => {
+                    warn!(wire_id = %ws.wire_id, "headwire.backhaul set_deny_macs timed out");
+                }
+            }
+        });
+    }
+    while join_set.join_next().await.is_some() {}
+}
+
 async fn reconcile_all_inner(inner: &Arc<ControllerInner>) {
+    if !inner.is_leader() {
+        return;
+    }
     let list: Vec<Arc<WireSession>> = {
         let tables = inner.sessions.lock().unwrap();
         tables.by_wire.values().cloned().collect()
@@ -2488,10 +2965,25 @@ async fn run_rf_plan_inner(inner: &Arc<ControllerInner>, force: bool) -> Result<
     };
 
     if changed {
-        let version = inner.rf.save_plan(&new_plan).context("save RF plan")?;
+        let version = match &inner.cluster {
+            Some(c) => match c
+                .submit(raft::ClusterCommand::SaveRfPlan {
+                    plan: new_plan.clone(),
+                })
+                .await
+                .context("save RF plan")?
+            {
+                raft::ClusterResponse::RfPlanVersion(v) => v,
+                raft::ClusterResponse::Error(msg) => bail!("save RF plan: {msg}"),
+                other => bail!("unexpected SaveRfPlan response: {other:?}"),
+            },
+            None => inner.rf.save_plan(&new_plan).context("save RF plan")?,
+        };
         new_plan.version = version;
-        inner.reconcile_epoch.fetch_add(1, Ordering::AcqRel);
-        reconcile_all_inner(inner).await;
+        if inner.is_leader() {
+            inner.reconcile_epoch.fetch_add(1, Ordering::AcqRel);
+            reconcile_all_inner(inner).await;
+        }
     } else if let Some(existing) = prev {
         new_plan = existing;
     }
@@ -2629,6 +3121,18 @@ async fn run_session(
 
     let _ = ready_tx.send(SessionReady::Ready(Arc::clone(&client)));
 
+    if inner.is_leader() {
+        match inner.registry.heads_signed() {
+            Ok((ver, blob)) => {
+                push_heads_blob_to_client(&ws.wire_id, &client, ver, &blob).await;
+            }
+            Err(err) if err.downcast_ref::<registry::NoListError>().is_some() => {}
+            Err(err) => {
+                warn!(wire_id = %ws.wire_id, %err, "failed to read heads.signed on connect");
+            }
+        }
+    }
+
     let sub_tasks =
         sync_fabric_on_connect(Arc::clone(&inner), ws.wire_id.clone(), Arc::clone(&client)).await;
 
@@ -2650,6 +3154,9 @@ async fn deliver_dpp_connector(
     client: &ubus::Client,
     dpp_pub_hex: &str,
 ) {
+    if !inner.is_leader() {
+        return;
+    }
     let dpp_pub = dpp_pub_hex.trim();
     if dpp_pub.is_empty() {
         return;
@@ -2833,38 +3340,40 @@ async fn subscribe_fabric(
     wire_id: String,
     client: Arc<ubus::Client>,
 ) -> Option<JoinHandle<()>> {
-    // 1. Push latest wires.signed if any exists in the registry.
-    match inner.registry.wires_signed() {
-        Ok((ver, blob)) => {
-            let mut args = Map::new();
-            args.insert(
-                "blob_b64".to_string(),
-                Value::String(base64::engine::general_purpose::STANDARD.encode(&blob)),
-            );
-            match tokio::time::timeout(
-                std::time::Duration::from_secs(10),
-                client.call("headwire.fabric", "update_wires", args),
-            )
-            .await
-            {
-                Ok(Ok(_)) => {
-                    info!(wire_id = %wire_id, version = ver, "pushed wires.signed on connect");
-                }
-                Ok(Err(err)) if is_ubus_not_found(&err) => {
-                    return None;
-                }
-                Ok(Err(err)) if is_ubus_missing(&err) => {}
-                Ok(Err(err)) => {
-                    warn!(wire_id = %wire_id, %err, "headwire.fabric update_wires failed on connect");
-                }
-                Err(_) => {
-                    warn!(wire_id = %wire_id, "headwire.fabric update_wires timed out on connect");
+    // 1. Push latest wires.signed if we are leader and any exists in the registry.
+    if inner.is_leader() {
+        match inner.registry.wires_signed() {
+            Ok((ver, blob)) => {
+                let mut args = Map::new();
+                args.insert(
+                    "blob_b64".to_string(),
+                    Value::String(base64::engine::general_purpose::STANDARD.encode(&blob)),
+                );
+                match tokio::time::timeout(
+                    std::time::Duration::from_secs(10),
+                    client.call("headwire.fabric", "update_wires", args),
+                )
+                .await
+                {
+                    Ok(Ok(_)) => {
+                        info!(wire_id = %wire_id, version = ver, "pushed wires.signed on connect");
+                    }
+                    Ok(Err(err)) if is_ubus_not_found(&err) => {
+                        return None;
+                    }
+                    Ok(Err(err)) if is_ubus_missing(&err) => {}
+                    Ok(Err(err)) => {
+                        warn!(wire_id = %wire_id, %err, "headwire.fabric update_wires failed on connect");
+                    }
+                    Err(_) => {
+                        warn!(wire_id = %wire_id, "headwire.fabric update_wires timed out on connect");
+                    }
                 }
             }
-        }
-        Err(err) if err.downcast_ref::<registry::NoListError>().is_some() => {}
-        Err(err) => {
-            warn!(wire_id = %wire_id, %err, "failed to read wires.signed on connect");
+            Err(err) if err.downcast_ref::<registry::NoListError>().is_some() => {}
+            Err(err) => {
+                warn!(wire_id = %wire_id, %err, "failed to read wires.signed on connect");
+            }
         }
     }
 
@@ -2879,7 +3388,7 @@ async fn subscribe_fabric(
             if let Some(Value::Array(items)) = reply.get("pending") {
                 for item in items {
                     if let Some(obj) = item.as_object() {
-                        ingest_pending_peer(&inner.registry, &wire_id, obj);
+                        ingest_pending_peer(&inner, &wire_id, obj).await;
                     }
                 }
             }
@@ -2919,7 +3428,7 @@ async fn subscribe_fabric(
         while let Some(note) = rx.recv().await {
             match note.method.as_str() {
                 "pending_wire" => {
-                    ingest_pending_peer(&inner.registry, &wire_id, &note.data);
+                    ingest_pending_peer(&inner, &wire_id, &note.data).await;
                 }
                 "alert" => {
                     let message = note
@@ -3016,7 +3525,7 @@ async fn subscribe_backhaul(
     Some(handle)
 }
 
-fn ingest_pending_peer(registry: &registry::Registry, reported_by: &str, obj: &Map<String, Value>) {
+async fn ingest_pending_peer(inner: &ControllerInner, reported_by: &str, obj: &Map<String, Value>) {
     let Some(pubkey_hex) = obj.get("pubkey").and_then(Value::as_str) else {
         warn!(wire_id = %reported_by, "pending_wire payload missing pubkey");
         return;
@@ -3026,15 +3535,63 @@ fn ingest_pending_peer(registry: &registry::Registry, reported_by: &str, obj: &M
         warn!(wire_id = %reported_by, pubkey = %pubkey_hex, "invalid hex pubkey in pending_wire");
         return;
     };
-    if pubkey_bytes.len() != 32 {
+    let Ok(pubkey_arr): std::result::Result<[u8; 32], _> = pubkey_bytes.as_slice().try_into()
+    else {
         warn!(
             wire_id = %reported_by,
             len = pubkey_bytes.len(),
             "pending_wire pubkey length != 32"
         );
         return;
+    };
+    if let Some(ref cluster) = inner.cluster {
+        match cluster
+            .submit(raft::ClusterCommand::ReportPendingWire {
+                pubkey: pubkey_arr,
+                reported_by: reported_by.to_string(),
+                observed_port: port.to_string(),
+            })
+            .await
+        {
+            Ok(raft::ClusterResponse::Ok) => {
+                info!(
+                    reported_by = %reported_by,
+                    pending_wire_id = %hex::encode(registry::wire_id(&pubkey_arr)),
+                    port = %port,
+                    "recorded pending wire via Raft"
+                );
+            }
+            Ok(raft::ClusterResponse::Error(msg)) => {
+                warn!(
+                    reported_by = %reported_by,
+                    port = %port,
+                    err = %msg,
+                    "failed to record pending wire via Raft"
+                );
+            }
+            Ok(other) => {
+                warn!(
+                    reported_by = %reported_by,
+                    port = %port,
+                    ?other,
+                    "unexpected ReportPendingWire response"
+                );
+            }
+            Err(err) => {
+                warn!(
+                    reported_by = %reported_by,
+                    port = %port,
+                    %err,
+                    "failed to forward pending wire to Raft leader"
+                );
+            }
+        }
+        return;
     }
-    match registry.report_pending(&pubkey_bytes, reported_by, port) {
+    match inner
+        .registry
+        .report_pending(&pubkey_bytes, reported_by, port)
+    {
         Ok(Some(p)) => {
             info!(
                 reported_by = %reported_by,
@@ -3128,6 +3685,9 @@ async fn fetch_device_and_deliver_dpp(
 }
 
 fn maybe_bump_roaming_epoch(inner: &Arc<ControllerInner>, trigger_wire_id: &str) {
+    if !inner.is_leader() {
+        return;
+    }
     let Ok((it, _)) = inner.intent.current() else {
         return;
     };
@@ -3182,6 +3742,9 @@ async fn reconcile(
     ws: &WireSession,
     client: &ubus::Client,
 ) -> Result<()> {
+    if !inner.is_leader() {
+        return Ok(());
+    }
     let _guard = ws.reconcile_mu.lock().await;
 
     // 1. Read current safety status over ubus.
@@ -3264,7 +3827,7 @@ async fn reconcile(
     let devices = inner.devices_for_intent(&it, Some((&ws.wire_id, &dev)));
     let rf_plan = inner.rf.latest_plan().ok().flatten();
     let site_roaming =
-        rf::generate_site_roaming(&it, &devices, rf_plan.as_ref(), inner.rf.ft_secret());
+        rf::generate_site_roaming(&it, &devices, rf_plan.as_ref(), &inner.rf.ft_secret());
     let ctx = render::RenderContext {
         rf_plan: rf_plan.as_ref(),
         roaming: site_roaming.wires.get(&w.wire_id),
@@ -4314,7 +4877,9 @@ pub(crate) mod tests {
             }),
             device_for: None,
             disable_discovery: true,
+            cluster: None,
         })
+        .await
         .expect("Controller::open");
 
         let dev_key = gateway::generate_keypair();
@@ -4432,7 +4997,9 @@ pub(crate) mod tests {
             device: None,
             device_for: None,
             disable_discovery: true,
+            cluster: None,
         })
+        .await
         .expect("Controller::open");
 
         let dev_key = gateway::generate_keypair();
@@ -4554,7 +5121,9 @@ pub(crate) mod tests {
             device: None,
             device_for: None,
             disable_discovery: true,
+            cluster: None,
         })
+        .await
         .expect("Controller::open");
 
         let dev_key = gateway::generate_keypair();
@@ -4696,7 +5265,9 @@ pub(crate) mod tests {
                 device: None,
                 device_for: None,
                 disable_discovery: true,
+                cluster: None,
             })
+            .await
             .expect("Controller::open"),
         );
 
@@ -4729,7 +5300,9 @@ pub(crate) mod tests {
             device: None,
             device_for: None,
             disable_discovery: true,
+            cluster: None,
         })
+        .await
         .expect("Controller::open");
 
         let site8 = registry::site_id8(SITE_ID);
@@ -5035,7 +5608,9 @@ pub(crate) mod tests {
             device: None,
             device_for: None,
             disable_discovery: true,
+            cluster: None,
         })
+        .await
         .expect("Controller::open");
 
         let key_a = gateway::generate_keypair();
@@ -5296,7 +5871,7 @@ pub(crate) mod tests {
         let bss_a = rf::format_mac(&rf::client_bssid(&pa.wire_id, "radio1", "HomeWiFi"));
         let bss_b = rf::format_mac(&rf::client_bssid(&pb.wire_id, "radio1", "HomeWiFi"));
         let k_ab = rf::pairwise_ft_key(
-            ctrl.rf.ft_secret(),
+            &ctrl.rf.ft_secret(),
             SITE_ID,
             "HomeWiFi",
             &pa.wire_id,
@@ -5533,7 +6108,9 @@ pub(crate) mod tests {
                 device: None,
                 device_for: None,
                 disable_discovery: true,
+                cluster: None,
             })
+            .await
             .unwrap(),
         );
 
@@ -5792,7 +6369,9 @@ pub(crate) mod tests {
                 device: None,
                 device_for: None,
                 disable_discovery: true,
+                cluster: None,
             })
+            .await
             .unwrap(),
         );
 
@@ -6021,5 +6600,445 @@ pub(crate) mod tests {
         let _ = mw2_close.send(true);
         let _ = shutdown_tx.send(true);
         ctrl.close();
+    }
+
+    async fn alloc_free_addr() -> String {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        l.local_addr().unwrap().to_string()
+    }
+
+    struct ClusteredTestCtrl {
+        _dir: TempDir,
+        ctrl: Arc<Controller>,
+        gw_addr: SocketAddr,
+        raft_addr: String,
+        shutdown_tx: watch::Sender<bool>,
+        serve_task: JoinHandle<Result<()>>,
+    }
+
+    async fn spawn_clustered_ctrl(
+        node_id: u64,
+        site_id: &str,
+        bootstrap: bool,
+    ) -> ClusteredTestCtrl {
+        let dir = TempDir::new().unwrap();
+        let gw_addr_str = alloc_free_addr().await;
+        let gw_addr: SocketAddr = gw_addr_str.parse().unwrap();
+        let raft_addr = alloc_free_addr().await;
+        let http_addr = alloc_free_addr().await;
+
+        let ctrl = Arc::new(
+            Controller::open(Config {
+                state_dir: dir.path().to_path_buf(),
+                site_id: site_id.to_string(),
+                device: None,
+                device_for: None,
+                disable_discovery: true,
+                cluster: Some(raft::ClusterConfig {
+                    node_id,
+                    site_id: site_id.to_string(),
+                    state_dir: dir.path().to_path_buf(),
+                    raft_listen: raft_addr.clone(),
+                    raft_advertise: raft_addr.clone(),
+                    http_advertise: http_addr,
+                    mgmt_advertise: gw_addr_str.clone(),
+                    head_pubkey: [0u8; 32],
+                    bootstrap,
+                }),
+            })
+            .await
+            .expect("open clustered controller"),
+        );
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let serve_ctrl = Arc::clone(&ctrl);
+        let serve_task =
+            tokio::spawn(async move { serve_ctrl.serve(&gw_addr_str, shutdown_rx).await });
+
+        ClusteredTestCtrl {
+            _dir: dir,
+            ctrl,
+            gw_addr,
+            raft_addr,
+            shutdown_tx,
+            serve_task,
+        }
+    }
+
+    async fn stop_clustered_ctrl(n: ClusteredTestCtrl) {
+        let _ = n.shutdown_tx.send(true);
+        n.ctrl.close();
+        let _ = tokio::time::timeout(Duration::from_secs(5), n.serve_task).await;
+    }
+
+    fn node_meta(n: &ClusteredTestCtrl) -> raft::HeadNodeMeta {
+        raft::HeadNodeMeta {
+            raft_addr: n.raft_addr.clone(),
+            http_addr: String::new(),
+            mgmt_endpoint: n.gw_addr.to_string(),
+            pubkey_hex: hex::encode(n.ctrl.static_key.public),
+        }
+    }
+
+    #[derive(Default)]
+    struct WireCallLog {
+        heads_blobs: Vec<Vec<u8>>,
+        wires_blobs: Vec<Vec<u8>>,
+        deny_macs_calls: usize,
+        applied_gens: Vec<i64>,
+        confirmed_gens: Vec<i64>,
+    }
+
+    fn spawn_recorded_wire(
+        mw: MockWire,
+        notify_rx: mpsc::Receiver<(String, String, Map<String, Value>)>,
+    ) -> Arc<StdMutex<WireCallLog>> {
+        let log = Arc::new(StdMutex::new(WireCallLog::default()));
+        let log_cb = Arc::clone(&log);
+        let mut running_gen = 0i64;
+        let mut confirm_pending = false;
+        tokio::spawn(async move {
+            mw.serve_mock_ubus_full(notify_rx, move |obj, method, args| match (obj, method) {
+                ("headwire.device", "info") => {
+                    let mut m = Map::new();
+                    m.insert("board".to_string(), json!("mock-ap"));
+                    m.insert("ports".to_string(), json!([]));
+                    m.insert("radios".to_string(), json!([]));
+                    (Some(m), 0, false)
+                }
+                ("headwire.device", "update_heads") => {
+                    if let Some(b64) = args.and_then(|a| a.get("blob_b64")).and_then(Value::as_str)
+                    {
+                        if let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(b64) {
+                            log_cb.lock().unwrap().heads_blobs.push(raw);
+                        }
+                    }
+                    let mut m = Map::new();
+                    m.insert("updated".to_string(), json!(true));
+                    (Some(m), 0, false)
+                }
+                ("headwire.fabric", "update_wires") => {
+                    if let Some(b64) = args.and_then(|a| a.get("blob_b64")).and_then(Value::as_str)
+                    {
+                        if let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(b64) {
+                            log_cb.lock().unwrap().wires_blobs.push(raw);
+                        }
+                    }
+                    (Some(Map::new()), 0, false)
+                }
+                ("headwire.fabric", "pending") => {
+                    let mut m = Map::new();
+                    m.insert("pending".to_string(), json!([]));
+                    (Some(m), 0, false)
+                }
+                ("headwire.backhaul", "set_deny_macs") => {
+                    log_cb.lock().unwrap().deny_macs_calls += 1;
+                    (Some(Map::new()), 0, false)
+                }
+                ("headwire.safety", "status") => {
+                    let mut m = Map::new();
+                    m.insert("generation".to_string(), json!(running_gen));
+                    m.insert("confirm_pending".to_string(), json!(confirm_pending));
+                    (Some(m), 0, false)
+                }
+                ("headwire.safety", "apply") => {
+                    if let Some(b64) = args
+                        .and_then(|a| a.get("tarball_b64"))
+                        .and_then(Value::as_str)
+                    {
+                        if let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(b64) {
+                            if let Ok(m) = read_manifest_from_tarball(&raw) {
+                                running_gen = m.generation;
+                                log_cb.lock().unwrap().applied_gens.push(m.generation);
+                            }
+                        }
+                    }
+                    confirm_pending = true;
+                    (Some(Map::new()), 0, false)
+                }
+                ("headwire.safety", "confirm") => {
+                    confirm_pending = false;
+                    log_cb.lock().unwrap().confirmed_gens.push(running_gen);
+                    (Some(Map::new()), 0, false)
+                }
+                _ => (None, 0, false),
+            })
+            .await;
+        });
+        log
+    }
+
+    async fn wait_for_ctrl_leader(nodes: &[&ClusteredTestCtrl], exclude: Option<u64>) -> u64 {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+        loop {
+            for n in nodes {
+                let st = n.ctrl.cluster().unwrap().status();
+                if let Some(lid) = st.leader_id {
+                    if exclude != Some(lid)
+                        && nodes.iter().any(|c| {
+                            c.ctrl.cluster().unwrap().status().node_id == lid && c.ctrl.is_leader()
+                        })
+                    {
+                        return lid;
+                    }
+                }
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for controller leader (exclude={exclude:?})"
+            );
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn test_cluster_leader_gating_heads_push_forwarding_and_step_down() {
+        const SITE_ID: &str = "ctrl-cluster-site";
+        let site8 = registry::site_id8(SITE_ID);
+
+        let n1 = spawn_clustered_ctrl(1, SITE_ID, true).await;
+        let n2 = spawn_clustered_ctrl(2, SITE_ID, false).await;
+        let n3 = spawn_clustered_ctrl(3, SITE_ID, false).await;
+
+        assert_eq!(wait_for_ctrl_leader(&[&n1, &n2, &n3], None).await, 1);
+        let seed_verify = n1.ctrl.registry.verify_key();
+
+        let st2 = n1
+            .ctrl
+            .cluster_add_member(2, node_meta(&n2), "op")
+            .await
+            .unwrap();
+        assert!(st2.learners.contains(&2));
+        let st3 = n1
+            .ctrl
+            .cluster_add_member(3, node_meta(&n3), "op")
+            .await
+            .unwrap();
+        assert!(st3.learners.contains(&3));
+
+        let promoted = n1.ctrl.cluster_promote_voters(vec![1, 2, 3]).await.unwrap();
+        assert_eq!(promoted.voters, vec![1, 2, 3]);
+
+        // Enroll 3 WIREs through the cluster (one connected to each HEAD).
+        let key_leader = gateway::generate_keypair();
+        let key_f2 = gateway::generate_keypair();
+        let key_f3 = gateway::generate_keypair();
+        for k in [&key_leader, &key_f2, &key_f3] {
+            n2.ctrl
+                .cluster()
+                .unwrap()
+                .submit(raft::ClusterCommand::ReportPendingWire {
+                    pubkey: k.public,
+                    reported_by: "seed".to_string(),
+                    observed_port: "lan1".to_string(),
+                })
+                .await
+                .unwrap();
+            let wid = hex::encode(registry::wire_id(&k.public));
+            n3.ctrl.approve_wire(&wid, "op").await.unwrap();
+        }
+        let wid_leader = hex::encode(registry::wire_id(&key_leader.public));
+        let wid_f2 = hex::encode(registry::wire_id(&key_f2.public));
+        let wid_f3 = hex::encode(registry::wire_id(&key_f3.public));
+
+        let target_idx = n1
+            .ctrl
+            .cluster()
+            .unwrap()
+            .status()
+            .last_applied
+            .unwrap_or(0);
+        for n in [&n1, &n2, &n3] {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while n.ctrl.cluster().unwrap().status().last_applied.unwrap_or(0) < target_idx {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("cluster did not converge");
+        }
+
+        // Connect one mock WIRE to each HEAD.
+        let (tx1, rx1) = mpsc::channel(8);
+        let mw1 =
+            MockWire::dial(n1.gw_addr, &key_leader, &n1.ctrl.static_key.public, SITE_ID).await;
+        let mw1_close = mw1.close_tx.clone();
+        let log1 = spawn_recorded_wire(mw1, rx1);
+
+        let (tx2, rx2) = mpsc::channel(8);
+        let mw2 = MockWire::dial(n2.gw_addr, &key_f2, &n2.ctrl.static_key.public, SITE_ID).await;
+        let mw2_close = mw2.close_tx.clone();
+        let log2 = spawn_recorded_wire(mw2, rx2);
+
+        let (_tx3, rx3) = mpsc::channel(8);
+        let mw3 = MockWire::dial(n3.gw_addr, &key_f3, &n3.ctrl.static_key.public, SITE_ID).await;
+        let mw3_close = mw3.close_tx.clone();
+        let log3 = spawn_recorded_wire(mw3, rx3);
+
+        // Wait until leader n1 pushes heads.signed and wires.signed on connect.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let ready = {
+                    let l = log1.lock().unwrap();
+                    !l.heads_blobs.is_empty() && !l.wires_blobs.is_empty()
+                };
+                if ready {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("leader did not push signed lists on connect");
+
+        {
+            let l1 = log1.lock().unwrap();
+            let (heads, ver) =
+                registry::verify_heads(&l1.heads_blobs[0], &seed_verify, site8, 0).unwrap();
+            assert_eq!(heads.len(), 3);
+            assert!(ver >= 3);
+        }
+
+        // Give followers a moment and verify they kept sessions open and pushed NOTHING.
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        n2.ctrl.push_heads_to_all().await.unwrap();
+        n2.ctrl.push_wires_to_all().await.unwrap();
+        n2.ctrl
+            .push_deny_macs_to_all(vec!["02:00:00:00:00:01".to_string()])
+            .await;
+        n2.ctrl.reconcile_all().await;
+        assert_eq!(n2.ctrl.connected_wires(), vec![wid_f2.clone()]);
+        assert_eq!(n3.ctrl.connected_wires(), vec![wid_f3.clone()]);
+        {
+            let l2 = log2.lock().unwrap();
+            assert!(l2.heads_blobs.is_empty(), "follower pushed heads.signed");
+            assert!(l2.wires_blobs.is_empty(), "follower pushed wires.signed");
+            assert_eq!(l2.deny_macs_calls, 0, "follower pushed deny_macs");
+            assert!(l2.applied_gens.is_empty(), "follower applied intent");
+        }
+
+        // Follower forwards pending_wire notification through Raft to the leader.
+        let pending_key = gateway::generate_keypair();
+        let pending_wid = hex::encode(registry::wire_id(&pending_key.public));
+        let mut note_data = Map::new();
+        note_data.insert("pubkey".to_string(), json!(hex::encode(pending_key.public)));
+        note_data.insert("port".to_string(), json!("eth2"));
+        tx2.send((
+            "headwire.fabric".to_string(),
+            "pending_wire".to_string(),
+            note_data,
+        ))
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if n1
+                    .ctrl
+                    .registry
+                    .pending_list()
+                    .unwrap()
+                    .iter()
+                    .any(|p| p.wire_id == pending_wid)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("follower did not forward pending_wire to leader");
+
+        // Approve pending wire via follower n3; leader n1 must automatically push updated wires.signed.
+        let wires_before = log1.lock().unwrap().wires_blobs.len();
+        n3.ctrl.approve_wire(&pending_wid, "carol").await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while log1.lock().unwrap().wires_blobs.len() <= wires_before {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("leader did not push wires.signed after follower-forwarded approve");
+        assert!(log2.lock().unwrap().wires_blobs.is_empty());
+
+        // Propose intent via follower n2; leader n1 must automatically reconcile wire_leader.
+        let mut it = sample_intent(SITE_ID, &wid_leader, &hex::encode(key_leader.public));
+        it.wires.push(intent::Wire {
+            wire_id: wid_f2.clone(),
+            pubkey: hex::encode(key_f2.public),
+            name: "ap-2".to_string(),
+            ..Default::default()
+        });
+        it.wires.push(intent::Wire {
+            wire_id: wid_f3.clone(),
+            pubkey: hex::encode(key_f3.public),
+            name: "ap-3".to_string(),
+            ..Default::default()
+        });
+        let gen1 = n2
+            .ctrl
+            .propose_intent(&it, "alice", "follower write")
+            .await
+            .unwrap();
+        assert_eq!(gen1, 1);
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !log1.lock().unwrap().confirmed_gens.contains(&gen1) {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("leader did not reconcile after follower-forwarded propose_intent");
+        assert!(log2.lock().unwrap().applied_gens.is_empty());
+        assert!(log3.lock().unwrap().applied_gens.is_empty());
+
+        // Step down leader n1; NO active Noise sessions may drop, and the new leader
+        // must immediately push signed lists and reconcile its connected WIRE.
+        n1.ctrl.cluster_step_down().await.unwrap();
+        let new_leader = wait_for_ctrl_leader(&[&n1, &n2, &n3], Some(1)).await;
+        assert_eq!(n1.ctrl.connected_wires(), vec![wid_leader.clone()]);
+        assert_eq!(n2.ctrl.connected_wires(), vec![wid_f2.clone()]);
+        assert_eq!(n3.ctrl.connected_wires(), vec![wid_f3.clone()]);
+
+        let new_log = if new_leader == 2 { &log2 } else { &log3 };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let ready = {
+                    let l = new_log.lock().unwrap();
+                    !l.heads_blobs.is_empty()
+                        && !l.wires_blobs.is_empty()
+                        && l.confirmed_gens.contains(&gen1)
+                };
+                if ready {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("new leader did not push signed lists and reconcile on transition");
+
+        // Revoking wire_f2 via node 1 must drop its Noise session on node 2 as well.
+        n1.ctrl.revoke_wire(&wid_f2, "admin").await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while n2.ctrl.connected_wires().iter().any(|id| id == &wid_f2) {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("follower did not disconnect revoked wire");
+
+        let _ = tx1
+            .send((
+                "headwire.fabric".to_string(),
+                "noop".to_string(),
+                Map::new(),
+            ))
+            .await;
+        let _ = mw1_close.send(true);
+        let _ = mw2_close.send(true);
+        let _ = mw3_close.send(true);
+        stop_clustered_ctrl(n1).await;
+        stop_clustered_ctrl(n2).await;
+        stop_clustered_ctrl(n3).await;
     }
 }

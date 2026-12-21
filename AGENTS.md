@@ -52,10 +52,11 @@ headwires/
     headwire-base/          meta-package, uci-defaults, sysupgrade.conf
   head/                     Rust — the controller
     src/bin/                `head` CLI/daemon and `interop` test binary
-    src/{asu,controller,discovery,gateway,hcl,http,intent,registry,render,rf,telemetry,ubus,upgrade}
+    src/{asu,controller,discovery,gateway,hcl,http,intent,raft,registry,render,rf,telemetry,ubus,upgrade}
   site/                     Elm + static assets — project site and documentation
   test/
     bench/                  manual hardware bench drivers (`hw-bench`, `verify-dpp-4addr.sh`)
+    cluster/                full Phase 7 HEAD clustering E2E suite (3-node Raft cluster ↔ `ubusd` ↔ unified `headwire`)
     fabric/                 full Phase 3 wired fabric E2E suite (`head serve` ↔ `headwire` ↔ two `headwire-fabric` daemons on `--sim-bus`)
     interop/                Noise + agent relay + ubus host integration suite
     phase6/                 full Phase 6 cosign-verified depth-ordered upgrade & telemetry E2E suite (3-level chain `gw` → `mid` → `leaf`)
@@ -94,8 +95,9 @@ ever; that is upstream ASU's job.
 | Full Phase 4 wifi backhaul E2E suite | `nix develop --command sh test/wifi/run.sh` |
 | Full Phase 5 RF & roaming E2E suite | `nix develop --command sh test/rf/run.sh` |
 | Full Phase 6 upgrades & telemetry E2E suite | `nix develop --command sh test/phase6/run.sh` |
+| Full Phase 7 HEAD clustering E2E suite | `nix develop --command sh test/cluster/run.sh` |
 | OpenWrt `.apk` packaging | `nix run .#sdk -- feed/sdk-build.sh` |
-| Shell lint | `shellcheck test/safety/run.sh test/interop/run.sh test/serve/run.sh test/fabric/run.sh test/wifi/run.sh test/rf/run.sh test/phase6/run.sh test/bench/verify-dpp-4addr.sh feed/sdk-build.sh deploy/feed/build-feed.sh site/scripts/build-frontend.sh feed/headwire/files/headwire-apply feed/headwire-fabric/files/headwire-promote feed/headwire-fabric/files/headwire-demote feed/headwire-fabric/files/headwire-degrade` |
+| Shell lint | `shellcheck test/safety/run.sh test/interop/run.sh test/serve/run.sh test/fabric/run.sh test/wifi/run.sh test/rf/run.sh test/phase6/run.sh test/cluster/run.sh test/bench/verify-dpp-4addr.sh feed/sdk-build.sh deploy/feed/build-feed.sh site/scripts/build-frontend.sh feed/headwire/files/headwire-apply feed/headwire-fabric/files/headwire-promote feed/headwire-fabric/files/headwire-demote feed/headwire-fabric/files/headwire-degrade` |
 
 ## Hard invariants
 
@@ -278,11 +280,32 @@ assumption and leave it unmarked.
     `GET /api/alerts`, `POST /api/alerts/ack`, `head telemetry status`, and
     `head telemetry metrics`.
   Verified on host by `test/phase6/run.sh`.
+- **Phase 7 (HEAD Clustering — `head/src/raft/`, `heads.signed`):**
+  - `openraft` Raft cluster (`1`/`3`/`5` voters; even sizes refused with HTTP
+    `400`), SQLite WAL log and state machine storage (`raft.db`), and HTTP
+    inter-HEAD RPCs + write forwarding on port `7789`.
+  - Founding bootstrap replicates cluster keys (`signing.key`, `dpp_csign.key`,
+    `ft.key`) and any pre-existing `registry`, `intent`, and `rf_plans` state;
+    telemetry and image caches remain local per node.
+  - Dynamic `heads.signed` push via `headwire.device update_heads` (inspected
+    via `headwire.device heads_status`), persisted at
+    `/etc/headwire/heads.signed` (kept in `keep.d-headwire`), opening sessions
+    to newly added HEADs without restarting `headwire`.
+  - Leader-only reconciliation and signed-list/deny-MAC pushes, follower write
+    forwarding, HTTP `503` on writes under quorum loss (with local reads
+    returning `200`), and graceful leadership transfer via
+    `POST /api/cluster/step-down` without dropping WIRE sessions.
+  - HTTP API: `GET /api/cluster`, `POST /api/cluster/add-member`,
+    `POST /api/cluster/promote-voters`, `POST /api/cluster/remove-member`, and
+    `POST /api/cluster/step-down`; CLI flags: `--node-id`, `--raft-listen`,
+    `--raft-advertise`, `--http-advertise`, `--mgmt-advertise`, and
+    `--raft-bootstrap`.
+  Verified on host by `test/cluster/run.sh`.
 - **Hardware:** OpenWrt 25.12.5 SDK `.apk` packaging (`feed/sdk-build.sh`)
   targets `mediatek/filogic` (packaging `headwire`, `headwire-fabric`,
   `headwire-wifi`, `headwire-base`, and co-hosted `head`); bench is three
   GL-MT3000 units with `test/bench/hw-bench` and `test/bench/verify-dpp-4addr.sh`.
-- **Not started:** `test/harness/` and `raft/` clustering (§7.4).
+- **Not started:** `test/harness/`.
 
 Phase 1 before Phase 2 was deliberate and still applies to everything next:
 every later phase pushes configs that can sever access to a device, and the

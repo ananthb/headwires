@@ -1,7 +1,7 @@
 //! On-device hardware discovery and health telemetry provider (`headwire.device`) (design §4, §5).
 //!
-//! Exposed on ubus as `headwire.device` with `info`, `install_dpp`, and
-//! `telemetry` methods. `info` reads `<HW_PREFIX>/etc/board.json`,
+//! Exposed on ubus as `headwire.device` with `info`, `install_dpp`, `telemetry`,
+//! `update_heads`, and `heads_status` methods. `info` reads `<HW_PREFIX>/etc/board.json`,
 //! `<HW_PREFIX>/etc/config/wireless`, `<HW_PREFIX>/etc/openwrt_release` (or
 //! `/etc/os-release`), and falls back to `<HW_PREFIX>/sys/class/ieee80211/phy*`
 //! when no UCI wireless devices are present. Output matches `head::render::Device`.
@@ -20,8 +20,16 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
-use crate::agent::identity;
-use crate::safety::{rollback_read, Paths};
+use crate::agent::{self, identity, AgentControl};
+use crate::safety::{decode_b64_capped, rollback_read, Paths};
+
+/// Cap on decoded inline `heads.signed` blob size (64 KiB).
+pub const HW_HEADS_BLOB_MAX: usize = 64 * 1024;
+
+const UPDATE_HEADS_ARGS: &[ArgSpec] = &[ArgSpec {
+    name: "blob_b64",
+    typ: BlobMsgType::String,
+}];
 
 const INSTALL_DPP_ARGS: &[ArgSpec] = &[
     ArgSpec {
@@ -49,6 +57,14 @@ pub const DEVICE_METHODS: &[MethodSpec] = &[
     },
     MethodSpec {
         name: "telemetry",
+        args: &[],
+    },
+    MethodSpec {
+        name: "update_heads",
+        args: UPDATE_HEADS_ARGS,
+    },
+    MethodSpec {
+        name: "heads_status",
         args: &[],
     },
 ];
@@ -502,7 +518,12 @@ pub fn collect_telemetry(paths: &Paths) -> DeviceTelemetry {
 }
 
 /// Dispatch an incoming ubus invoke for `headwire.device`.
-pub fn handle_invoke(paths: &Paths, conn: &mut UbusConn, req: &InvokeRequest) -> Result<()> {
+pub fn handle_invoke(
+    paths: &Paths,
+    agent_ctrl: Option<&AgentControl>,
+    conn: &mut UbusConn,
+    req: &InvokeRequest,
+) -> Result<()> {
     match req.method.as_str() {
         "info" => {
             let info = discover(paths);
@@ -557,6 +578,57 @@ pub fn handle_invoke(paths: &Paths, conn: &mut UbusConn, req: &InvokeRequest) ->
                     conn.reply_status(req, STATUS_INVALID_ARGUMENT)?;
                 }
             }
+        }
+        "update_heads" => {
+            let Some(blob_b64) = req.args.get("blob_b64").and_then(Value::as_str) else {
+                conn.reply_status(req, STATUS_INVALID_ARGUMENT)?;
+                return Ok(());
+            };
+            let bytes = match decode_b64_capped(blob_b64, HW_HEADS_BLOB_MAX, "blob_b64") {
+                Ok(b) => b,
+                Err(e) => {
+                    eprintln!("headwire: update_heads rejected: {e:#}");
+                    conn.reply_status(req, STATUS_INVALID_ARGUMENT)?;
+                    return Ok(());
+                }
+            };
+            let res = match agent_ctrl {
+                Some(ctrl) => ctrl.apply_heads_blob(&bytes),
+                None => agent::apply_heads_blob_offline(
+                    &paths.root.join("bootstrap.json"),
+                    &paths.heads_signed,
+                    &bytes,
+                ),
+            };
+            match res {
+                Ok(updated) => {
+                    let mut out = Map::new();
+                    out.insert("updated".to_string(), json!(updated.updated));
+                    out.insert("version".to_string(), json!(updated.version));
+                    out.insert("count".to_string(), json!(updated.count));
+                    conn.reply_data(req, &out)?;
+                    conn.reply_status(req, STATUS_OK)?;
+                }
+                Err(e) => {
+                    eprintln!("headwire: update_heads rejected: {e:#}");
+                    conn.reply_status(req, STATUS_INVALID_ARGUMENT)?;
+                }
+            }
+        }
+        "heads_status" => {
+            let status = match agent_ctrl {
+                Some(ctrl) => ctrl.status(),
+                None => agent::heads_status_offline(
+                    &paths.root.join("bootstrap.json"),
+                    &paths.heads_signed,
+                ),
+            };
+            let mut out = Map::new();
+            out.insert("version".to_string(), json!(status.version));
+            out.insert("count".to_string(), json!(status.count));
+            out.insert("endpoints".to_string(), json!(status.endpoints));
+            conn.reply_data(req, &out)?;
+            conn.reply_status(req, STATUS_OK)?;
         }
         _ => {
             conn.reply_status(req, STATUS_METHOD_NOT_FOUND)?;
@@ -1349,5 +1421,215 @@ config wifi-device 'radio4'
             drifted.drifted_files,
             vec!["config/firewall".to_string(), "config/network".to_string()]
         );
+    }
+
+    fn mock_ubus_pair() -> (UbusConn, std::os::unix::net::UnixStream) {
+        use headwire_proto::ubus::{encode_wire_msg, UBUS_MSG_HELLO};
+        use std::io::Write;
+        let (a, mut b) = std::os::unix::net::UnixStream::pair().unwrap();
+        let hello = encode_wire_msg(UBUS_MSG_HELLO, 0, 42, &[]);
+        b.write_all(&hello).unwrap();
+        let conn = UbusConn::from_stream(a).unwrap();
+        (conn, b)
+    }
+
+    fn read_ubus_reply(peer: &mut std::os::unix::net::UnixStream) -> (Option<Value>, i32) {
+        use headwire_proto::ubus::{
+            decode_msg, read_wire_msg, UBUS_ATTR_DATA, UBUS_ATTR_STATUS, UBUS_MSG_DATA,
+            UBUS_MSG_STATUS,
+        };
+        let mut data = None;
+        loop {
+            let msg = read_wire_msg(peer).unwrap();
+            match msg.hdr.typ {
+                UBUS_MSG_DATA => {
+                    let attr = msg.attrs.iter().find(|a| a.id == UBUS_ATTR_DATA).unwrap();
+                    let map = decode_msg(&attr.payload).unwrap();
+                    data = Some(Value::Object(map));
+                }
+                UBUS_MSG_STATUS => {
+                    let attr = msg.attrs.iter().find(|a| a.id == UBUS_ATTR_STATUS).unwrap();
+                    let code = i32::from_be_bytes(attr.payload[..4].try_into().unwrap());
+                    return (data, code);
+                }
+                other => panic!("unexpected ubus msg type {other}"),
+            }
+        }
+    }
+
+    fn write_test_seed(paths: &Paths, site_id: &str, head_verify: [u8; 32], pin: [u8; 32]) {
+        fs::create_dir_all(&paths.root).unwrap();
+        let seed_json = serde_json::json!({
+            "site_id": site_id,
+            "head_endpoints": ["10.0.0.1:7788"],
+            "head_statics": [hex::encode(pin)],
+            "head_verify": hex::encode(head_verify),
+        });
+        fs::write(
+            paths.root.join("bootstrap.json"),
+            serde_json::to_vec(&seed_json).unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn ubus_update_heads_and_heads_status_handlers() {
+        use base64::engine::general_purpose::STANDARD as B64_STANDARD;
+        use base64::Engine;
+        use ed25519_dalek::SigningKey;
+        use headwire_proto::id::site_id8;
+        use headwire_proto::signed_list::{serialize_heads, sign, HeadEntry};
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(dir.path().to_str().unwrap());
+        let sk = SigningKey::from_bytes(&[0x55; 32]);
+        write_test_seed(
+            &paths,
+            "site-ubus",
+            sk.verifying_key().to_bytes(),
+            [0x11; 32],
+        );
+
+        let seed = agent::seed::load(&paths.root.join("bootstrap.json")).unwrap();
+        let ctrl = AgentControl::new(paths.heads_signed.clone());
+        ctrl.initialize_from_seed(&seed);
+
+        let (mut conn, mut peer) = mock_ubus_pair();
+
+        // Initial heads_status reflects bootstrap.json (version 0).
+        let req = InvokeRequest {
+            seq: 1,
+            peer: 99,
+            obj_id: 7,
+            method: "heads_status".to_string(),
+            args: Map::new(),
+            no_reply: false,
+            user: None,
+            group: None,
+        };
+        handle_invoke(&paths, Some(&ctrl), &mut conn, &req).unwrap();
+        let (data, status) = read_ubus_reply(&mut peer);
+        assert_eq!(status, STATUS_OK);
+        assert_eq!(
+            data.unwrap(),
+            json!({
+                "version": 0,
+                "count": 1,
+                "endpoints": ["10.0.0.1:7788"],
+            })
+        );
+
+        // Oversized base64 payload (> 64 KiB) is rejected.
+        let mut big_args = Map::new();
+        big_args.insert(
+            "blob_b64".to_string(),
+            json!(B64_STANDARD.encode(vec![0u8; HW_HEADS_BLOB_MAX + 1])),
+        );
+        let req_big = InvokeRequest {
+            seq: 2,
+            peer: 99,
+            obj_id: 7,
+            method: "update_heads".to_string(),
+            args: big_args,
+            no_reply: false,
+            user: None,
+            group: None,
+        };
+        handle_invoke(&paths, Some(&ctrl), &mut conn, &req_big).unwrap();
+        let (data, status) = read_ubus_reply(&mut peer);
+        assert!(data.is_none());
+        assert_eq!(status, STATUS_INVALID_ARGUMENT);
+
+        // Valid signed v3 update succeeds and updates heads_status.
+        let entries = vec![
+            HeadEntry {
+                head_id: [1; 6],
+                pub_key: [0x22; 32],
+                endpoint: "10.0.0.2:7788".to_string(),
+            },
+            HeadEntry {
+                head_id: [2; 6],
+                pub_key: [0x33; 32],
+                endpoint: "[fd00::3]:7789".to_string(),
+            },
+        ];
+        let blob = sign(&sk, serialize_heads(site_id8("site-ubus"), 3, &entries));
+        let mut args = Map::new();
+        args.insert("blob_b64".to_string(), json!(B64_STANDARD.encode(&blob)));
+        let req_upd = InvokeRequest {
+            seq: 3,
+            peer: 99,
+            obj_id: 7,
+            method: "update_heads".to_string(),
+            args: args.clone(),
+            no_reply: false,
+            user: None,
+            group: None,
+        };
+        handle_invoke(&paths, Some(&ctrl), &mut conn, &req_upd).unwrap();
+        let (data, status) = read_ubus_reply(&mut peer);
+        assert_eq!(status, STATUS_OK);
+        assert_eq!(
+            data.unwrap(),
+            json!({
+                "updated": true,
+                "version": 3,
+                "count": 2,
+            })
+        );
+
+        // Re-sending identical blob returns updated=false.
+        let req_idem = InvokeRequest {
+            seq: 4,
+            peer: 99,
+            obj_id: 7,
+            method: "update_heads".to_string(),
+            args,
+            no_reply: false,
+            user: None,
+            group: None,
+        };
+        handle_invoke(&paths, Some(&ctrl), &mut conn, &req_idem).unwrap();
+        let (data, status) = read_ubus_reply(&mut peer);
+        assert_eq!(status, STATUS_OK);
+        assert_eq!(
+            data.unwrap(),
+            json!({
+                "updated": false,
+                "version": 3,
+                "count": 2,
+            })
+        );
+
+        // Offline (--safety-only) path sees persisted v3 and rejects rollback v2.
+        handle_invoke(&paths, None, &mut conn, &req).unwrap();
+        let (data, status) = read_ubus_reply(&mut peer);
+        assert_eq!(status, STATUS_OK);
+        assert_eq!(
+            data.unwrap(),
+            json!({
+                "version": 3,
+                "count": 2,
+                "endpoints": ["10.0.0.2:7788", "[fd00::3]:7789"],
+            })
+        );
+
+        let v2 = sign(&sk, serialize_heads(site_id8("site-ubus"), 2, &entries));
+        let mut v2_args = Map::new();
+        v2_args.insert("blob_b64".to_string(), json!(B64_STANDARD.encode(&v2)));
+        let req_rb = InvokeRequest {
+            seq: 5,
+            peer: 99,
+            obj_id: 7,
+            method: "update_heads".to_string(),
+            args: v2_args,
+            no_reply: false,
+            user: None,
+            group: None,
+        };
+        handle_invoke(&paths, None, &mut conn, &req_rb).unwrap();
+        let (data, status) = read_ubus_reply(&mut peer);
+        assert!(data.is_none());
+        assert_eq!(status, STATUS_INVALID_ARGUMENT);
     }
 }

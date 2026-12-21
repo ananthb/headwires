@@ -20,11 +20,20 @@ pub struct EndpointAddr {
     pub port: u16,
 }
 
+impl std::fmt::Display for EndpointAddr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.host.contains(':') {
+            write!(f, "[{}]:{}", self.host, self.port)
+        } else {
+            write!(f, "{}:{}", self.host, self.port)
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Seed {
     pub site_id: String,
     pub site8: [u8; 8],
-    #[allow(dead_code)]
     pub head_verify: [u8; 32],
     pub pins: Vec<[u8; 32]>,
     pub endpoints: Vec<EndpointAddr>,

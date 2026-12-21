@@ -11,6 +11,7 @@ pub use list::{fingerprint, site_id8, verify_heads, verify_wires, wire_id, HeadE
 use std::fs;
 use std::io::Write;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use anyhow::{bail, Context, Result};
@@ -22,6 +23,8 @@ use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
 
 use list::{serialize_heads, serialize_wires, sign};
+
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Returned by `wires_signed` / `heads_signed` when no list has been issued yet.
 #[derive(Debug, thiserror::Error)]
@@ -50,12 +53,48 @@ pub struct Approved {
     pub approved_by: String,
 }
 
+/// HeadMember is an enrolled HEAD cluster peer (§7.4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeadMember {
+    pub head_id: String,
+    pub pubkey: String,
+    pub endpoint: String,
+    pub added_at: String,
+}
+
+/// RevokedMacEntry is one revoked device wireless MAC persisted in `revoked_macs`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RevokedMacEntry {
+    pub mac: String,
+    pub wire_id: String,
+    pub revoked_at: String,
+}
+
+/// ListSnapshot captures the latest signed list blob and version for one list kind.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListSnapshot {
+    pub version: u64,
+    pub blob: Vec<u8>,
+    pub created_at: String,
+}
+
+/// RegistrySnapshot captures the replicated registry tables for Raft snapshots (§7.4).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegistrySnapshot {
+    pub approved: Vec<Approved>,
+    pub pending: Vec<Pending>,
+    pub heads: Vec<HeadMember>,
+    pub revoked_macs: Vec<RevokedMacEntry>,
+    pub wires_list: Option<ListSnapshot>,
+    pub heads_list: Option<ListSnapshot>,
+}
+
 /// Registry holds device identities, the DPP configurator signing key, and
 /// issues the signed lists.
 pub struct Registry {
     db: Mutex<Connection>,
-    key: SigningKey,
-    dpp_key: DppKeypair,
+    key: Mutex<SigningKey>,
+    dpp_key: Mutex<DppKeypair>,
     site_id: String,
     site8: [u8; 8],
 }
@@ -122,8 +161,8 @@ impl Registry {
 
         Ok(Self {
             db: Mutex::new(conn),
-            key,
-            dpp_key,
+            key: Mutex::new(key),
+            dpp_key: Mutex::new(dpp_key),
             site_id: site_id.to_owned(),
             site8: site_id8(site_id),
         })
@@ -131,23 +170,76 @@ impl Registry {
 
     /// Public half of the signing key — `head_verify` in the seed (§3).
     pub fn verify_key(&self) -> VerifyingKey {
-        self.key.verifying_key()
+        self.key
+            .lock()
+            .expect("registry signing key mutex poisoned")
+            .verifying_key()
+    }
+
+    /// Raw 32-byte Ed25519 signing key seed for Raft cluster key sync (§7.4).
+    pub fn signing_key_seed(&self) -> [u8; 32] {
+        self.key
+            .lock()
+            .expect("registry signing key mutex poisoned")
+            .to_bytes()
     }
 
     /// Public DPP configurator signing key (`dpp_csign`, SPKI DER hex, §5.10).
     pub fn dpp_csign_hex(&self) -> String {
-        self.dpp_key.public_spki_hex()
+        self.dpp_key
+            .lock()
+            .expect("registry dpp key mutex poisoned")
+            .public_spki_hex()
+    }
+
+    /// Private DPP configurator signing key (PKCS#8 DER hex) for Raft cluster key sync (§7.4).
+    pub fn dpp_csign_pkcs8_hex(&self) -> String {
+        self.dpp_key
+            .lock()
+            .expect("registry dpp key mutex poisoned")
+            .private_pkcs8_hex()
+    }
+
+    /// Atomically persists cluster-shared Ed25519 and DPP configurator keys
+    /// (`signing.key`, `dpp_csign.key`, mode `0600`) and updates in-memory copies.
+    pub fn replace_cluster_keys(
+        &self,
+        signing_seed: [u8; 32],
+        dpp_pkcs8_hex: &str,
+        state_dir: &Path,
+    ) -> Result<()> {
+        let new_dpp = DppKeypair::from_pkcs8_hex(dpp_pkcs8_hex)
+            .context("invalid cluster DPP configurator key")?;
+        let new_key = SigningKey::from_bytes(&signing_seed);
+
+        create_dir_0700(state_dir)?;
+        write_file_0600_atomic(&state_dir.join("signing.key"), &signing_seed)?;
+        write_file_0600_atomic(
+            &state_dir.join("dpp_csign.key"),
+            new_dpp.private_pkcs8_hex().as_bytes(),
+        )?;
+
+        // Hold db lock first to match the lock order in approve/revoke/add_head/remove_head.
+        let _conn = self.db.lock().expect("registry mutex poisoned");
+        *self
+            .key
+            .lock()
+            .expect("registry signing key mutex poisoned") = new_key;
+        *self
+            .dpp_key
+            .lock()
+            .expect("registry dpp key mutex poisoned") = new_dpp;
+        Ok(())
     }
 
     /// Signs a non-expiring DPP connector granting `["ap", "sta"]` membership
     /// in this registry's site for `device_pub_spki_hex` (§5.10).
     pub fn sign_dpp_connector(&self, device_pub_spki_hex: &str) -> Result<String> {
-        sign_connector(
-            &self.dpp_key,
-            &self.site_id,
-            device_pub_spki_hex,
-            &["ap", "sta"],
-        )
+        let dpp_key = self
+            .dpp_key
+            .lock()
+            .expect("registry dpp key mutex poisoned");
+        sign_connector(&dpp_key, &self.site_id, device_pub_spki_hex, &["ap", "sta"])
     }
 
     /// Records a revoked device's wireless MAC for `deny_mac_file` distribution (§5.10).
@@ -375,6 +467,209 @@ impl Registry {
         Ok((version, blob))
     }
 
+    /// Removes a cluster member and issues the next `heads.signed` (§7.4).
+    pub fn remove_head(&self, head_id: &str, removed_by: &str) -> Result<(u64, Vec<u8>)> {
+        let mut conn = self.db.lock().expect("registry mutex poisoned");
+        let tx = conn.transaction()?;
+
+        let affected = tx.execute("DELETE FROM heads WHERE head_id = ?1", params![head_id])?;
+        if affected == 0 {
+            bail!("head {} is not enrolled", head_id);
+        }
+
+        let (version, blob) = self.issue_heads(&tx)?;
+        tx.commit()?;
+
+        record_event(
+            &conn,
+            "head-removed",
+            head_id,
+            removed_by,
+            &format!("heads.signed v{}", version),
+        );
+        Ok((version, blob))
+    }
+
+    /// Lists all enrolled HEAD cluster members ordered by `added_at, head_id`.
+    pub fn heads_list(&self) -> Result<Vec<HeadMember>> {
+        let conn = self.db.lock().expect("registry mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT head_id, pubkey, endpoint, added_at FROM heads ORDER BY added_at, head_id",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let head_id: String = row.get(0)?;
+            let pubkey: Vec<u8> = row.get(1)?;
+            let endpoint: String = row.get(2)?;
+            let added_at: String = row.get(3)?;
+            Ok(HeadMember {
+                head_id,
+                pubkey: hex::encode(pubkey),
+                endpoint,
+                added_at,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Exports all replicated registry tables and latest signed lists (§7.4).
+    pub fn export_snapshot(&self) -> Result<RegistrySnapshot> {
+        let conn = self.db.lock().expect("registry mutex poisoned");
+
+        let mut pending = Vec::new();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT wire_id, pubkey, first_seen, last_seen, reported_by, observed_port FROM pending ORDER BY wire_id",
+            )?;
+            let rows = stmt.query_map([], scan_pending)?;
+            for r in rows {
+                pending.push(r?);
+            }
+        }
+
+        let mut approved = Vec::new();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT wire_id, pubkey, approved_at, approved_by FROM approved ORDER BY wire_id",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                let wire_id: String = row.get(0)?;
+                let pubkey: Vec<u8> = row.get(1)?;
+                let approved_at: String = row.get(2)?;
+                let approved_by: String = row.get(3)?;
+                Ok(Approved {
+                    wire_id,
+                    pubkey: hex::encode(pubkey),
+                    approved_at,
+                    approved_by,
+                })
+            })?;
+            for r in rows {
+                approved.push(r?);
+            }
+        }
+
+        let mut heads = Vec::new();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT head_id, pubkey, endpoint, added_at FROM heads ORDER BY head_id",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                let head_id: String = row.get(0)?;
+                let pubkey: Vec<u8> = row.get(1)?;
+                let endpoint: String = row.get(2)?;
+                let added_at: String = row.get(3)?;
+                Ok(HeadMember {
+                    head_id,
+                    pubkey: hex::encode(pubkey),
+                    endpoint,
+                    added_at,
+                })
+            })?;
+            for r in rows {
+                heads.push(r?);
+            }
+        }
+
+        let mut revoked_macs = Vec::new();
+        {
+            let mut stmt =
+                conn.prepare("SELECT mac, wire_id, revoked_at FROM revoked_macs ORDER BY mac")?;
+            let rows = stmt.query_map([], |row| {
+                Ok(RevokedMacEntry {
+                    mac: row.get(0)?,
+                    wire_id: row.get(1)?,
+                    revoked_at: row.get(2)?,
+                })
+            })?;
+            for r in rows {
+                revoked_macs.push(r?);
+            }
+        }
+
+        let latest_list = |kind: &str| -> Result<Option<ListSnapshot>> {
+            let row: Option<(i64, Vec<u8>, String)> = conn
+                .query_row(
+                    "SELECT version, blob, created_at FROM lists WHERE kind = ?1 ORDER BY version DESC LIMIT 1",
+                    params![kind],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+            Ok(row.map(|(v, blob, created_at)| ListSnapshot {
+                version: v as u64,
+                blob,
+                created_at,
+            }))
+        };
+
+        Ok(RegistrySnapshot {
+            approved,
+            pending,
+            heads,
+            revoked_macs,
+            wires_list: latest_list("wires")?,
+            heads_list: latest_list("heads")?,
+        })
+    }
+
+    /// Atomically replaces replicated registry tables and latest signed lists from a snapshot (§7.4).
+    pub fn import_snapshot(&self, snap: &RegistrySnapshot) -> Result<()> {
+        let mut conn = self.db.lock().expect("registry mutex poisoned");
+        let tx = conn.transaction()?;
+
+        tx.execute("DELETE FROM pending", [])?;
+        tx.execute("DELETE FROM approved", [])?;
+        tx.execute("DELETE FROM heads", [])?;
+        tx.execute("DELETE FROM revoked_macs", [])?;
+        tx.execute("DELETE FROM lists", [])?;
+
+        for p in &snap.pending {
+            let pk = decode_pubkey32(&p.pubkey, "pending")?;
+            tx.execute(
+                "INSERT INTO pending (wire_id, pubkey, first_seen, last_seen, reported_by, observed_port) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![&p.wire_id, &pk, &p.first_seen, &p.last_seen, &p.reported_by, &p.observed_port],
+            )?;
+        }
+        for a in &snap.approved {
+            let pk = decode_pubkey32(&a.pubkey, "approved")?;
+            tx.execute(
+                "INSERT INTO approved (wire_id, pubkey, approved_at, approved_by) VALUES (?1, ?2, ?3, ?4)",
+                params![&a.wire_id, &pk, &a.approved_at, &a.approved_by],
+            )?;
+        }
+        for h in &snap.heads {
+            let pk = decode_pubkey32(&h.pubkey, "heads")?;
+            tx.execute(
+                "INSERT INTO heads (head_id, pubkey, endpoint, added_at) VALUES (?1, ?2, ?3, ?4)",
+                params![&h.head_id, &pk, &h.endpoint, &h.added_at],
+            )?;
+        }
+        for m in &snap.revoked_macs {
+            tx.execute(
+                "INSERT INTO revoked_macs (mac, wire_id, revoked_at) VALUES (?1, ?2, ?3)",
+                params![&m.mac, &m.wire_id, &m.revoked_at],
+            )?;
+        }
+        if let Some(w) = &snap.wires_list {
+            tx.execute(
+                "INSERT INTO lists (kind, version, blob, created_at) VALUES ('wires', ?1, ?2, ?3)",
+                params![w.version as i64, &w.blob, &w.created_at],
+            )?;
+        }
+        if let Some(h) = &snap.heads_list {
+            tx.execute(
+                "INSERT INTO lists (kind, version, blob, created_at) VALUES ('heads', ?1, ?2, ?3)",
+                params![h.version as i64, &h.blob, &h.created_at],
+            )?;
+        }
+
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Reports whether a static public key belongs to an enrolled WIRE (§6.1).
     pub fn is_approved(&self, pubkey: &[u8]) -> Result<bool> {
         if pubkey.len() != 32 {
@@ -467,7 +762,13 @@ impl Registry {
         )?;
         let version = version as u64;
 
-        let blob = sign(&self.key, serialize_wires(self.site8, version, &entries));
+        let blob = {
+            let key = self
+                .key
+                .lock()
+                .expect("registry signing key mutex poisoned");
+            sign(&key, serialize_wires(self.site8, version, &entries))
+        };
         tx.execute(
             "INSERT INTO lists (kind, version, blob, created_at) VALUES ('wires', ?1, ?2, ?3)",
             params![version as i64, &blob, now()],
@@ -511,7 +812,13 @@ impl Registry {
         )?;
         let version = version as u64;
 
-        let blob = sign(&self.key, serialize_heads(self.site8, version, &entries));
+        let blob = {
+            let key = self
+                .key
+                .lock()
+                .expect("registry signing key mutex poisoned");
+            sign(&key, serialize_heads(self.site8, version, &entries))
+        };
         tx.execute(
             "INSERT INTO lists (kind, version, blob, created_at) VALUES ('heads', ?1, ?2, ?3)",
             params![version as i64, &blob, now()],
@@ -614,6 +921,14 @@ fn create_dir_0700(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+fn decode_pubkey32(hex_str: &str, table: &str) -> Result<Vec<u8>> {
+    let raw = hex::decode(hex_str).with_context(|| format!("invalid hex pubkey in {table}"))?;
+    if raw.len() != 32 {
+        bail!("{table} pubkey is {} bytes, want 32", raw.len());
+    }
+    Ok(raw)
+}
+
 fn write_file_0600(path: &Path, data: &[u8]) -> Result<()> {
     let mut opts = fs::OpenOptions::new();
     opts.write(true).create(true).truncate(true);
@@ -624,6 +939,48 @@ fn write_file_0600(path: &Path, data: &[u8]) -> Result<()> {
     }
     let mut file = opts.open(path)?;
     file.write_all(data)?;
+    Ok(())
+}
+
+fn write_file_0600_atomic(path: &Path, data: &[u8]) -> Result<()> {
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    create_dir_0700(dir)?;
+
+    let pid = std::process::id();
+    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("key");
+    let tmp_path = dir.join(format!(".{name}-{pid}-{seq}"));
+
+    let write_res = (|| -> Result<()> {
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts
+            .open(&tmp_path)
+            .with_context(|| format!("create temp key {}", tmp_path.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
+        file.write_all(data)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err).with_context(|| format!("rename key to {}", path.display()));
+    }
     Ok(())
 }
 
@@ -870,5 +1227,79 @@ mod tests {
                 "aa:bb:cc:dd:ee:02".to_string()
             ]
         );
+    }
+
+    #[test]
+    fn test_heads_remove_replace_keys_and_snapshot_round_trip() {
+        let (dir1, r1) = open_temp();
+        let (dir2, r2) = open_temp();
+        let site = site_id8("example-site");
+
+        let hk1 = pubkey();
+        let hk2 = pubkey();
+        let h1_id = hex::encode(wire_id(&hk1));
+        r1.add_head(&hk1, "10.0.0.1:7788", "op").unwrap();
+        r1.add_head(&hk2, "10.0.0.2:7788", "op").unwrap();
+        assert_eq!(r1.heads_list().unwrap().len(), 2);
+
+        let (v_rem, rem_blob) = r1.remove_head(&h1_id, "op").unwrap();
+        let (heads, ver) = verify_heads(&rem_blob, &r1.verify_key(), site, 0).unwrap();
+        assert_eq!(ver, v_rem);
+        assert_eq!(heads.len(), 1);
+        assert_eq!(heads[0].pub_key, hk2);
+        assert!(r1.remove_head(&h1_id, "op").is_err());
+
+        let wk_pending = pubkey();
+        let wk_approved = pubkey();
+        r1.report_pending(&wk_pending, "peer", "lan1").unwrap();
+        let pa = r1
+            .report_pending(&wk_approved, "peer", "lan2")
+            .unwrap()
+            .unwrap();
+        r1.approve(&pa.wire_id, "op").unwrap();
+        r1.record_revoked_mac("AA:BB:CC:DD:EE:FF", &pa.wire_id)
+            .unwrap();
+
+        let seed = r1.signing_key_seed();
+        let dpp_hex = r1.dpp_csign_pkcs8_hex();
+        let snap = r1.export_snapshot().unwrap();
+
+        r2.replace_cluster_keys(seed, &dpp_hex, dir2.path())
+            .unwrap();
+        r2.import_snapshot(&snap).unwrap();
+
+        assert_eq!(r2.verify_key().to_bytes(), r1.verify_key().to_bytes());
+        assert_eq!(r2.dpp_csign_hex(), r1.dpp_csign_hex());
+        assert_eq!(r2.pending_list().unwrap().len(), 1);
+        assert!(r2.is_approved(&wk_approved).unwrap());
+        assert_eq!(r2.heads_list().unwrap().len(), 1);
+        assert_eq!(
+            r2.revoked_macs().unwrap(),
+            vec!["aa:bb:cc:dd:ee:ff".to_string()]
+        );
+        assert_eq!(r2.wires_signed().unwrap(), r1.wires_signed().unwrap());
+        assert_eq!(r2.heads_signed().unwrap(), r1.heads_signed().unwrap());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for name in ["signing.key", "dpp_csign.key"] {
+                let mode = fs::metadata(dir2.path().join(name))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777;
+                assert_eq!(mode, 0o600, "{name} mode");
+            }
+        }
+
+        drop(r2);
+        let r2_reopened = Registry::open(dir2.path(), "example-site").unwrap();
+        assert_eq!(
+            r2_reopened.verify_key().to_bytes(),
+            r1.verify_key().to_bytes()
+        );
+        assert_eq!(r2_reopened.dpp_csign_hex(), r1.dpp_csign_hex());
+        let _ = dir1;
     }
 }
