@@ -132,6 +132,8 @@ interface AsuImage {
 interface AsuBuildResponse {
   request_hash?: string;
   detail?: string;
+  imagebuilder_status?: string;
+  queue_position?: number;
   stderr?: string;
   stdout?: string;
   bin_dir?: string;
@@ -1093,6 +1095,14 @@ async function handleBuildStart(request: Request, env: Env): Promise<Response> {
         profile,
         features,
         detail: asuJson.detail ?? "Queued on OpenWrt Attended Sysupgrade",
+        ...(typeof asuJson.imagebuilder_status === "string" &&
+        asuJson.imagebuilder_status.length > 0
+          ? { imagebuilder_status: asuJson.imagebuilder_status }
+          : {}),
+        ...(typeof asuJson.queue_position === "number" &&
+        Number.isFinite(asuJson.queue_position)
+          ? { queue_position: asuJson.queue_position }
+          : {}),
       },
       202,
     );
@@ -1209,6 +1219,14 @@ async function handleBuildPoll(
         profile,
         features,
         detail: asuJson.detail ?? "Building image on OpenWrt ASU…",
+        ...(typeof asuJson.imagebuilder_status === "string" &&
+        asuJson.imagebuilder_status.length > 0
+          ? { imagebuilder_status: asuJson.imagebuilder_status }
+          : {}),
+        ...(typeof asuJson.queue_position === "number" &&
+        Number.isFinite(asuJson.queue_position)
+          ? { queue_position: asuJson.queue_position }
+          : {}),
       },
       202,
     );

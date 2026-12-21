@@ -5,7 +5,7 @@ import Browser.Dom as Dom
 import Browser.Navigation as Nav
 import Dict exposing (Dict)
 import Html exposing (Html, a, button, code, div, h1, h2, h3, header, input, li, main_, nav, ol, p, section, span, strong, text)
-import Html.Attributes exposing (attribute, class, classList, disabled, download, href, placeholder, rel, target, type_, value)
+import Html.Attributes exposing (attribute, class, classList, disabled, download, href, placeholder, rel, style, target, type_, value)
 import Html.Events exposing (on, onClick, onInput)
 import Http
 import Json.Decode as Decode exposing (Decoder)
@@ -169,15 +169,137 @@ type CopiedTarget
 
 type BuildResponse
     = BuildReady BuildResult
-    | BuildBuilding { requestHash : String, detail : String }
+    | BuildBuilding
+        { requestHash : String
+        , detail : String
+        , imagebuilderStatus : Maybe String
+        , queuePosition : Maybe Int
+        }
 
 
 type BuildState
     = Idle
     | Requesting Int
-    | Building { requestHash : String, detail : String, elapsedSeconds : Int }
+    | Building
+        { requestHash : String
+        , detail : String
+        , imagebuilderStatus : Maybe String
+        , queuePosition : Maybe Int
+        , elapsedSeconds : Int
+        }
     | Ready BuildResult
     | BuildFailed String
+
+
+type alias BuildStage =
+    { step : Int
+    , percent : Int
+    , shortLabel : String
+    , label : String
+    , defaultDetail : Maybe String
+    }
+
+
+buildStages : List ( Int, String )
+buildStages =
+    [ ( 1, "Queued" )
+    , ( 2, "Prepare" )
+    , ( 3, "ImageBuilder" )
+    , ( 4, "Build" )
+    , ( 5, "Finalize" )
+    ]
+
+
+buildStageForStatus : Maybe String -> BuildStage
+buildStageForStatus maybeStatus =
+    case Maybe.map (String.trim >> String.toLower) maybeStatus of
+        Just "init_container" ->
+            { step = 2
+            , percent = 28
+            , shortLabel = "Prepare"
+            , label = "Preparing build environment"
+            , defaultDetail = Nothing
+            }
+
+        Just "container_setup" ->
+            { step = 2
+            , percent = 28
+            , shortLabel = "Prepare"
+            , label = "Preparing build environment"
+            , defaultDetail = Nothing
+            }
+
+        Just "validate_revision" ->
+            { step = 2
+            , percent = 28
+            , shortLabel = "Prepare"
+            , label = "Validating manifest"
+            , defaultDetail = Nothing
+            }
+
+        Just "validate_manifest" ->
+            { step = 2
+            , percent = 28
+            , shortLabel = "Prepare"
+            , label = "Validating manifest"
+            , defaultDetail = Nothing
+            }
+
+        Just "download_imagebuilder" ->
+            { step = 3
+            , percent = 50
+            , shortLabel = "ImageBuilder"
+            , label = "Downloading ImageBuilder"
+            , defaultDetail = Just "Downloading OpenWrt ImageBuilder (first build for this target takes longer)"
+            }
+
+        Just "unpack_imagebuilder" ->
+            { step = 3
+            , percent = 50
+            , shortLabel = "ImageBuilder"
+            , label = "Unpacking ImageBuilder"
+            , defaultDetail = Just "Unpacking OpenWrt ImageBuilder"
+            }
+
+        Just "calculate_packages_hash" ->
+            { step = 4
+            , percent = 75
+            , shortLabel = "Build"
+            , label = "Resolving packages"
+            , defaultDetail = Nothing
+            }
+
+        Just "building_image" ->
+            { step = 4
+            , percent = 75
+            , shortLabel = "Build"
+            , label = "Building image"
+            , defaultDetail = Nothing
+            }
+
+        Just "signing_images" ->
+            { step = 5
+            , percent = 92
+            , shortLabel = "Finalize"
+            , label = "Signing image"
+            , defaultDetail = Just "Finalizing and caching image on Headwires CDN"
+            }
+
+        Just "done" ->
+            { step = 5
+            , percent = 92
+            , shortLabel = "Finalize"
+            , label = "Finalizing & caching"
+            , defaultDetail = Just "Caching signed image on Headwires CDN"
+            }
+
+        _ ->
+            { step = 1
+            , percent = 12
+            , shortLabel = "Queued"
+            , label = "Queued"
+            , defaultDetail = Nothing
+            }
 
 
 type alias DeviceKey =
@@ -772,8 +894,15 @@ updateCore msg model =
 
         QueryChanged q ->
             let
+                baseModel =
+                    if model.selected /= Nothing || model.pendingDevice /= Nothing then
+                        clearSelectionState model
+
+                    else
+                        model
+
                 nextModel =
-                    { model | query = q, visibleCount = pageSize }
+                    { baseModel | query = q, visibleCount = pageSize }
             in
             ( nextModel
             , Cmd.batch
@@ -788,8 +917,23 @@ updateCore msg model =
 
             else
                 let
+                    selectedStillMatches =
+                        case ( maybeArch, model.selected ) of
+                            ( Just arch, Just dev ) ->
+                                dev.arch == arch
+
+                            _ ->
+                                True
+
+                    baseModel =
+                        if selectedStillMatches then
+                            model
+
+                        else
+                            clearSelectionState model
+
                     nextModel =
-                        { model | archFilter = maybeArch, visibleCount = pageSize }
+                        { baseModel | archFilter = maybeArch, visibleCount = pageSize }
                 in
                 ( nextModel
                 , Cmd.batch
@@ -943,11 +1087,64 @@ updateCore msg model =
                                 )
 
                             Ok (BuildBuilding info) ->
+                                let
+                                    ( nextStatus, nextQueuePos, nextDetail ) =
+                                        case currentState of
+                                            Building prev ->
+                                                let
+                                                    prevStep =
+                                                        (buildStageForStatus prev.imagebuilderStatus).step
+
+                                                    incomingStep =
+                                                        (buildStageForStatus info.imagebuilderStatus).step
+
+                                                    useIncomingStatus =
+                                                        info.imagebuilderStatus /= Nothing && incomingStep >= prevStep
+
+                                                    chosenStatus =
+                                                        if useIncomingStatus then
+                                                            info.imagebuilderStatus
+
+                                                        else if prev.imagebuilderStatus /= Nothing then
+                                                            prev.imagebuilderStatus
+
+                                                        else
+                                                            info.imagebuilderStatus
+
+                                                    chosenDetail =
+                                                        if
+                                                            (not useIncomingStatus && prevStep > 1 && not (String.isEmpty prev.detail))
+                                                                || String.isEmpty (String.trim info.detail)
+                                                        then
+                                                            prev.detail
+
+                                                        else
+                                                            info.detail
+
+                                                    chosenQueuePos =
+                                                        if (buildStageForStatus chosenStatus).step > 1 then
+                                                            Nothing
+
+                                                        else
+                                                            case info.queuePosition of
+                                                                Just n ->
+                                                                    Just n
+
+                                                                Nothing ->
+                                                                    prev.queuePosition
+                                                in
+                                                ( chosenStatus, chosenQueuePos, chosenDetail )
+
+                                            _ ->
+                                                ( info.imagebuilderStatus, info.queuePosition, info.detail )
+                                in
                                 ( { model
                                     | buildState =
                                         Building
                                             { requestHash = info.requestHash
-                                            , detail = info.detail
+                                            , detail = nextDetail
+                                            , imagebuilderStatus = nextStatus
+                                            , queuePosition = nextQueuePos
                                             , elapsedSeconds = currentElapsed
                                             }
                                   }
@@ -1506,13 +1703,23 @@ buildResponseDecoder =
                         Decode.map BuildReady buildResultDecoder
 
                     "building" ->
-                        Decode.map2 (\hash detail -> BuildBuilding { requestHash = hash, detail = detail })
+                        Decode.map4
+                            (\hash detail imagebuilderStatus queuePosition ->
+                                BuildBuilding
+                                    { requestHash = hash
+                                    , detail = detail
+                                    , imagebuilderStatus = nonEmptyMaybe imagebuilderStatus
+                                    , queuePosition = queuePosition
+                                    }
+                            )
                             (Decode.field "request_hash" Decode.string)
                             (Decode.oneOf
                                 [ Decode.field "detail" Decode.string
                                 , Decode.succeed "Building sysupgrade image…"
                                 ]
                             )
+                            (Decode.maybe (Decode.field "imagebuilder_status" Decode.string))
+                            (Decode.maybe (Decode.field "queue_position" Decode.int))
 
                     other ->
                         Decode.fail ("Unknown build status: " ++ other)
@@ -1919,6 +2126,104 @@ verifyCommand filename =
         ++ filename
 
 
+stripTrailingEllipsis : String -> String
+stripTrailingEllipsis raw =
+    if String.endsWith "..." raw then
+        stripTrailingEllipsis (String.dropRight 3 raw |> String.trimRight)
+
+    else if String.endsWith "…" raw then
+        stripTrailingEllipsis (String.dropRight 1 raw |> String.trimRight)
+
+    else
+        raw
+
+
+viewBuildProgress :
+    { label : String
+    , step : Int
+    , percent : Int
+    , detail : Maybe String
+    , elapsedSeconds : Int
+    }
+    -> Html Msg
+viewBuildProgress info =
+    div [ class "build-progress" ]
+        [ div [ class "status-line" ]
+            [ span [ class "status-headline" ]
+                [ span [ class "status-text" ] [ text info.label ]
+                , span [ class "stage-counter mono" ]
+                    [ text ("· Step " ++ String.fromInt info.step ++ " of 5") ]
+                ]
+            , if info.elapsedSeconds > 0 then
+                span [ class "elapsed-text mono" ] [ text (formatElapsed info.elapsedSeconds) ]
+
+              else
+                text ""
+            ]
+        , div
+            [ class "progress-track"
+            , attribute "role" "progressbar"
+            , attribute "aria-valuemin" "0"
+            , attribute "aria-valuemax" "100"
+            , attribute "aria-valuenow" (String.fromInt info.percent)
+            , attribute "aria-label" info.label
+            ]
+            [ div
+                [ class "progress-fill"
+                , style "width" (String.fromInt info.percent ++ "%")
+                ]
+                []
+            ]
+        , viewStageStepper info.step
+        , div [ class "build-meta-lines" ]
+            [ case info.detail of
+                Just detailText ->
+                    p [ class "build-detail mono" ] [ text detailText ]
+
+                Nothing ->
+                    text ""
+            , p [ class "build-hint" ]
+                [ text "Typically 30–90 s (first build for a target can take 2–3 min); cached builds are instant." ]
+            ]
+        ]
+
+
+viewStageStepper : Int -> Html Msg
+viewStageStepper currentStep =
+    let
+        viewStep ( stepNum, stepLabel ) =
+            let
+                stateClass =
+                    if stepNum < currentStep then
+                        "is-done"
+
+                    else if stepNum == currentStep then
+                        "is-active"
+
+                    else
+                        "is-pending"
+
+                attrs =
+                    if stepNum == currentStep then
+                        [ class ("stage-step mono " ++ stateClass)
+                        , attribute "aria-current" "step"
+                        ]
+
+                    else
+                        [ class ("stage-step mono " ++ stateClass) ]
+            in
+            li attrs
+                [ span [ class "stage-dot", attribute "aria-hidden" "true" ] []
+                , span [ class "stage-label" ] [ text stepLabel ]
+                ]
+    in
+    ol [ class "stage-stepper", attribute "aria-label" "Build stages" ]
+        (buildStages
+            |> List.map viewStep
+            |> List.intersperse (li [ class "stage-sep mono", attribute "aria-hidden" "true" ] [ text "→" ])
+        )
+
+
 viewBuildRows : Model -> Maybe BuildResult -> List (Html Msg)
 viewBuildRows model maybeReady =
     case maybeReady of
@@ -2064,37 +2369,73 @@ viewBuildRows model maybeReady =
 
                 Requesting secs ->
                     [ viewDetailRow "Status"
-                        [ div [ class "loading-block" ]
-                            [ div [ class "status-line" ]
-                                [ span [ class "status-text" ] [ text "Requesting build…" ]
-                                , if secs > 0 then
-                                    span [ class "elapsed-text mono" ] [ text (formatElapsed secs) ]
-
-                                  else
-                                    text ""
-                                ]
-                            , viewLoadingLine
-                            ]
+                        [ viewBuildProgress
+                            { label = "Requesting build"
+                            , step = 1
+                            , percent = 12
+                            , detail = Nothing
+                            , elapsedSeconds = secs
+                            }
                         ]
                     ]
 
-                Building { detail, elapsedSeconds } ->
+                Building { detail, imagebuilderStatus, queuePosition, elapsedSeconds } ->
                     let
+                        stage =
+                            buildStageForStatus imagebuilderStatus
+
                         label =
-                            if String.isEmpty detail then
-                                "Building sysupgrade image…"
+                            if stage.step == 1 then
+                                case queuePosition of
+                                    Just n ->
+                                        if n > 0 then
+                                            "Queued (#" ++ String.fromInt n ++ " in queue)"
+
+                                        else
+                                            stage.label
+
+                                    Nothing ->
+                                        stage.label
 
                             else
-                                detail
+                                stage.label
+
+                        normalizeDetail s =
+                            s
+                                |> String.trim
+                                |> String.toLower
+                                |> stripTrailingEllipsis
+
+                        trimmedDetail =
+                            String.trim detail
+
+                        normDetail =
+                            normalizeDetail trimmedDetail
+
+                        isRedundantDetail =
+                            String.isEmpty trimmedDetail
+                                || normDetail
+                                == normalizeDetail label
+                                || normDetail
+                                == normalizeDetail stage.label
+                                || (Maybe.map (String.trim >> String.toLower) imagebuilderStatus == Just normDetail)
+                                || (stage.step == 1 && (normDetail == "queued" || normDetail == "queued on openwrt attended sysupgrade"))
+
+                        effectiveDetail =
+                            if isRedundantDetail then
+                                stage.defaultDetail
+
+                            else
+                                Just trimmedDetail
                     in
                     [ viewDetailRow "Status"
-                        [ div [ class "loading-block" ]
-                            [ div [ class "status-line" ]
-                                [ span [ class "status-text" ] [ text label ]
-                                , span [ class "elapsed-text mono" ] [ text (formatElapsed elapsedSeconds) ]
-                                ]
-                            , viewLoadingLine
-                            ]
+                        [ viewBuildProgress
+                            { label = label
+                            , step = stage.step
+                            , percent = stage.percent
+                            , detail = effectiveDetail
+                            , elapsedSeconds = elapsedSeconds
+                            }
                         ]
                     ]
 
