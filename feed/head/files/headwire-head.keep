@@ -1,6 +1,6 @@
-# Paths preserved across sysupgrade for a co-hosted HEAD (design §7.3).
+# Paths preserved across sysupgrade for a co-hosted HEAD (design §7.3, §7.4).
 #
-# Preserves the SQLite WAL databases (registry.db, intent.db), controller
-# static/signing keys, and persisted site_id.
+# Preserves the SQLite WAL databases (registry.db, intent.db, raft.db),
+# controller static/signing keys (including head.pub), and persisted site_id.
 
 /etc/headwire/head

@@ -87,6 +87,9 @@ pub struct RadioInfo {
 /// §2.3 RAM threshold in KiB (64 MiB) below which a WIRE runs in degraded mode.
 pub const DEGRADED_MEM_THRESHOLD_KB: u64 = 65_536;
 
+/// Minimum RAM in KiB (128 MiB) required to advertise a co-hosted HEAD.
+pub const MIN_HEAD_MEMTOTAL_KB: u64 = 128 * 1024;
+
 /// Config files whose `/etc/config/<name>` may hold the `gateway/<name>` variant
 /// on a promoted gateway without counting as drift.
 const GATEWAY_OVERLAID_FILES: &[&str] = &["dhcp", "firewall", "mwan3", "sqm", "https-dns-proxy"];
@@ -109,6 +112,18 @@ pub struct DeviceInfo {
     pub profile: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub firmware_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_capable: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_node_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_pubkey: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_raft_addr: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_mgmt_endpoint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_http_addr: Option<String>,
 }
 
 /// Aggregated OOM kill count for a single process name.
@@ -331,6 +346,97 @@ fn read_release_info(paths: &Paths) -> Option<ReleaseInfo> {
     None
 }
 
+#[derive(Default)]
+struct HeadInfo {
+    head_capable: Option<bool>,
+    head_node_id: Option<u64>,
+    head_pubkey: Option<String>,
+    head_raft_addr: Option<String>,
+    head_mgmt_endpoint: Option<String>,
+    head_http_addr: Option<String>,
+}
+
+fn env_non_empty(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn read_head_pubkey(path: &Path) -> Option<String> {
+    let raw = fs::read_to_string(path).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(trimmed.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+fn derive_head_node_id(paths: &Paths) -> Option<u64> {
+    if paths.is_prefixed() {
+        if let Some(val) = env_non_empty("HW_HEAD_NODE_ID") {
+            if let Ok(id) = val.parse::<u64>() {
+                if id >= 1 {
+                    return Some(id);
+                }
+            }
+        }
+    }
+    let pub_bytes = fs::read(paths.root.join("identity/static.pub")).ok()?;
+    if pub_bytes.len() != 32 {
+        return None;
+    }
+    Some(headwire_proto::id::node_id_from_pubkey(&pub_bytes))
+}
+
+fn discover_head_info(paths: &Paths, memtotal_kb: Option<u64>) -> HeadInfo {
+    let env_state_dir = if paths.is_prefixed() {
+        env_non_empty("HW_HEAD_STATE_DIR")
+    } else {
+        None
+    };
+    let head_state_dir = env_state_dir
+        .as_deref()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| paths.root.join("head"));
+    let head_pub_path = head_state_dir.join("head.pub");
+    let head_bin = PathBuf::from(format!("{}/usr/sbin/head", paths.prefix));
+    let has_mem = memtotal_kb.is_some_and(|kb| kb >= MIN_HEAD_MEMTOTAL_KB);
+
+    let capable = if paths.is_prefixed() && env_state_dir.is_some() {
+        head_pub_path.is_file()
+    } else {
+        head_bin.is_file() && head_pub_path.is_file() && has_mem
+    };
+    if !capable {
+        return HeadInfo::default();
+    }
+
+    let Some(head_pubkey) = read_head_pubkey(&head_pub_path) else {
+        return HeadInfo::default();
+    };
+    let head_node_id = derive_head_node_id(paths);
+    let (head_raft_addr, head_mgmt_endpoint, head_http_addr) = if paths.is_prefixed() {
+        (
+            env_non_empty("HW_HEAD_RAFT_ADDR"),
+            env_non_empty("HW_HEAD_MGMT_ENDPOINT"),
+            env_non_empty("HW_HEAD_HTTP_ADDR"),
+        )
+    } else {
+        (None, None, None)
+    };
+
+    HeadInfo {
+        head_capable: Some(true),
+        head_node_id,
+        head_pubkey: Some(head_pubkey),
+        head_raft_addr,
+        head_mgmt_endpoint,
+        head_http_addr,
+    }
+}
+
 /// Discover board ID, Ethernet ports, wireless radios, and release info under `paths`.
 pub fn discover(paths: &Paths) -> DeviceInfo {
     let (board, ports) = read_board_json(&paths.board_json);
@@ -341,6 +447,7 @@ pub fn discover(paths: &Paths) -> DeviceInfo {
     let dpp_netaccesskey_pub = identity::load_dpp_pub_hex(&paths.root);
     let memtotal_kb = read_memtotal_kb(paths);
     let degraded = memtotal_kb.map(|kb| kb < DEGRADED_MEM_THRESHOLD_KB);
+    let head_info = discover_head_info(paths, memtotal_kb);
     let (target, profile, firmware_version) = match read_release_info(paths) {
         Some(rel) => {
             let prof = if !board.is_empty() && board != "unknown" {
@@ -362,6 +469,12 @@ pub fn discover(paths: &Paths) -> DeviceInfo {
         target,
         profile,
         firmware_version,
+        head_capable: head_info.head_capable,
+        head_node_id: head_info.head_node_id,
+        head_pubkey: head_info.head_pubkey,
+        head_raft_addr: head_info.head_raft_addr,
+        head_mgmt_endpoint: head_info.head_mgmt_endpoint,
+        head_http_addr: head_info.head_http_addr,
     }
 }
 
@@ -1204,6 +1317,12 @@ config wifi-device 'radio4'
             target: None,
             profile: None,
             firmware_version: None,
+            head_capable: None,
+            head_node_id: None,
+            head_pubkey: None,
+            head_raft_addr: None,
+            head_mgmt_endpoint: None,
+            head_http_addr: None,
         };
         let val = serde_json::to_value(&info).unwrap();
         assert_eq!(
@@ -1214,6 +1333,161 @@ config wifi-device 'radio4'
                 "radios": [{"name": "radio0", "path": "platform/soc/18000000.wifi", "band": "2g"}]
             })
         );
+    }
+
+    static HEAD_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct HeadEnvGuard;
+
+    impl HeadEnvGuard {
+        fn clear_all() -> Self {
+            for key in [
+                "HW_HEAD_STATE_DIR",
+                "HW_HEAD_NODE_ID",
+                "HW_HEAD_RAFT_ADDR",
+                "HW_HEAD_MGMT_ENDPOINT",
+                "HW_HEAD_HTTP_ADDR",
+            ] {
+                std::env::remove_var(key);
+            }
+            Self
+        }
+    }
+
+    impl Drop for HeadEnvGuard {
+        fn drop(&mut self) {
+            for key in [
+                "HW_HEAD_STATE_DIR",
+                "HW_HEAD_NODE_ID",
+                "HW_HEAD_RAFT_ADDR",
+                "HW_HEAD_MGMT_ENDPOINT",
+                "HW_HEAD_HTTP_ADDR",
+            ] {
+                std::env::remove_var(key);
+            }
+        }
+    }
+
+    fn assert_no_head_info(info: &DeviceInfo) {
+        assert_eq!(info.head_capable, None);
+        assert_eq!(info.head_node_id, None);
+        assert_eq!(info.head_pubkey, None);
+        assert_eq!(info.head_raft_addr, None);
+        assert_eq!(info.head_mgmt_endpoint, None);
+        assert_eq!(info.head_http_addr, None);
+        let val = serde_json::to_value(info).unwrap();
+        for key in [
+            "head_capable",
+            "head_node_id",
+            "head_pubkey",
+            "head_raft_addr",
+            "head_mgmt_endpoint",
+            "head_http_addr",
+        ] {
+            assert!(val.get(key).is_none(), "expected {key} to be omitted");
+        }
+    }
+
+    #[test]
+    fn discover_plain_wire_leaves_head_fields_none() {
+        let _lock = HEAD_ENV_LOCK.lock().unwrap();
+        let _guard = HeadEnvGuard::clear_all();
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(dir.path().to_str().unwrap());
+        fs::create_dir_all(paths.meminfo.parent().unwrap()).unwrap();
+        fs::write(&paths.meminfo, "MemTotal:         262144 kB\n").unwrap();
+
+        let info = discover(&paths);
+        assert_no_head_info(&info);
+    }
+
+    #[test]
+    fn discover_cohosted_head_with_env_overrides() {
+        let _lock = HEAD_ENV_LOCK.lock().unwrap();
+        let _guard = HeadEnvGuard::clear_all();
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(dir.path().to_str().unwrap());
+        let id_dir = paths.root.join("identity");
+        fs::create_dir_all(&id_dir).unwrap();
+        let static_pub = [0x42u8; 32];
+        fs::write(id_dir.join("static.pub"), static_pub).unwrap();
+        let expected_node_id = headwire_proto::id::node_id_from_pubkey(&static_pub);
+
+        let head_dir = dir.path().join("custom-head");
+        fs::create_dir_all(&head_dir).unwrap();
+        let pub_hex_lower = "ab".repeat(32);
+        fs::write(
+            head_dir.join("head.pub"),
+            format!("{}\n", pub_hex_lower.to_ascii_uppercase()),
+        )
+        .unwrap();
+
+        std::env::set_var("HW_HEAD_STATE_DIR", &head_dir);
+        std::env::set_var("HW_HEAD_RAFT_ADDR", "127.0.0.1:17790");
+        std::env::set_var("HW_HEAD_MGMT_ENDPOINT", "127.0.0.1:17788");
+        std::env::set_var("HW_HEAD_HTTP_ADDR", "127.0.0.1:18080");
+
+        let info = discover(&paths);
+        assert_eq!(info.head_capable, Some(true));
+        assert_eq!(info.head_node_id, Some(expected_node_id));
+        assert_eq!(info.head_pubkey.as_deref(), Some(pub_hex_lower.as_str()));
+        assert_eq!(info.head_raft_addr.as_deref(), Some("127.0.0.1:17790"));
+        assert_eq!(info.head_mgmt_endpoint.as_deref(), Some("127.0.0.1:17788"));
+        assert_eq!(info.head_http_addr.as_deref(), Some("127.0.0.1:18080"));
+
+        // Explicit HW_HEAD_NODE_ID >= 1 overrides static.pub derivation.
+        std::env::set_var("HW_HEAD_NODE_ID", "99");
+        let overridden = discover(&paths);
+        assert_eq!(overridden.head_node_id, Some(99));
+
+        // Invalid HW_HEAD_NODE_ID (0) falls back to static.pub derivation.
+        std::env::set_var("HW_HEAD_NODE_ID", "0");
+        let fallback = discover(&paths);
+        assert_eq!(fallback.head_node_id, Some(expected_node_id));
+
+        // Corrupt head.pub leaves all head_* fields None.
+        fs::write(head_dir.join("head.pub"), "not-valid-hex\n").unwrap();
+        let corrupt = discover(&paths);
+        assert_no_head_info(&corrupt);
+    }
+
+    #[test]
+    fn discover_head_requires_128mib_ram_without_state_dir_override() {
+        let _lock = HEAD_ENV_LOCK.lock().unwrap();
+        let _guard = HeadEnvGuard::clear_all();
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(dir.path().to_str().unwrap());
+        let head_bin = dir.path().join("usr/sbin/head");
+        fs::create_dir_all(head_bin.parent().unwrap()).unwrap();
+        fs::write(&head_bin, b"stub").unwrap();
+
+        let head_dir = paths.root.join("head");
+        fs::create_dir_all(&head_dir).unwrap();
+        let pub_hex = "cd".repeat(32);
+        fs::write(head_dir.join("head.pub"), format!("{pub_hex}\n")).unwrap();
+
+        let id_dir = paths.root.join("identity");
+        fs::create_dir_all(&id_dir).unwrap();
+        let static_pub = [0x24u8; 32];
+        fs::write(id_dir.join("static.pub"), static_pub).unwrap();
+        let expected_node_id = headwire_proto::id::node_id_from_pubkey(&static_pub);
+
+        fs::create_dir_all(paths.meminfo.parent().unwrap()).unwrap();
+        fs::write(&paths.meminfo, "MemTotal:         131071 kB\n").unwrap();
+        let low_ram = discover(&paths);
+        assert_no_head_info(&low_ram);
+
+        fs::write(&paths.meminfo, "MemTotal:         131072 kB\n").unwrap();
+        let enough_ram = discover(&paths);
+        assert_eq!(enough_ram.head_capable, Some(true));
+        assert_eq!(enough_ram.head_node_id, Some(expected_node_id));
+        assert_eq!(enough_ram.head_pubkey.as_deref(), Some(pub_hex.as_str()));
+        assert_eq!(enough_ram.head_raft_addr, None);
+        assert_eq!(enough_ram.head_mgmt_endpoint, None);
+        assert_eq!(enough_ram.head_http_addr, None);
     }
 
     #[test]

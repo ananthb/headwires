@@ -1537,6 +1537,23 @@ Two consequences worth stating rather than discovering:
   single-router deployment can be initialized (generation 1) and operated —
   upstream Wi-Fi STA joining, captive-portal toggling, Tailscale enrollment and
   status, and cellular uplink management — with zero SSH or CLI steps.
+- **Zero-touch co-hosted HA boot.** `headwire-head.init` (`START=50`) waits
+  for `headwire` to generate `static.pub`, derives a deterministic Raft
+  `node_id` from the WIRE's `wire_id` (`head node-id`, clamped to `>= 1`) and
+  management ULA advertise endpoints (`head mgmt-addr`), and selects founding
+  vs. joiner mode: when `raft.db` is absent and no remote `bootstrap.json`
+  exists, it writes a loopback seed, approves the local WIRE, and starts with
+  `--raft-bootstrap`; when a remote `bootstrap.json` exists without `raft.db`,
+  it starts without bootstrapping and waits to be assimilated; when `raft.db`
+  already exists, it resumes the cluster. `head` writes the X25519 public key
+  sidecar `head.pub` (mode `0644`, preserved across sysupgrade in
+  `/etc/headwire/head`) beside `head.key` (mode `0600`). When `head.pub` and
+  `/usr/sbin/head` are present on a router with at least 128 MiB RAM,
+  `headwire.device info` reports `head_capable: true` along with `head_node_id`,
+  `head_pubkey`, and (under prefixed test environments) `HW_HEAD_*` endpoint
+  overrides. On connect, the Raft leader automatically assimilates any
+  *approved* `head_capable` WIRE as a Raft learner without manual cluster API
+  calls.
 
 ### 7.4 More than one HEAD
 
@@ -1544,19 +1561,37 @@ One HEAD is the common deployment and stays first-class. Beyond that, HEADs
 form a **Raft cluster**: one leader takes writes, the rest replicate, and
 leadership moves on failure without anyone being told.
 
-**Cluster sizes are 1, 3 or 5.** Even sizes are refused rather than discouraged:
-four nodes tolerate the same single failure three do, while adding a node that
-can fail. This is not a tunable — there is no defensible fourth value.
+**Cluster sizes are 1, 3, 5 or 7.** Even sizes (and counts outside this set)
+are refused with HTTP `400` rather than discouraged: an even-sized quorum
+tolerates the same number of failures as the odd size below it while adding a
+node that can fail. For self-assimilating deployments, the leader scales the
+voter count automatically based on approved WIRE fleet size:
+
+- `<= 1,000` approved WIREs → target **3** voters
+- `1,001–10,000` approved WIREs → target **5** voters
+- `> 10,000` approved WIREs → target **7** voters
+
+As assimilated learners catch up with the leader's Raft log (within 8 entries),
+the leader promotes them in ascending `node_id` order to the largest valid odd
+voter count up to the target. Additional `head_capable` routers stay as warm
+non-voting learners (`change_membership(..., true)` retains learners rather
+than evicting them). When an approved co-hosted WIRE is revoked, the leader
+swaps a caught-up learner in to preserve quorum size — or steps down to the
+largest odd voter count below the current size while keeping itself in the
+quorum — before removing the revoked node from the cluster and pushing an
+updated `heads.signed`.
 
 **`openraft`** (`head/src/raft/`), with SQLite WAL-backed log and state machine
 storage (`raft.db`) and HTTP inter-HEAD Raft RPCs on port `7789` (`/raft/vote`,
 `/raft/append`, `/raft/snapshot`, `/raft/forward`, `/raft/add-member`,
 `/raft/elect`). Clustering activates when `head serve` receives `--node-id`
 (with `--raft-listen`, `--raft-advertise`, `--http-advertise`,
-`--mgmt-advertise`, and `--raft-bootstrap` on the founding node). Founding
-bootstrap replicates the cluster signing keys (`signing.key`, `dpp_csign.key`,
-`ft.key`) and any pre-existing `registry`, `intent`, and `rf_plans` state so a
-standalone HEAD promotes cleanly into a cluster. Consul and etcd both came up;
+`--mgmt-advertise`, and `--raft-bootstrap` on the founding node). On co-hosted
+OpenWrt routers, `headwire-head.init` supplies the deterministic `node_id`
+from `wire_id` automatically. Founding bootstrap replicates the cluster signing
+keys (`signing.key`, `dpp_csign.key`, `ft.key`) and any pre-existing
+`registry`, `intent`, and `rf_plans` state so a standalone HEAD promotes
+cleanly into a cluster. Consul and etcd both came up;
 both are *services*, and bundling either would mean running a second daemon
 in-process with its own RPC stack and dependency tree, which is not a single
 static binary in any sense that matters. What is actually wanted from them is an
@@ -1583,10 +1618,10 @@ constraint that governs the WIRE does not govern it.
 Pushing telemetry through Raft would turn a consensus log into an event
 firehose, and consensus is the wrong tool for data nobody needs to agree about.
 Instead: **every WIRE holds a session to every HEAD.** Sessions are cheap, the
-device dials out already (§6.1), and three sessions per WIRE at a few hundred
-WIREs is nothing. Each HEAD therefore ingests the full event stream directly and
-holds complete telemetry locally, with no replication and nothing lost when
-leadership moves.
+device dials out already (§6.1), and a handful of sessions per WIRE (three in
+a typical 3-voter site) at a few hundred WIREs is nothing. Each HEAD therefore
+ingests the full event stream directly and holds complete telemetry locally,
+with no replication and nothing lost when leadership moves.
 
 **WIREs know nothing about any of this.** No leader discovery, no redirect
 handling, no Raft awareness on the device — the agent dials the endpoints it
@@ -1598,11 +1633,13 @@ the kind of thing that leaks into a client if you let it.
 **Reads and writes.** Writes — intent changes, adoption approvals, RF plans —
 forward transparently over port `7789` (`/raft/forward`) to the leader and
 return once committed. Cluster membership and leadership control expose
-`GET /api/cluster`, `POST /api/cluster/add-member`,
-`POST /api/cluster/promote-voters` (refusing even voter counts with HTTP `400`),
-`POST /api/cluster/remove-member`, and `POST /api/cluster/step-down` (graceful
-leadership handoff without dropping WIRE sessions). Only the leader reconciles
-WIREs and pushes `wires.signed`, `heads.signed`, and `deny_mac_file` updates.
+`GET /api/cluster` (including `auto_ha`: `approved_wires`, `target_voters`,
+`caught_up_learners`, and `max_voters`), `POST /api/cluster/add-member`,
+`POST /api/cluster/promote-voters` (refusing even voter counts and sizes
+outside `1, 3, 5, 7` with HTTP `400`), `POST /api/cluster/remove-member`, and
+`POST /api/cluster/step-down` (graceful leadership handoff without dropping
+WIRE sessions). Only the leader reconciles WIREs and pushes `wires.signed`,
+`heads.signed`, and `deny_mac_file` updates.
 Reads split: replicated state is served locally by whichever HEAD the operator
 is talking to, so the UI works on any node; telemetry is local anyway. The
 staleness on a follower is bounded by Raft apply latency and is invisible at

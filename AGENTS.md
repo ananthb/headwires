@@ -55,6 +55,7 @@ headwires/
     src/{asu,controller,discovery,gateway,hcl,http,intent,raft,registry,render,rf,telemetry,ubus,upgrade}
   site/                     Elm + static assets — project site and documentation
   test/
+    auto-ha/                zero-touch self-assimilating HA E2E suite (3 co-hosted HEAD+WIRE routers, zero `/api/cluster/*` calls)
     bench/                  manual hardware bench drivers (`hw-bench`, `verify-dpp-4addr.sh`)
     cluster/                full Phase 7 HEAD clustering E2E suite (3-node Raft cluster ↔ `ubusd` ↔ unified `headwire`)
     fabric/                 full Phase 3 wired fabric E2E suite (`head serve` ↔ `headwire` ↔ two `headwire-fabric` daemons on `--sim-bus`)
@@ -96,8 +97,9 @@ ever; that is upstream ASU's job.
 | Full Phase 5 RF & roaming E2E suite | `nix develop --command sh test/rf/run.sh` |
 | Full Phase 6 upgrades & telemetry E2E suite | `nix develop --command sh test/phase6/run.sh` |
 | Full Phase 7 HEAD clustering E2E suite | `nix develop --command sh test/cluster/run.sh` |
+| Zero-touch auto-HA clustering E2E suite | `nix develop --command sh test/auto-ha/run.sh` |
 | OpenWrt `.apk` packaging | `nix run .#sdk -- feed/sdk-build.sh` |
-| Shell lint | `shellcheck test/safety/run.sh test/interop/run.sh test/serve/run.sh test/fabric/run.sh test/wifi/run.sh test/rf/run.sh test/phase6/run.sh test/cluster/run.sh test/bench/verify-dpp-4addr.sh feed/sdk-build.sh deploy/feed/build-feed.sh site/scripts/build-frontend.sh feed/headwire/files/headwire-apply feed/headwire-fabric/files/headwire-promote feed/headwire-fabric/files/headwire-demote feed/headwire-fabric/files/headwire-degrade` |
+| Shell lint | `shellcheck test/safety/run.sh test/interop/run.sh test/serve/run.sh test/fabric/run.sh test/wifi/run.sh test/rf/run.sh test/phase6/run.sh test/cluster/run.sh test/auto-ha/run.sh test/bench/verify-dpp-4addr.sh feed/sdk-build.sh deploy/feed/build-feed.sh site/scripts/build-frontend.sh feed/head/files/headwire-head.init feed/headwire/files/headwire-apply feed/headwire-fabric/files/headwire-promote feed/headwire-fabric/files/headwire-demote feed/headwire-fabric/files/headwire-degrade` |
 
 ## Hard invariants
 
@@ -281,12 +283,24 @@ assumption and leave it unmarked.
     `head telemetry metrics`.
   Verified on host by `test/phase6/run.sh`.
 - **Phase 7 (HEAD Clustering — `head/src/raft/`, `heads.signed`):**
-  - `openraft` Raft cluster (`1`/`3`/`5` voters; even sizes refused with HTTP
-    `400`), SQLite WAL log and state machine storage (`raft.db`), and HTTP
-    inter-HEAD RPCs + write forwarding on port `7789`.
+  - `openraft` Raft cluster (`1`/`3`/`5`/`7` voters; even sizes and counts
+    outside this set refused with HTTP `400`), SQLite WAL log and state machine
+    storage (`raft.db`), and HTTP inter-HEAD RPCs + write forwarding on port
+    `7789`.
   - Founding bootstrap replicates cluster keys (`signing.key`, `dpp_csign.key`,
     `ft.key`) and any pre-existing `registry`, `intent`, and `rf_plans` state;
     telemetry and image caches remain local per node.
+  - Zero-touch self-assimilating co-hosted HA: `headwire-head.init` (`START=50`)
+    derives deterministic `node_id` (`head node-id`) and management ULA
+    advertise endpoints (`head mgmt-addr`) from `static.pub` and chooses
+    founding vs. joiner mode automatically; `head` persists `head.pub`
+    alongside `head.key`; `headwire.device info` reports `head_capable` (128 MiB
+    RAM + `/usr/sbin/head` + `head.pub`, or `HW_HEAD_*` overrides in prefixed
+    tests). Approved `head_capable` WIREs are assimilated as Raft learners on
+    connect, promoted automatically based on approved fleet size (`<= 1,000` →
+    3 voters, `1,001–10,000` → 5 voters, `> 10,000` → 7 voters) while retaining
+    extra nodes as warm non-voting learners, and replaced (or stepped down to
+    an odd count keeping the leader) before removal on revocation.
   - Dynamic `heads.signed` push via `headwire.device update_heads` (inspected
     via `headwire.device heads_status`), persisted at
     `/etc/headwire/heads.signed` (kept in `keep.d-headwire`), opening sessions
@@ -295,12 +309,12 @@ assumption and leave it unmarked.
     forwarding, HTTP `503` on writes under quorum loss (with local reads
     returning `200`), and graceful leadership transfer via
     `POST /api/cluster/step-down` without dropping WIRE sessions.
-  - HTTP API: `GET /api/cluster`, `POST /api/cluster/add-member`,
-    `POST /api/cluster/promote-voters`, `POST /api/cluster/remove-member`, and
-    `POST /api/cluster/step-down`; CLI flags: `--node-id`, `--raft-listen`,
-    `--raft-advertise`, `--http-advertise`, `--mgmt-advertise`, and
-    `--raft-bootstrap`.
-  Verified on host by `test/cluster/run.sh`.
+  - HTTP API: `GET /api/cluster` (including `auto_ha` status),
+    `POST /api/cluster/add-member`, `POST /api/cluster/promote-voters`,
+    `POST /api/cluster/remove-member`, and `POST /api/cluster/step-down`; CLI
+    flags: `--node-id`, `--raft-listen`, `--raft-advertise`,
+    `--http-advertise`, `--mgmt-advertise`, and `--raft-bootstrap`.
+  Verified on host by `test/cluster/run.sh` and `test/auto-ha/run.sh`.
 - **Hardware:** OpenWrt 25.12.5 SDK `.apk` packaging (`feed/sdk-build.sh`)
   targets `mediatek/filogic` (packaging `headwire`, `headwire-fabric`,
   `headwire-wifi`, `headwire-base`, and co-hosted `head`); bench is three
