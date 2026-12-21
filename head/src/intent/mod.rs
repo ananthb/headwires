@@ -6,7 +6,7 @@
 
 mod store;
 
-pub use store::{Generation, NoGenerationsError, Store};
+pub use store::{Generation, IntentSnapshot, NoGenerationsError, Store, StoredGeneration};
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};

@@ -14,7 +14,9 @@ use headwire_proto::ubus::{
 use serde_json::{Map, Value};
 
 pub use bootcount::{arm_stable, boot_sequence, bootcount_clear, bootcount_read};
-pub use store::{rollback_read, rollback_record, store_init, Paths, RollbackRecord};
+pub use store::{
+    decode_b64_capped, rollback_read, rollback_record, store_init, Paths, RollbackRecord,
+};
 
 use store::{
     decode_tarball_b64, hw_reboot, link_target, manifest_read_generation, store_apply,

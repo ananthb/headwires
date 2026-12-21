@@ -34,7 +34,7 @@ fn read_exact_32(path: &Path) -> Option<[u8; 32]> {
     Some(out)
 }
 
-fn write_atomic(path: &Path, buf: &[u8], mode: u32) -> Result<()> {
+pub(crate) fn write_atomic(path: &Path, buf: &[u8], mode: u32) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .with_context(|| format!("create directory {}", parent.display()))?;

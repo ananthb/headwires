@@ -11,6 +11,7 @@ use anyhow::{bail, Context, Result};
 use chrono::{SecondsFormat, Utc};
 use rand::RngCore;
 use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::rf::planner::{RfPlan, WireTelemetry};
@@ -33,10 +34,24 @@ CREATE TABLE IF NOT EXISTS plans (
 #[derive(Zeroize, ZeroizeOnDrop)]
 struct FtMasterKey([u8; 32]);
 
+/// StoredRfPlan captures one row of the `plans` table for Raft snapshots (§7.4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredRfPlan {
+    pub version: u64,
+    pub computed_at: String,
+    pub plan_json: String,
+}
+
+/// RfPlanSnapshot captures replicated RF plans ONLY; telemetry stays local (§7.4).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RfPlanSnapshot {
+    pub plans: Vec<StoredRfPlan>,
+}
+
 /// Persistent store for §7.1 RF telemetry/plans and §7.2 FT key derivation material.
 pub struct RfStore {
     db: Mutex<Connection>,
-    ft_master: FtMasterKey,
+    ft_master: Mutex<FtMasterKey>,
 }
 
 impl RfStore {
@@ -54,13 +69,24 @@ impl RfStore {
         conn.execute_batch(SCHEMA).context("rf schema")?;
         Ok(Self {
             db: Mutex::new(conn),
-            ft_master,
+            ft_master: Mutex::new(ft_master),
         })
     }
 
-    /// Returns the 32-byte FT master secret used to derive pairwise R0/R1 keys.
-    pub fn ft_secret(&self) -> &[u8; 32] {
-        &self.ft_master.0
+    /// Returns a copy of the 32-byte FT master secret used to derive pairwise R0/R1 keys.
+    pub fn ft_secret(&self) -> [u8; 32] {
+        self.ft_master.lock().expect("rf ft_key mutex poisoned").0
+    }
+
+    /// Atomically persists the cluster-shared FT master secret at `state_dir/ft.key`
+    /// (mode `0600`) and updates the in-memory secret, zeroizing the old key.
+    pub fn replace_ft_secret(&self, secret: [u8; 32], state_dir: &Path) -> Result<()> {
+        create_dir_0700(state_dir)?;
+        write_ft_key_atomic(&state_dir.join("ft.key"), &secret)?;
+        let mut guard = self.ft_master.lock().expect("rf ft_key mutex poisoned");
+        guard.0.zeroize();
+        guard.0 = secret;
+        Ok(())
     }
 
     /// Upserts the latest survey telemetry snapshot for `t.wire_id`.
@@ -137,10 +163,86 @@ impl RfStore {
         tx.commit()?;
         Ok(version)
     }
+
+    /// Exports only the replicated `plans` table; telemetry stays strictly local (§7.4).
+    pub fn export_snapshot(&self) -> Result<RfPlanSnapshot> {
+        let conn = self.db.lock().expect("rf store mutex poisoned");
+        let mut stmt =
+            conn.prepare("SELECT version, computed_at, plan_json FROM plans ORDER BY version ASC")?;
+        let rows = stmt.query_map([], |row| {
+            let version: i64 = row.get(0)?;
+            Ok(StoredRfPlan {
+                version: version as u64,
+                computed_at: row.get(1)?,
+                plan_json: row.get(2)?,
+            })
+        })?;
+        let mut plans = Vec::new();
+        for r in rows {
+            plans.push(r?);
+        }
+        Ok(RfPlanSnapshot { plans })
+    }
+
+    /// Atomically replaces the `plans` table from a Raft snapshot; telemetry is untouched (§7.4).
+    pub fn import_snapshot(&self, snap: &RfPlanSnapshot) -> Result<()> {
+        let mut conn = self.db.lock().expect("rf store mutex poisoned");
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM plans", [])?;
+        for p in &snap.plans {
+            tx.execute(
+                "INSERT INTO plans (version, computed_at, plan_json) VALUES (?1, ?2, ?3)",
+                params![p.version as i64, &p.computed_at, &p.plan_json],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
 }
 
 fn now() -> String {
     Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true)
+}
+
+fn write_ft_key_atomic(path: &Path, secret: &[u8; 32]) -> Result<()> {
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    create_dir_0700(dir)?;
+
+    let pid = std::process::id();
+    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = dir.join(format!(".ft-key-{pid}-{seq}"));
+
+    let write_res = (|| -> Result<()> {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts
+            .open(&tmp_path)
+            .with_context(|| format!("create temp FT key {}", tmp_path.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
+        file.write_all(secret)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err).with_context(|| format!("rename FT key to {}", path.display()));
+    }
+    Ok(())
 }
 
 fn load_or_create_ft_key(path: &Path) -> Result<FtMasterKey> {
@@ -160,47 +262,9 @@ fn load_or_create_ft_key(path: &Path) -> Result<FtMasterKey> {
             Ok(key)
         }
         Err(e) if e.kind() == ErrorKind::NotFound => {
-            let dir = path.parent().unwrap_or_else(|| Path::new("."));
-            create_dir_0700(dir)?;
-
             let mut key = FtMasterKey([0u8; 32]);
             rand::rngs::OsRng.fill_bytes(&mut key.0);
-
-            let pid = std::process::id();
-            let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-            let tmp_path = dir.join(format!(".ft-key-{pid}-{seq}"));
-
-            let write_res = (|| -> Result<()> {
-                let mut opts = OpenOptions::new();
-                opts.write(true).create_new(true);
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::OpenOptionsExt;
-                    opts.mode(0o600);
-                }
-                let mut file = opts
-                    .open(&tmp_path)
-                    .with_context(|| format!("create temp FT key {}", tmp_path.display()))?;
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    file.set_permissions(fs::Permissions::from_mode(0o600))?;
-                }
-                file.write_all(&key.0)?;
-                file.sync_all()?;
-                Ok(())
-            })();
-
-            if let Err(err) = write_res {
-                let _ = fs::remove_file(&tmp_path);
-                return Err(err);
-            }
-
-            if let Err(err) = fs::rename(&tmp_path, path) {
-                let _ = fs::remove_file(&tmp_path);
-                return Err(err).with_context(|| format!("rename FT key to {}", path.display()));
-            }
-
+            write_ft_key_atomic(path, &key.0)?;
             Ok(key)
         }
         Err(e) => Err(e.into()),
@@ -239,7 +303,7 @@ mod tests {
     fn store_persists_ft_key_telemetry_and_plans() {
         let dir = TempDir::new().unwrap();
         let store = RfStore::open(dir.path()).unwrap();
-        let secret = *store.ft_secret();
+        let secret = store.ft_secret();
         assert_ne!(secret, [0u8; 32]);
 
         #[cfg(unix)]
@@ -331,7 +395,7 @@ mod tests {
         // Re-opening preserves ft.key, telemetry, and plans.
         drop(store);
         let reopened = RfStore::open(dir.path()).unwrap();
-        assert_eq!(reopened.ft_secret(), &secret);
+        assert_eq!(reopened.ft_secret(), secret);
         assert_eq!(reopened.all_telemetry().unwrap().len(), 2);
         assert_eq!(reopened.latest_plan().unwrap().unwrap().version, 2);
 
@@ -349,5 +413,60 @@ mod tests {
         let dir = TempDir::new().unwrap();
         fs::write(dir.path().join("ft.key"), [0u8; 16]).unwrap();
         assert!(RfStore::open(dir.path()).is_err());
+    }
+
+    #[test]
+    fn store_snapshot_replicates_plans_only_and_replaces_ft_key() {
+        let dir1 = TempDir::new().unwrap();
+        let dir2 = TempDir::new().unwrap();
+        let s1 = RfStore::open(dir1.path()).unwrap();
+        let s2 = RfStore::open(dir2.path()).unwrap();
+
+        let local_t = WireTelemetry {
+            wire_id: "010203040509".to_string(),
+            radios: vec![],
+        };
+        s2.record_telemetry(&local_t).unwrap();
+        s1.record_telemetry(&WireTelemetry {
+            wire_id: "010203040501".to_string(),
+            radios: vec![],
+        })
+        .unwrap();
+
+        let plan = RfPlan {
+            version: 0,
+            computed_at: "2026-01-02T03:00:00Z".to_string(),
+            backhaul_channel: Some(149),
+            backhaul_band: Some("5g".to_string()),
+            assignments: BTreeMap::new(),
+        };
+        s1.save_plan(&plan).unwrap();
+
+        let snap = s1.export_snapshot().unwrap();
+        let shared_ft = s1.ft_secret();
+        s2.replace_ft_secret(shared_ft, dir2.path()).unwrap();
+        s2.import_snapshot(&snap).unwrap();
+
+        assert_eq!(s2.ft_secret(), shared_ft);
+        assert_eq!(s2.latest_plan().unwrap().unwrap().version, 1);
+        // Telemetry on node 2 must remain strictly local.
+        let t2 = s2.all_telemetry().unwrap();
+        assert_eq!(t2.len(), 1);
+        assert_eq!(t2[0].wire_id, "010203040509");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(dir2.path().join("ft.key"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        drop(s2);
+        let reopened = RfStore::open(dir2.path()).unwrap();
+        assert_eq!(reopened.ft_secret(), shared_ft);
     }
 }

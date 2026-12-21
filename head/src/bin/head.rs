@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, Write};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
@@ -12,7 +13,7 @@ use serde::Serialize;
 use tokio::sync::watch;
 use tracing_subscriber::EnvFilter;
 
-use head::{asu, controller, gateway, hcl, intent, registry, render, rf, telemetry, upgrade};
+use head::{asu, controller, gateway, hcl, intent, raft, registry, render, rf, telemetry, upgrade};
 
 #[derive(Parser)]
 #[command(name = "head", about = "Headwires controller")]
@@ -65,6 +66,24 @@ struct ServeArgs {
     /// Disable mDNS service announcement
     #[arg(long = "no-mdns")]
     no_mdns: bool,
+    /// Raft node ID (enables multi-HEAD clustering when set)
+    #[arg(long = "node-id")]
+    node_id: Option<u64>,
+    /// TCP listen address for inter-HEAD Raft RPCs
+    #[arg(long = "raft-listen", default_value_t = SocketAddr::from(([0, 0, 0, 0], raft::DEFAULT_RAFT_PORT)))]
+    raft_listen: SocketAddr,
+    /// Advertised host:port for inter-HEAD Raft RPCs (defaults to --raft-listen, using 127.0.0.1 if unspecified)
+    #[arg(long = "raft-advertise")]
+    raft_advertise: Option<String>,
+    /// Advertised host:port for the local HTTP API (defaults to --http)
+    #[arg(long = "http-advertise")]
+    http_advertise: Option<String>,
+    /// Advertised host:port for WIRE management connections (defaults to --listen)
+    #[arg(long = "mgmt-advertise")]
+    mgmt_advertise: Option<String>,
+    /// Initialize a single-node Raft cluster on first boot if Raft state is empty
+    #[arg(long = "raft-bootstrap")]
+    raft_bootstrap: bool,
 }
 
 #[derive(Args)]
@@ -325,7 +344,7 @@ async fn main() {
 
     let res = match cli.command {
         Commands::Serve(args) => run_serve(args).await,
-        Commands::Bootstrap(args) => run_bootstrap(args),
+        Commands::Bootstrap(args) => run_bootstrap(args).await,
         Commands::Registry(args) => run_registry(args),
         Commands::Intent(args) => run_intent(args),
         Commands::Render(args) => run_render(args),
@@ -348,13 +367,48 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
         None => None,
     };
 
-    let ctrl = std::sync::Arc::new(controller::Controller::open(controller::Config {
-        state_dir: args.state,
-        site_id: args.site,
-        device,
-        device_for: None,
-        disable_discovery: args.no_mdns,
-    })?);
+    let cluster = args.node_id.map(|node_id| {
+        let raft_listen = args.raft_listen.to_string();
+        let raft_advertise = args
+            .raft_advertise
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| derive_advertise_addr(&raft_listen));
+        let http_advertise = args
+            .http_advertise
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| args.http.as_deref().map(derive_advertise_addr))
+            .unwrap_or_default();
+        let mgmt_advertise = args
+            .mgmt_advertise
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| derive_advertise_addr(&args.listen));
+        raft::ClusterConfig {
+            node_id,
+            site_id: args.site.clone(),
+            state_dir: args.state.clone(),
+            raft_listen,
+            raft_advertise,
+            http_advertise,
+            mgmt_advertise,
+            head_pubkey: [0u8; 32],
+            bootstrap: args.raft_bootstrap,
+        }
+    });
+
+    let ctrl = std::sync::Arc::new(
+        controller::Controller::open(controller::Config {
+            state_dir: args.state,
+            site_id: args.site,
+            device,
+            device_for: None,
+            disable_discovery: args.no_mdns,
+            cluster,
+        })
+        .await?,
+    );
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let signal_tx = shutdown_tx.clone();
@@ -411,14 +465,36 @@ async fn wait_for_shutdown_signal() {
     }
 }
 
-fn run_bootstrap(args: BootstrapArgs) -> Result<()> {
+fn derive_advertise_addr(listen: &str) -> String {
+    let trimmed = listen.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if trimmed.starts_with(':') {
+        return format!("127.0.0.1{trimmed}");
+    }
+    if let Ok(addr) = trimmed.parse::<SocketAddr>() {
+        if addr.ip().is_unspecified() {
+            return if addr.is_ipv6() {
+                format!("[::1]:{}", addr.port())
+            } else {
+                format!("127.0.0.1:{}", addr.port())
+            };
+        }
+    }
+    trimmed.to_string()
+}
+
+async fn run_bootstrap(args: BootstrapArgs) -> Result<()> {
     let ctrl = controller::Controller::open(controller::Config {
         state_dir: args.state,
         site_id: args.site.clone(),
         device: None,
         device_for: None,
         disable_discovery: true,
-    })?;
+        cluster: None,
+    })
+    .await?;
 
     let endpoints: Vec<String> = args
         .endpoints
@@ -795,4 +871,56 @@ fn create_dir_0700(dir: &Path) -> Result<()> {
         fs::create_dir_all(dir)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn serve_cli_parses_cluster_flags() {
+        let cli = Cli::try_parse_from([
+            "head",
+            "serve",
+            "--state",
+            "/tmp/s",
+            "--site",
+            "site1",
+            "--listen",
+            ":7788",
+            "--http",
+            "0.0.0.0:8080",
+            "--node-id",
+            "2",
+            "--raft-listen",
+            "0.0.0.0:7799",
+            "--raft-advertise",
+            "10.0.0.2:7799",
+            "--http-advertise",
+            "10.0.0.2:8080",
+            "--mgmt-advertise",
+            "10.0.0.2:7788",
+            "--raft-bootstrap",
+        ])
+        .unwrap();
+
+        let Commands::Serve(args) = cli.command else {
+            panic!("expected Serve subcommand");
+        };
+        assert_eq!(args.node_id, Some(2));
+        assert_eq!(args.raft_listen.to_string(), "0.0.0.0:7799");
+        assert_eq!(args.raft_advertise.as_deref(), Some("10.0.0.2:7799"));
+        assert_eq!(args.http_advertise.as_deref(), Some("10.0.0.2:8080"));
+        assert_eq!(args.mgmt_advertise.as_deref(), Some("10.0.0.2:7788"));
+        assert!(args.raft_bootstrap);
+    }
+
+    #[test]
+    fn derive_advertise_addr_normalizes_unspecified() {
+        assert_eq!(derive_advertise_addr(":7788"), "127.0.0.1:7788");
+        assert_eq!(derive_advertise_addr("0.0.0.0:7789"), "127.0.0.1:7789");
+        assert_eq!(derive_advertise_addr("[::]:7789"), "[::1]:7789");
+        assert_eq!(derive_advertise_addr("10.0.0.1:7789"), "10.0.0.1:7789");
+        assert_eq!(derive_advertise_addr(""), "");
+    }
 }

@@ -1548,14 +1548,22 @@ leadership moves on failure without anyone being told.
 four nodes tolerate the same single failure three do, while adding a node that
 can fail. This is not a tunable — there is no defensible fourth value.
 
-**`openraft`**, with SQLite-backed log and state machine storage. Consul
-and etcd both came up; both are *services*, and bundling either would mean
-running a second daemon in-process with its own RPC stack and dependency tree,
-which is not a single static binary in any sense that matters. What is actually
-wanted from them is an embedded consensus library. `openraft` provides an async
-Rust Raft core with snapshotting, membership changes and pluggable network and
-storage traits. The pattern of a SQLite state machine behind Raft is
-well-travelled; rqlite is exactly this shape.
+**`openraft`** (`head/src/raft/`), with SQLite WAL-backed log and state machine
+storage (`raft.db`) and HTTP inter-HEAD Raft RPCs on port `7789` (`/raft/vote`,
+`/raft/append`, `/raft/snapshot`, `/raft/forward`, `/raft/add-member`,
+`/raft/elect`). Clustering activates when `head serve` receives `--node-id`
+(with `--raft-listen`, `--raft-advertise`, `--http-advertise`,
+`--mgmt-advertise`, and `--raft-bootstrap` on the founding node). Founding
+bootstrap replicates the cluster signing keys (`signing.key`, `dpp_csign.key`,
+`ft.key`) and any pre-existing `registry`, `intent`, and `rf_plans` state so a
+standalone HEAD promotes cleanly into a cluster. Consul and etcd both came up;
+both are *services*, and bundling either would mean running a second daemon
+in-process with its own RPC stack and dependency tree, which is not a single
+static binary in any sense that matters. What is actually wanted from them is an
+embedded consensus library. `openraft` provides an async Rust Raft core with
+snapshotting, membership changes and pluggable network and storage traits. The
+pattern of a SQLite state machine behind Raft is well-travelled; rqlite is
+exactly this shape.
 
 This is the HEAD's first external dependency of any weight, which is worth
 noticing given how hard §3 works to keep the device side thin. The asymmetry is
@@ -1588,27 +1596,38 @@ happened, which is the point: §4 keeps the device dumb, and consensus is exactl
 the kind of thing that leaks into a client if you let it.
 
 **Reads and writes.** Writes — intent changes, adoption approvals, RF plans —
-forward to the leader and return once committed. Reads split: replicated state
-is served locally by whichever HEAD the operator is talking to, so the UI works
-on any node; telemetry is local anyway. The staleness on a follower is bounded
-by Raft apply latency and is invisible at human timescales. Anything needing
-read-your-writes reads from the leader.
+forward transparently over port `7789` (`/raft/forward`) to the leader and
+return once committed. Cluster membership and leadership control expose
+`GET /api/cluster`, `POST /api/cluster/add-member`,
+`POST /api/cluster/promote-voters` (refusing even voter counts with HTTP `400`),
+`POST /api/cluster/remove-member`, and `POST /api/cluster/step-down` (graceful
+leadership handoff without dropping WIRE sessions). Only the leader reconciles
+WIREs and pushes `wires.signed`, `heads.signed`, and `deny_mac_file` updates.
+Reads split: replicated state is served locally by whichever HEAD the operator
+is talking to, so the UI works on any node; telemetry is local anyway. The
+staleness on a follower is bounded by Raft apply latency and is invisible at
+human timescales. Anything needing read-your-writes reads from the leader.
 
-**Quorum loss is not an outage.** Lose the majority and writes stop: no intent
-changes, no adoptions, no RF re-plans. Networking is untouched, WIREs run their
-last-applied config indefinitely, the fabric re-forms without any HEAD at all,
-and telemetry keeps arriving at every surviving node. This is the same
-degradation §7's availability note already promised, arrived at from a different
-direction — a HEAD cluster that cannot agree is exactly as harmful as no HEAD,
-which is to say barely.
+**Quorum loss is not an outage.** Lose the majority and writes return HTTP
+`503`: no intent changes, no adoptions, no RF re-plans. Local reads
+(`/api/status`, `/api/cluster`, `/api/telemetry`) continue returning HTTP `200`,
+networking is untouched, WIREs run their last-applied config indefinitely, the
+fabric re-forms without any HEAD at all, and telemetry keeps arriving at every
+surviving node. This is the same degradation §7's availability note already
+promised, arrived at from a different direction — a HEAD cluster that cannot
+agree is exactly as harmful as no HEAD, which is to say barely.
 
 **Cluster identity.** Each HEAD has its own X25519 static for Noise sessions;
 nothing about that is shared. Membership reaches WIREs as **`heads.signed`** — a
 monotonically versioned list of `(head_id, static.pub, endpoint)`, Ed25519
-signed, rejected below the version already held. That is deliberately the same
-machinery as `wires.signed` (§5.10): it carries no secrets, so any WIRE can
-relay it, and adding or removing a HEAD propagates across the fabric even while
-part of the cluster is down.
+signed, rejected below the version already held. The leader pushes updates via
+`headwire.device update_heads` (inspected via `headwire.device heads_status`),
+and the agent persists `/etc/headwire/heads.signed` (preserved across
+sysupgrade via `keep.d-headwire`) and immediately opens sessions to newly added
+HEADs without restarting. That is deliberately the same machinery as
+`wires.signed` (§5.10): it carries no secrets, so any WIRE can relay it, and
+adding or removing a HEAD propagates across the fabric even while part of the
+cluster is down.
 
 The Ed25519 signing key behind both lists is **cluster-scoped and held by every
 member**, established at cluster formation and replicated through Raft. This is
@@ -1654,7 +1673,7 @@ private signing domains).
 **On-device config preservation (`keep_config=true`).** `head` invokes `flash`
 with `keep_config=true` so OpenWrt `sysupgrade` preserves only the files listed
 in `keep.d-headwire` (`/etc/headwire/bootstrap.json`, `/etc/headwire/identity`,
-and `/etc/headwire/wires.signed`). `/etc/headwire/config/` and
+`/etc/headwire/wires.signed`, and `/etc/headwire/heads.signed`). `/etc/headwire/config/` and
 `/etc/headwire/bootcount` are intentionally excluded from `keep.d-headwire`, and
 the HEAD re-pushes `/etc/config/*` wholesale once the WIRE reconnects — so no
 stale config generation or pre-upgrade boot counter survives a firmware upgrade.
@@ -1968,8 +1987,9 @@ a cluster that did not exist when its image was built.
   device running a five-node cluster that is five sessions, and the memory and
   wakeup cost needs measuring rather than assuming.
 - **Session survival across leader change.** §7.4 claims a WIRE cannot tell
-  leadership moved. Confirm no session is dropped, no reconnect happens, and no
-  config push is lost mid-flight when the leader steps down.
+  leadership moved. Host-verified by `test/cluster/run.sh`; confirm on hardware
+  that no session is dropped, no reconnect happens, and no config push is lost
+  mid-flight when the leader steps down.
 - **A co-hosted HEAD under §2.4's OOM ordering.** The HEAD is a large resident
   process on a device whose OOM order was designed without it. Confirm it sits
   below `headwire` and the fabric daemon in practice and not merely in

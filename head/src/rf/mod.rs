@@ -15,4 +15,4 @@ pub use roaming::{
     operating_class_and_phy, pairwise_ft_key, wpa_key_mgmt_for_ft, BssRoamingConfig,
     SiteRoamingPlan, WireRoamingConfig,
 };
-pub use store::RfStore;
+pub use store::{RfPlanSnapshot, RfStore, StoredRfPlan};

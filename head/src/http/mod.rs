@@ -33,8 +33,16 @@ struct ApiError(StatusCode, String);
 
 impl ApiError {
     fn from_anyhow(err: anyhow::Error, default_status: StatusCode) -> Self {
-        let status = if err.chain().any(|e| e.is::<NoConnectedWireError>()) {
+        let status = if err
+            .chain()
+            .any(|e| e.is::<NoConnectedWireError>() || e.is::<crate::raft::NoQuorumError>())
+        {
             StatusCode::SERVICE_UNAVAILABLE
+        } else if err
+            .chain()
+            .any(|e| e.is::<crate::raft::InvalidClusterSizeError>())
+        {
+            StatusCode::BAD_REQUEST
         } else if err.chain().any(|e| {
             e.is::<NoGenerationsError>()
                 || e.is::<IntentAlreadyInitializedError>()
@@ -196,6 +204,28 @@ struct AbortUpgradeRequest {
     run_id: String,
 }
 
+#[derive(Debug, Deserialize)]
+struct ClusterAddMemberRequest {
+    node_id: u64,
+    pubkey: String,
+    mgmt_endpoint: String,
+    raft_addr: String,
+    http_addr: String,
+    by: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ClusterPromoteVotersRequest {
+    voter_ids: Vec<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ClusterRemoveMemberRequest {
+    node_id: u64,
+    head_id: String,
+    by: Option<String>,
+}
+
 /// Builds the axum [`Router`] for the local HEAD HTTP UI/API.
 pub fn router(ctrl: Arc<Controller>) -> Router {
     Router::new()
@@ -226,6 +256,11 @@ pub fn router(ctrl: Arc<Controller>) -> Router {
         .route("/api/upgrades/:run_id", get(upgrades_get))
         .route("/api/upgrades/start", post(upgrades_start))
         .route("/api/upgrades/abort", post(upgrades_abort))
+        .route("/api/cluster", get(cluster_status))
+        .route("/api/cluster/add-member", post(cluster_add_member))
+        .route("/api/cluster/promote-voters", post(cluster_promote_voters))
+        .route("/api/cluster/remove-member", post(cluster_remove_member))
+        .route("/api/cluster/step-down", post(cluster_step_down))
         .with_state(ctrl)
 }
 
@@ -623,6 +658,70 @@ async fn upgrades_abort(
     Ok(Json(json!({ "run_id": run_id, "aborted": aborted })))
 }
 
+async fn cluster_status(State(ctrl): State<Arc<Controller>>) -> impl IntoResponse {
+    Json(ctrl.cluster_status())
+}
+
+async fn cluster_add_member(
+    State(ctrl): State<Arc<Controller>>,
+    Json(req): Json<ClusterAddMemberRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let by = req
+        .by
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("local-ui");
+    let meta = crate::raft::HeadNodeMeta {
+        raft_addr: req.raft_addr.trim().to_string(),
+        http_addr: req.http_addr.trim().to_string(),
+        mgmt_endpoint: req.mgmt_endpoint.trim().to_string(),
+        pubkey_hex: req.pubkey.trim().to_string(),
+    };
+    let status = ctrl
+        .cluster_add_member(req.node_id, meta, by)
+        .await
+        .map_err(|e| ApiError::from_anyhow(e, StatusCode::BAD_REQUEST))?;
+    Ok(Json(status))
+}
+
+async fn cluster_promote_voters(
+    State(ctrl): State<Arc<Controller>>,
+    Json(req): Json<ClusterPromoteVotersRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let status = ctrl
+        .cluster_promote_voters(req.voter_ids)
+        .await
+        .map_err(|e| ApiError::from_anyhow(e, StatusCode::BAD_REQUEST))?;
+    Ok(Json(status))
+}
+
+async fn cluster_remove_member(
+    State(ctrl): State<Arc<Controller>>,
+    Json(req): Json<ClusterRemoveMemberRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let by = req
+        .by
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("local-ui");
+    let status = ctrl
+        .cluster_remove_member(req.node_id, req.head_id.trim(), by)
+        .await
+        .map_err(|e| ApiError::from_anyhow(e, StatusCode::BAD_REQUEST))?;
+    Ok(Json(status))
+}
+
+async fn cluster_step_down(
+    State(ctrl): State<Arc<Controller>>,
+) -> Result<impl IntoResponse, ApiError> {
+    ctrl.cluster_step_down()
+        .await
+        .map_err(|e| ApiError::from_anyhow(e, StatusCode::BAD_REQUEST))?;
+    Ok(Json(json!({ "status": "ok" })))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -668,7 +767,9 @@ mod tests {
                 device: None,
                 device_for: None,
                 disable_discovery: true,
+                cluster: None,
             })
+            .await
             .unwrap(),
         );
 
@@ -821,7 +922,9 @@ mod tests {
                 device: None,
                 device_for: None,
                 disable_discovery: true,
+                cluster: None,
             })
+            .await
             .unwrap(),
         );
 
@@ -1068,7 +1171,9 @@ mod tests {
                 device: None,
                 device_for: None,
                 disable_discovery: true,
+                cluster: None,
             })
+            .await
             .unwrap(),
         );
 
@@ -1298,7 +1403,9 @@ mod tests {
                 device: None,
                 device_for: None,
                 disable_discovery: true,
+                cluster: None,
             })
+            .await
             .unwrap(),
         );
 
@@ -1508,7 +1615,9 @@ mod tests {
                 device: None,
                 device_for: None,
                 disable_discovery: true,
+                cluster: None,
             })
+            .await
             .unwrap(),
         );
 
@@ -1813,7 +1922,9 @@ mod tests {
                 }),
                 device_for: None,
                 disable_discovery: true,
+                cluster: None,
             })
+            .await
             .unwrap(),
         );
 
@@ -1922,8 +2033,8 @@ mod tests {
             .text()
             .await
             .unwrap();
-        let k_ab = crate::rf::pairwise_ft_key(ctrl.rf.ft_secret(), SITE_ID, "GuestNet", wa, wb);
-        let k_ba = crate::rf::pairwise_ft_key(ctrl.rf.ft_secret(), SITE_ID, "GuestNet", wb, wa);
+        let k_ab = crate::rf::pairwise_ft_key(&ctrl.rf.ft_secret(), SITE_ID, "GuestNet", wa, wb);
+        let k_ba = crate::rf::pairwise_ft_key(&ctrl.rf.ft_secret(), SITE_ID, "GuestNet", wb, wa);
         assert!(!st_raw.contains(&k_ab), "GET /api/rf leaked FT key k_ab");
         assert!(!st_raw.contains(&k_ba), "GET /api/rf leaked FT key k_ba");
         assert!(
@@ -1969,7 +2080,9 @@ mod tests {
                 device: None,
                 device_for: None,
                 disable_discovery: true,
+                cluster: None,
             })
+            .await
             .unwrap(),
         );
 
@@ -2275,5 +2388,282 @@ mod tests {
         let _ = http_shutdown.send(true);
         http_server.await.unwrap();
         ctrl.close();
+    }
+
+    #[tokio::test]
+    async fn http_cluster_error_mappings_and_single_node_routes() {
+        let no_quorum = anyhow::Error::from(crate::raft::NoQuorumError("no leader".to_string()))
+            .context("approve wire abc");
+        let err_503 = ApiError::from_anyhow(no_quorum, StatusCode::BAD_REQUEST);
+        assert_eq!(err_503.0, StatusCode::SERVICE_UNAVAILABLE);
+
+        let bad_size = anyhow::Error::from(crate::raft::InvalidClusterSizeError(
+            "must be 1, 3, or 5".to_string(),
+        ))
+        .context("promote voters");
+        let err_400 = ApiError::from_anyhow(bad_size, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(err_400.0, StatusCode::BAD_REQUEST);
+
+        let dir = TempDir::new().unwrap();
+        let ctrl = Arc::new(
+            Controller::open(Config {
+                state_dir: dir.path().to_path_buf(),
+                site_id: "single-cluster-http".to_string(),
+                device: None,
+                device_for: None,
+                disable_discovery: true,
+                cluster: None,
+            })
+            .await
+            .unwrap(),
+        );
+        let (base, http_shutdown, http_server) = spawn_http(Arc::clone(&ctrl)).await;
+        let client = reqwest::Client::new();
+
+        let st: Value = client
+            .get(format!("{base}/api/cluster"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(st["enabled"], false);
+        assert_eq!(st["clustered"], false);
+        assert_eq!(st["is_leader"], true);
+        assert_eq!(st["role"], "single");
+
+        let add = client
+            .post(format!("{base}/api/cluster/add-member"))
+            .json(&json!({
+                "node_id": 2,
+                "pubkey": "00".repeat(32),
+                "mgmt_endpoint": "127.0.0.1:7788",
+                "raft_addr": "127.0.0.1:7789",
+                "http_addr": "127.0.0.1:8080"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(add.status(), StatusCode::BAD_REQUEST);
+
+        let promote = client
+            .post(format!("{base}/api/cluster/promote-voters"))
+            .json(&json!({ "voter_ids": [1, 2, 3] }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(promote.status(), StatusCode::BAD_REQUEST);
+
+        let remove = client
+            .post(format!("{base}/api/cluster/remove-member"))
+            .json(&json!({ "node_id": 2, "head_id": "aabbccddeeff" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(remove.status(), StatusCode::BAD_REQUEST);
+
+        let step = client
+            .post(format!("{base}/api/cluster/step-down"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(step.status(), StatusCode::BAD_REQUEST);
+
+        let _ = http_shutdown.send(true);
+        http_server.await.unwrap();
+        ctrl.close();
+    }
+
+    #[tokio::test]
+    async fn http_cluster_routes_three_node_lifecycle_and_error_codes() {
+        const SITE_ID: &str = "http-cluster-site";
+
+        async fn free_addr() -> String {
+            let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            l.local_addr().unwrap().to_string()
+        }
+
+        struct Node {
+            _dir: TempDir,
+            ctrl: Arc<Controller>,
+            base: String,
+            gw_addr: String,
+            raft_addr: String,
+            shutdown_tx: watch::Sender<bool>,
+            serve_task: tokio::task::JoinHandle<Result<()>>,
+            http_task: tokio::task::JoinHandle<()>,
+        }
+
+        async fn spawn_node(node_id: u64, bootstrap: bool) -> Node {
+            let dir = TempDir::new().unwrap();
+            let gw_addr = free_addr().await;
+            let raft_addr = free_addr().await;
+            let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let http_addr = http_listener.local_addr().unwrap().to_string();
+
+            let ctrl = Arc::new(
+                Controller::open(Config {
+                    state_dir: dir.path().to_path_buf(),
+                    site_id: SITE_ID.to_string(),
+                    device: None,
+                    device_for: None,
+                    disable_discovery: true,
+                    cluster: Some(crate::raft::ClusterConfig {
+                        node_id,
+                        site_id: SITE_ID.to_string(),
+                        state_dir: dir.path().to_path_buf(),
+                        raft_listen: raft_addr.clone(),
+                        raft_advertise: raft_addr.clone(),
+                        http_advertise: http_addr.clone(),
+                        mgmt_advertise: gw_addr.clone(),
+                        head_pubkey: [0u8; 32],
+                        bootstrap,
+                    }),
+                })
+                .await
+                .unwrap(),
+            );
+
+            let (shutdown_tx, shutdown_rx) = watch::channel(false);
+            let serve_ctrl = Arc::clone(&ctrl);
+            let gw = gw_addr.clone();
+            let serve_task = tokio::spawn(async move { serve_ctrl.serve(&gw, shutdown_rx).await });
+
+            let mut http_rx = shutdown_tx.subscribe();
+            let app = router(Arc::clone(&ctrl));
+            let http_task = tokio::spawn(async move {
+                axum::serve(http_listener, app)
+                    .with_graceful_shutdown(async move {
+                        let _ = http_rx.wait_for(|done| *done).await;
+                    })
+                    .await
+                    .unwrap();
+            });
+
+            Node {
+                _dir: dir,
+                ctrl,
+                base: format!("http://{http_addr}"),
+                gw_addr,
+                raft_addr,
+                shutdown_tx,
+                serve_task,
+                http_task,
+            }
+        }
+
+        async fn stop_node(n: Node) {
+            let _ = n.shutdown_tx.send(true);
+            n.ctrl.close();
+            let _ = tokio::time::timeout(Duration::from_secs(5), n.serve_task).await;
+            let _ = tokio::time::timeout(Duration::from_secs(5), n.http_task).await;
+        }
+
+        let n1 = spawn_node(1, true).await;
+        let n2 = spawn_node(2, false).await;
+        let n3 = spawn_node(3, false).await;
+        let client = reqwest::Client::new();
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !n1.ctrl.is_leader() {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("node 1 did not bootstrap as leader");
+
+        let st1: Value = client
+            .get(format!("{}/api/cluster", n1.base))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(st1["enabled"], true);
+        assert_eq!(st1["clustered"], true);
+        assert_eq!(st1["is_leader"], true);
+        assert_eq!(st1["node_id"], 1);
+        assert_eq!(st1["voters"], json!([1]));
+
+        for (id, node) in [(2u64, &n2), (3u64, &n3)] {
+            let r = client
+                .post(format!("{}/api/cluster/add-member", n1.base))
+                .json(&json!({
+                    "node_id": id,
+                    "pubkey": hex::encode(node.ctrl.static_key.public),
+                    "mgmt_endpoint": node.gw_addr,
+                    "raft_addr": node.raft_addr,
+                    "http_addr": node.base.trim_start_matches("http://"),
+                    "by": "http-test"
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::OK);
+        }
+
+        // Even voter count must return 400 Bad Request.
+        let bad_promote = client
+            .post(format!("{}/api/cluster/promote-voters", n1.base))
+            .json(&json!({ "voter_ids": [1, 2] }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_promote.status(), StatusCode::BAD_REQUEST);
+
+        // Odd voter count (3) succeeds.
+        let ok_promote = client
+            .post(format!("{}/api/cluster/promote-voters", n1.base))
+            .json(&json!({ "voter_ids": [1, 2, 3] }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok_promote.status(), StatusCode::OK);
+        let promoted: Value = ok_promote.json().await.unwrap();
+        assert_eq!(promoted["voters"], json!([1, 2, 3]));
+
+        // Removing a voter that would leave 2 voters must return 400 Bad Request.
+        let hid3 = hex::encode(crate::registry::wire_id(&n3.ctrl.static_key.public));
+        let bad_remove = client
+            .post(format!("{}/api/cluster/remove-member", n1.base))
+            .json(&json!({
+                "node_id": 3,
+                "head_id": hid3,
+                "by": "http-test"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_remove.status(), StatusCode::BAD_REQUEST);
+
+        // Step down transfers leadership cleanly.
+        let step = client
+            .post(format!("{}/api/cluster/step-down", n1.base))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(step.status(), StatusCode::OK);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !n2.ctrl.is_leader() && !n3.ctrl.is_leader() {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("no new leader after step-down");
+
+        // Lose quorum (stop 2 of 3 nodes): replicated writes must return 503 Service Unavailable.
+        stop_node(n2).await;
+        stop_node(n3).await;
+        let no_quorum = client
+            .post(format!("{}/api/wires/approve", n1.base))
+            .json(&json!({ "wire_id": "aabbccddeeff" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(no_quorum.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        stop_node(n1).await;
     }
 }

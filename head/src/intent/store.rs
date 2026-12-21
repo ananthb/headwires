@@ -22,6 +22,23 @@ pub struct Generation {
     pub comment: String,
 }
 
+/// StoredGeneration captures one complete row of `generations` for Raft snapshots (§7.4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredGeneration {
+    pub gen: i64,
+    pub created_at: String,
+    pub author: String,
+    pub comment: String,
+    pub intent: String,
+}
+
+/// IntentSnapshot captures the full intent store state for Raft snapshots (§7.4).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IntentSnapshot {
+    pub generations: Vec<StoredGeneration>,
+    pub current: Option<i64>,
+}
+
 /// Store is the generation-numbered intent store: SQLite in WAL mode (§7),
 /// append-only.
 pub struct Store {
@@ -130,6 +147,63 @@ impl Store {
             out.push(r?);
         }
         Ok(out)
+    }
+
+    /// Exports all generations and the current pointer as a consistent snapshot (§7.4).
+    pub fn export_snapshot(&self) -> Result<IntentSnapshot> {
+        let conn = self.db.lock().expect("intent store mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT gen, created_at, author, comment, intent FROM generations ORDER BY gen ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(StoredGeneration {
+                gen: row.get(0)?,
+                created_at: row.get(1)?,
+                author: row.get(2)?,
+                comment: row.get(3)?,
+                intent: row.get(4)?,
+            })
+        })?;
+        let mut generations = Vec::new();
+        for r in rows {
+            generations.push(r?);
+        }
+        let current: Option<i64> = conn
+            .query_row("SELECT gen FROM current WHERE id = 1", [], |r| r.get(0))
+            .optional()?;
+        Ok(IntentSnapshot {
+            generations,
+            current,
+        })
+    }
+
+    /// Atomically replaces `generations` and `current` from a Raft snapshot (§7.4).
+    pub fn import_snapshot(&self, snap: &IntentSnapshot) -> Result<()> {
+        let mut conn = self.db.lock().expect("intent store mutex poisoned");
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM current", [])?;
+        tx.execute("DELETE FROM generations", [])?;
+        let _ = tx.execute("DELETE FROM sqlite_sequence WHERE name = 'generations'", []);
+        let mut max_gen: Option<i64> = None;
+        for g in &snap.generations {
+            tx.execute(
+                "INSERT INTO generations (gen, created_at, author, comment, intent) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![g.gen, &g.created_at, &g.author, &g.comment, &g.intent],
+            )?;
+            max_gen = Some(max_gen.map_or(g.gen, |m| m.max(g.gen)));
+        }
+        if let Some(m) = max_gen {
+            tx.execute("DELETE FROM sqlite_sequence WHERE name = 'generations'", [])?;
+            tx.execute(
+                "INSERT INTO sqlite_sequence (name, seq) VALUES ('generations', ?1)",
+                params![m],
+            )?;
+        }
+        if let Some(cur) = snap.current {
+            tx.execute("INSERT INTO current (id, gen) VALUES (1, ?1)", params![cur])?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 }
 
@@ -626,5 +700,30 @@ mod tests {
         assert!(it.site.dns.is_none());
         assert!(it.tailscale.is_none());
         assert!(it.wires[0].uplinks.is_empty());
+    }
+
+    #[test]
+    fn test_snapshot_round_trip_preserves_monotonic_gens() {
+        let dir1 = TempDir::new().unwrap();
+        let dir2 = TempDir::new().unwrap();
+        let s1 = Store::open(&dir1.path().join("intent.db")).unwrap();
+        let s2 = Store::open(&dir2.path().join("intent.db")).unwrap();
+
+        let g1 = s1.propose(&test_intent(), "op", "first").unwrap();
+        let mut it2 = test_intent();
+        it2.site.domain = "second".to_string();
+        let g2 = s1.propose(&it2, "op", "second").unwrap();
+        assert_eq!((g1, g2), (1, 2));
+
+        let snap = s1.export_snapshot().unwrap();
+        s2.import_snapshot(&snap).unwrap();
+
+        let (cur, g) = s2.current().unwrap();
+        assert_eq!(g, 2);
+        assert_eq!(cur.site.domain, "second");
+        assert_eq!(s2.history(10).unwrap().len(), 2);
+
+        let g3 = s2.propose(&test_intent(), "op", "third").unwrap();
+        assert_eq!(g3, 3);
     }
 }
