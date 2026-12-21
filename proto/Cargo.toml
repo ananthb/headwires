@@ -7,7 +7,7 @@ description = "Shared Headwires protocol primitives: identity, Noise framing, an
 
 [dependencies]
 anyhow = "1"
-base64 = "0.22"
+base64 = "0.23"
 blake2 = "0.10"
 ed25519-dalek = { version = "2", features = ["rand_core", "zeroize"] }
 hex = "0.4"
