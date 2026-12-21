@@ -28,7 +28,7 @@ ed25519-dalek = { version = "2", features = ["rand_core", "zeroize"] }
 flate2 = "1"
 headwire-proto = { path = "../proto" }
 hex = "0.4"
-mdns-sd = "0.13"
+mdns-sd = "0.23"
 openraft = { version = "0.9", features = ["serde", "storage-v2"] }
 rand = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
