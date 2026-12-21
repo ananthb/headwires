@@ -19,7 +19,7 @@ path = "src/bin/interop.rs"
 
 [dependencies]
 anyhow = "1"
-axum = { version = "0.7", default-features = false, features = ["http1", "json", "query", "tokio"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
 base64 = "0.22"
 blake2 = "0.10"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
