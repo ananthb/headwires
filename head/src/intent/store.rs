@@ -268,11 +268,13 @@ mod tests {
                     name: "office".to_string(),
                     vlans: vec![10],
                     internet: true,
+                    ..Default::default()
                 },
                 Zone {
                     name: "guest".to_string(),
                     vlans: vec![20],
                     internet: true,
+                    ..Default::default()
                 },
             ],
             ssids: vec![
@@ -298,6 +300,7 @@ mod tests {
             port_profiles: vec![PortProfile {
                 name: "office".to_string(),
                 pvid: 10,
+                ..Default::default()
             }],
             wires: vec![Wire {
                 wire_id: "a1b2c3d4e5f6".to_string(),

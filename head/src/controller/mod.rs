@@ -201,6 +201,11 @@ pub struct NetworkSummary {
     pub name: String,
     pub vlan: i32,
     pub vlan_name: Option<String>,
+    pub kind: String,
+    pub internet: bool,
+    pub mdns_reflect: bool,
+    pub allow_from_main: bool,
+    pub ipv4_subnet: Option<String>,
     pub security: String,
     pub has_passphrase: bool,
     pub radius_server: Option<String>,
@@ -246,6 +251,10 @@ pub struct UpsertNetworkRequest {
     pub txpower: Option<String>,
     pub txpower_dbm: Option<u8>,
     pub vlan: Option<i32>,
+    pub kind: Option<String>,
+    pub internet: Option<bool>,
+    pub mdns_reflect: Option<bool>,
+    pub allow_from_main: Option<bool>,
     pub bands: Option<Vec<String>>,
     pub isolate: Option<bool>,
 }
@@ -941,8 +950,13 @@ impl Controller {
         let connected = self.connected_wires();
         let (generation, networks, wires) = match self.intent.current() {
             Ok((it, gen)) => {
-                let vlan_names: HashMap<i32, &str> =
-                    it.vlans.iter().map(|v| (v.id, v.name.as_str())).collect();
+                let vlan_map: HashMap<i32, &intent::Vlan> =
+                    it.vlans.iter().map(|v| (v.id, v)).collect();
+                let zone_by_vlan: HashMap<i32, &intent::Zone> = it
+                    .zones
+                    .iter()
+                    .flat_map(|z| z.vlans.iter().map(move |&vid| (vid, z)))
+                    .collect();
                 let profile_pvid: HashMap<&str, i32> = it
                     .port_profiles
                     .iter()
@@ -1036,23 +1050,57 @@ impl Controller {
                 let networks_out = it
                     .ssids
                     .iter()
-                    .map(|s| NetworkSummary {
-                        name: s.name.clone(),
-                        vlan: s.vlan,
-                        vlan_name: vlan_names.get(&s.vlan).map(|v| (*v).to_string()),
-                        security: s.security.clone(),
-                        has_passphrase: !s.passphrase.is_empty(),
-                        radius_server: s.radius_server.clone(),
-                        radius_port: s.radius_port,
-                        has_radius_secret: s
-                            .radius_secret
-                            .as_deref()
-                            .is_some_and(|v| !v.is_empty()),
-                        txpower: s.txpower.clone().unwrap_or_else(|| "auto".to_string()),
-                        txpower_dbm: s.txpower_dbm,
-                        bands: s.bands.clone(),
-                        isolate: s.isolate,
-                        assigned_ports: assigned_by_vlan.get(&s.vlan).cloned().unwrap_or_default(),
+                    .map(|s| {
+                        let vlan_obj = vlan_map.get(&s.vlan).copied();
+                        let zone = if s.vlan != 0 {
+                            zone_by_vlan.get(&s.vlan).copied()
+                        } else {
+                            None
+                        };
+                        let kind = if !s.kind.is_empty() {
+                            s.kind.clone()
+                        } else if let Some(z) = zone {
+                            z.effective_kind().to_string()
+                        } else {
+                            "main".to_string()
+                        };
+                        let ipv4_subnet = if s.vlan != 0 {
+                            vlan_obj.map(|v| {
+                                if !v.ipv4_subnet.is_empty() {
+                                    v.ipv4_subnet.clone()
+                                } else {
+                                    render::ipv4_subnet(&it.site.site_id, v.id)
+                                }
+                            })
+                        } else {
+                            Some(render::ipv4_subnet(&it.site.site_id, 1))
+                        };
+                        NetworkSummary {
+                            name: s.name.clone(),
+                            vlan: s.vlan,
+                            vlan_name: vlan_obj.map(|v| v.name.clone()),
+                            kind,
+                            internet: zone.map(|z| z.internet).unwrap_or(true),
+                            mdns_reflect: zone.is_some_and(|z| z.mdns_reflect),
+                            allow_from_main: zone.is_some_and(|z| z.allow_from_main),
+                            ipv4_subnet,
+                            security: s.security.clone(),
+                            has_passphrase: !s.passphrase.is_empty(),
+                            radius_server: s.radius_server.clone(),
+                            radius_port: s.radius_port,
+                            has_radius_secret: s
+                                .radius_secret
+                                .as_deref()
+                                .is_some_and(|v| !v.is_empty()),
+                            txpower: s.txpower.clone().unwrap_or_else(|| "auto".to_string()),
+                            txpower_dbm: s.txpower_dbm,
+                            bands: s.bands.clone(),
+                            isolate: s.isolate || zone.is_some_and(|z| z.isolate_clients),
+                            assigned_ports: assigned_by_vlan
+                                .get(&s.vlan)
+                                .cloned()
+                                .unwrap_or_default(),
+                        }
                     })
                     .collect();
 
@@ -1140,6 +1188,47 @@ impl Controller {
                 (None, Some(dbm)) => (prev.txpower, Some(dbm)),
             };
 
+            let prev_zone = if prev.vlan != 0 {
+                it.zones.iter().find(|z| z.vlans.contains(&prev.vlan))
+            } else {
+                None
+            };
+            let prev_kind = if !prev.kind.is_empty() {
+                prev.kind.clone()
+            } else if let Some(z) = prev_zone {
+                z.effective_kind().to_string()
+            } else {
+                "main".to_string()
+            };
+            let prev_policy = NetworkPolicy {
+                internet: prev_zone.map(|z| z.internet).unwrap_or(true),
+                mdns_reflect: prev_zone.is_some_and(|z| z.mdns_reflect),
+                allow_from_main: prev_zone.is_some_and(|z| z.allow_from_main),
+                isolate: prev.isolate || prev_zone.is_some_and(|z| z.isolate_clients),
+            };
+            let kind = normalize_network_kind(req.kind.as_deref(), &prev_kind)?;
+            let kind_changed = kind != prev_kind;
+            let base = if kind_changed {
+                default_policy_for_kind(&kind)
+            } else {
+                prev_policy
+            };
+            let internet = req.internet.unwrap_or(base.internet);
+            let mdns_reflect = if kind == "guest" {
+                false
+            } else {
+                req.mdns_reflect.unwrap_or(base.mdns_reflect)
+            };
+            let allow_from_main = req.allow_from_main.unwrap_or(base.allow_from_main);
+            let isolate = req.isolate.unwrap_or(base.isolate);
+            let needs_zone = kind != "main"
+                || kind_changed
+                || req.internet.is_some()
+                || req.mdns_reflect.is_some()
+                || req.allow_from_main.is_some()
+                || isolate
+                || !it.zones.is_empty();
+
             let vlan = match req.vlan {
                 Some(vid) => {
                     if vid != 0 {
@@ -1147,20 +1236,56 @@ impl Controller {
                             it.ssids[idx].vlan = vid;
                             promote_unassigned_ssids(&mut it, Some(vid))?;
                         }
+                        if needs_zone && it.zones.is_empty() {
+                            materialize_zones(&mut it);
+                        }
                         ensure_vlan_and_profile(&mut it, vid, &name);
                     }
                     vid
                 }
-                None => prev.vlan,
+                None => {
+                    if prev.vlan == 0 && needs_zone {
+                        let vid = allocate_free_vlan(&it, vlan_start_for_kind(&kind))?;
+                        it.ssids[idx].vlan = vid;
+                        promote_unassigned_ssids(&mut it, Some(vid))?;
+                        if it.zones.is_empty() {
+                            materialize_zones(&mut it);
+                        }
+                        ensure_vlan_and_profile(&mut it, vid, &name);
+                        vid
+                    } else {
+                        if needs_zone && prev.vlan != 0 {
+                            if it.zones.is_empty() {
+                                materialize_zones(&mut it);
+                            }
+                            ensure_vlan_and_profile(&mut it, prev.vlan, &name);
+                        }
+                        prev.vlan
+                    }
+                }
             };
+
+            if vlan != 0 && needs_zone {
+                apply_network_policy(
+                    &mut it,
+                    vlan,
+                    &name,
+                    &kind,
+                    internet,
+                    mdns_reflect,
+                    allow_from_main,
+                    isolate,
+                );
+            }
 
             it.ssids[idx] = intent::Ssid {
                 name: name.clone(),
                 vlan,
+                kind: if kind == "main" { String::new() } else { kind },
                 passphrase,
                 security,
                 bands: req.bands.unwrap_or(prev.bands),
-                isolate: req.isolate.unwrap_or(prev.isolate),
+                isolate,
                 radius_server,
                 radius_port,
                 radius_secret,
@@ -1168,6 +1293,23 @@ impl Controller {
                 txpower_dbm,
             };
         } else {
+            let kind = normalize_network_kind(req.kind.as_deref(), "main")?;
+            let defaults = default_policy_for_kind(&kind);
+            let internet = req.internet.unwrap_or(defaults.internet);
+            let mdns_reflect = if kind == "guest" {
+                false
+            } else {
+                req.mdns_reflect.unwrap_or(defaults.mdns_reflect)
+            };
+            let allow_from_main = req.allow_from_main.unwrap_or(defaults.allow_from_main);
+            let isolate = req.isolate.unwrap_or(defaults.isolate);
+            let needs_zone = kind != "main"
+                || req.internet.is_some()
+                || req.mdns_reflect.is_some()
+                || req.allow_from_main.is_some()
+                || isolate
+                || !it.zones.is_empty();
+
             let passphrase = if is_psk {
                 req.passphrase.unwrap_or_default()
             } else {
@@ -1199,31 +1341,51 @@ impl Controller {
                         if it.vlans.is_empty() {
                             promote_unassigned_ssids(&mut it, Some(vid))?;
                         }
+                        if needs_zone && it.zones.is_empty() {
+                            materialize_zones(&mut it);
+                        }
                         ensure_vlan_and_profile(&mut it, vid, &name);
                     }
                     vid
                 }
                 None => {
-                    if it.vlans.is_empty() && it.ssids.is_empty() {
+                    if it.vlans.is_empty() && it.ssids.is_empty() && !needs_zone {
                         0
                     } else {
                         if it.vlans.is_empty() {
                             promote_unassigned_ssids(&mut it, None)?;
                         }
-                        let vid = allocate_free_vlan(&it, 20)?;
+                        if needs_zone && it.zones.is_empty() {
+                            materialize_zones(&mut it);
+                        }
+                        let vid = allocate_free_vlan(&it, vlan_start_for_kind(&kind))?;
                         ensure_vlan_and_profile(&mut it, vid, &name);
                         vid
                     }
                 }
             };
 
+            if vlan != 0 && needs_zone {
+                apply_network_policy(
+                    &mut it,
+                    vlan,
+                    &name,
+                    &kind,
+                    internet,
+                    mdns_reflect,
+                    allow_from_main,
+                    isolate,
+                );
+            }
+
             it.ssids.push(intent::Ssid {
                 name: name.clone(),
                 vlan,
+                kind: if kind == "main" { String::new() } else { kind },
                 passphrase,
                 security,
                 bands: req.bands.unwrap_or_default(),
-                isolate: req.isolate.unwrap_or(false),
+                isolate,
                 radius_server,
                 radius_port,
                 radius_secret,
@@ -1268,6 +1430,20 @@ impl Controller {
                 for w in &mut it.wires {
                     w.ports.retain(|_, prof| !orphaned_profiles.contains(prof));
                 }
+            }
+            let zone_kind = it
+                .zones
+                .iter()
+                .find(|z| z.vlans.contains(&removed.vlan))
+                .map(|z| z.effective_kind().to_string());
+            let is_iot_or_guest = matches!(removed.effective_kind(), "iot" | "guest")
+                || matches!(zone_kind.as_deref(), Some("iot" | "guest"));
+            if is_iot_or_guest {
+                it.port_profiles.retain(|p| p.pvid != removed.vlan);
+                for z in &mut it.zones {
+                    z.vlans.retain(|&id| id != removed.vlan);
+                }
+                it.zones.retain(|z| !z.vlans.is_empty());
             }
         }
 
@@ -1618,6 +1794,7 @@ impl Controller {
                         name: "lan".to_string(),
                         vlans: vec![vlan_id],
                         internet: true,
+                        ..Default::default()
                     }],
                     vlan_id,
                 )
@@ -3886,6 +4063,121 @@ fn allocate_free_vlan_except(
     bail!("no free VLAN ID available (2-4094)")
 }
 
+struct NetworkPolicy {
+    internet: bool,
+    mdns_reflect: bool,
+    allow_from_main: bool,
+    isolate: bool,
+}
+
+fn normalize_network_kind(raw: Option<&str>, default: &str) -> Result<String> {
+    let trimmed = raw.map(str::trim).unwrap_or("");
+    let kind = if trimmed.is_empty() { default } else { trimmed };
+    match kind {
+        "main" | "iot" | "guest" => Ok(kind.to_string()),
+        other => bail!("network kind {:?} is not main, iot or guest", other),
+    }
+}
+
+fn vlan_start_for_kind(kind: &str) -> i32 {
+    match kind {
+        "iot" => 30,
+        "guest" => 40,
+        _ => 20,
+    }
+}
+
+fn default_policy_for_kind(kind: &str) -> NetworkPolicy {
+    match kind {
+        "iot" => NetworkPolicy {
+            internet: true,
+            mdns_reflect: true,
+            allow_from_main: true,
+            isolate: false,
+        },
+        "guest" => NetworkPolicy {
+            internet: true,
+            mdns_reflect: false,
+            allow_from_main: false,
+            isolate: true,
+        },
+        _ => NetworkPolicy {
+            internet: true,
+            mdns_reflect: false,
+            allow_from_main: false,
+            isolate: false,
+        },
+    }
+}
+
+fn materialize_zones(it: &mut intent::Intent) {
+    if !it.zones.is_empty() {
+        return;
+    }
+    let mut used_names: BTreeSet<String> = BTreeSet::new();
+    for v in &it.vlans {
+        let mut zname = v.name.clone();
+        if used_names.contains(&zname) {
+            zname = format!("vlan-{}", v.id);
+        }
+        used_names.insert(zname.clone());
+        it.zones.push(intent::Zone {
+            name: zname,
+            vlans: vec![v.id],
+            internet: true,
+            kind: "main".to_string(),
+            mdns_reflect: false,
+            allow_from_main: false,
+            isolate_clients: false,
+        });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_network_policy(
+    it: &mut intent::Intent,
+    vlan_id: i32,
+    base_name: &str,
+    kind: &str,
+    internet: bool,
+    mdns_reflect: bool,
+    allow_from_main: bool,
+    isolate: bool,
+) {
+    if let Some(z) = it.zones.iter_mut().find(|z| z.vlans.contains(&vlan_id)) {
+        z.kind = kind.to_string();
+        z.internet = internet;
+        z.mdns_reflect = mdns_reflect;
+        z.allow_from_main = allow_from_main;
+        z.isolate_clients = isolate;
+    } else {
+        let vname = it
+            .vlans
+            .iter()
+            .find(|v| v.id == vlan_id)
+            .map(|v| v.name.clone())
+            .unwrap_or_else(|| unique_vlan_name(base_name, vlan_id, &it.vlans));
+        let mut zname = vname;
+        if it.zones.iter().any(|z| z.name == zname) {
+            zname = format!("vlan-{vlan_id}");
+        }
+        it.zones.push(intent::Zone {
+            name: zname,
+            vlans: vec![vlan_id],
+            internet,
+            kind: kind.to_string(),
+            mdns_reflect,
+            allow_from_main,
+            isolate_clients: isolate,
+        });
+    }
+    for p in &mut it.port_profiles {
+        if p.pvid == vlan_id {
+            p.isolated = isolate;
+        }
+    }
+}
+
 fn ensure_vlan_and_profile(it: &mut intent::Intent, vlan_id: i32, base_name: &str) -> String {
     if !it.vlans.iter().any(|v| v.id == vlan_id) {
         let vname = unique_vlan_name(base_name, vlan_id, &it.vlans);
@@ -3904,6 +4196,7 @@ fn ensure_vlan_and_profile(it: &mut intent::Intent, vlan_id: i32, base_name: &st
                 name: zname,
                 vlans: vec![vlan_id],
                 internet: true,
+                ..Default::default()
             });
         }
     }
@@ -3914,6 +4207,7 @@ fn ensure_vlan_and_profile(it: &mut intent::Intent, vlan_id: i32, base_name: &st
     it.port_profiles.push(intent::PortProfile {
         name: pname.clone(),
         pvid: vlan_id,
+        ..Default::default()
     });
     pname
 }

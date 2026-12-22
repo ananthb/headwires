@@ -104,6 +104,25 @@ pub struct Zone {
     pub vlans: Vec<i32>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub internet: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub mdns_reflect: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub allow_from_main: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub isolate_clients: bool,
+}
+
+impl Zone {
+    /// Returns the effective zone kind, defaulting empty strings to `"main"`.
+    pub fn effective_kind(&self) -> &str {
+        if self.kind.is_empty() {
+            "main"
+        } else {
+            self.kind.as_str()
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -111,6 +130,8 @@ pub struct Ssid {
     pub name: String,
     #[serde(default, skip_serializing_if = "is_zero_i32")]
     pub vlan: i32,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub kind: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub passphrase: String,
     pub security: String,
@@ -134,11 +155,24 @@ pub struct Ssid {
     pub txpower_dbm: Option<u8>,
 }
 
+impl Ssid {
+    /// Returns the effective network kind, defaulting empty strings to `"main"`.
+    pub fn effective_kind(&self) -> &str {
+        if self.kind.is_empty() {
+            "main"
+        } else {
+            self.kind.as_str()
+        }
+    }
+}
+
 /// PortProfile is what an access port becomes: untagged member of one VLAN (§5.3).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PortProfile {
     pub name: String,
     pub pvid: i32,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub isolated: bool,
 }
 
 /// Wire is an adopted device.
@@ -566,6 +600,17 @@ impl Intent {
             if !is_valid_name(&z.name) {
                 bail!("zone {:?}: name is not a lowercase label", z.name);
             }
+            match z.kind.as_str() {
+                "" | "main" | "iot" | "guest" => {}
+                other => bail!(
+                    "zone {:?}: kind {:?} is not main, iot or guest",
+                    z.name,
+                    other
+                ),
+            }
+            if z.effective_kind() == "guest" && z.mdns_reflect {
+                bail!("zone {:?}: guest zones cannot enable mdns_reflect", z.name);
+            }
             if z.vlans.is_empty() {
                 bail!("zone {:?}: has no vlans", z.name);
             }
@@ -592,6 +637,14 @@ impl Intent {
             }
             if !ssids.insert(w.name.as_str()) {
                 bail!("ssid {:?}: duplicate", w.name);
+            }
+            match w.kind.as_str() {
+                "" | "main" | "iot" | "guest" => {}
+                other => bail!(
+                    "ssid {:?}: kind {:?} is not main, iot or guest",
+                    w.name,
+                    other
+                ),
             }
             if self.vlans.is_empty() {
                 if w.vlan != 0 {
@@ -1362,5 +1415,134 @@ mod tests {
                 "accepted invalid txpower_dbm {bad_dbm}"
             );
         }
+    }
+
+    #[test]
+    fn test_zone_and_ssid_kinds_validation_and_serde() {
+        let mut it = base_wifi_intent();
+        it.vlans = vec![
+            Vlan {
+                id: 10,
+                name: "main".to_string(),
+                ..Default::default()
+            },
+            Vlan {
+                id: 30,
+                name: "iot".to_string(),
+                ..Default::default()
+            },
+            Vlan {
+                id: 40,
+                name: "guest".to_string(),
+                ..Default::default()
+            },
+        ];
+        it.zones = vec![
+            Zone {
+                name: "main".to_string(),
+                vlans: vec![10],
+                internet: true,
+                kind: String::new(),
+                ..Default::default()
+            },
+            Zone {
+                name: "iot".to_string(),
+                vlans: vec![30],
+                internet: true,
+                kind: "iot".to_string(),
+                mdns_reflect: true,
+                allow_from_main: true,
+                isolate_clients: false,
+            },
+            Zone {
+                name: "guest".to_string(),
+                vlans: vec![40],
+                internet: true,
+                kind: "guest".to_string(),
+                mdns_reflect: false,
+                allow_from_main: false,
+                isolate_clients: true,
+            },
+        ];
+        it.ssids = vec![
+            Ssid {
+                name: "Home".to_string(),
+                vlan: 10,
+                security: "sae-mixed".to_string(),
+                passphrase: "home-password".to_string(),
+                ..Default::default()
+            },
+            Ssid {
+                name: "Devices".to_string(),
+                vlan: 30,
+                kind: "iot".to_string(),
+                security: "psk2".to_string(),
+                passphrase: "iot-password".to_string(),
+                ..Default::default()
+            },
+            Ssid {
+                name: "Visitors".to_string(),
+                vlan: 40,
+                kind: "guest".to_string(),
+                security: "none".to_string(),
+                isolate: true,
+                ..Default::default()
+            },
+        ];
+        it.port_profiles = vec![PortProfile {
+            name: "guest".to_string(),
+            pvid: 40,
+            isolated: true,
+        }];
+
+        it.validate().unwrap();
+        assert_eq!(it.zones[0].effective_kind(), "main");
+        assert_eq!(it.zones[1].effective_kind(), "iot");
+        assert_eq!(it.zones[2].effective_kind(), "guest");
+        assert_eq!(it.ssids[0].effective_kind(), "main");
+        assert_eq!(it.ssids[1].effective_kind(), "iot");
+        assert_eq!(it.ssids[2].effective_kind(), "guest");
+
+        let json = serde_json::to_string(&it).unwrap();
+        let back: Intent = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, it);
+
+        // Default fields are omitted from compact JSON.
+        let main_zone_json = serde_json::to_string(&it.zones[0]).unwrap();
+        assert!(!main_zone_json.contains("kind"));
+        assert!(!main_zone_json.contains("mdns_reflect"));
+        assert!(!main_zone_json.contains("allow_from_main"));
+        assert!(!main_zone_json.contains("isolate_clients"));
+        let main_ssid_json = serde_json::to_string(&it.ssids[0]).unwrap();
+        assert!(!main_ssid_json.contains("kind"));
+        let default_profile_json = serde_json::to_string(&PortProfile {
+            name: "main".to_string(),
+            pvid: 10,
+            isolated: false,
+        })
+        .unwrap();
+        assert!(!default_profile_json.contains("isolated"));
+
+        // Explicit "main" kind is valid.
+        let mut explicit_main = it.clone();
+        explicit_main.zones[0].kind = "main".to_string();
+        explicit_main.ssids[0].kind = "main".to_string();
+        explicit_main.validate().unwrap();
+
+        // Invalid zone kind rejected.
+        let mut bad_zone = it.clone();
+        bad_zone.zones[1].kind = "dmz".to_string();
+        assert!(bad_zone.validate().is_err());
+
+        // Invalid ssid kind rejected.
+        let mut bad_ssid = it.clone();
+        bad_ssid.ssids[1].kind = "staff".to_string();
+        assert!(bad_ssid.validate().is_err());
+
+        // Guest zone with mdns_reflect=true rejected.
+        let mut guest_mdns = it;
+        guest_mdns.zones[2].mdns_reflect = true;
+        let err = guest_mdns.validate().unwrap_err().to_string();
+        assert!(err.contains("mdns_reflect"));
     }
 }

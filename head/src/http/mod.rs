@@ -253,6 +253,10 @@ struct UpsertNetworkHttpRequest {
     txpower: Option<String>,
     txpower_dbm: Option<u8>,
     vlan: Option<i32>,
+    kind: Option<String>,
+    internet: Option<bool>,
+    mdns_reflect: Option<bool>,
+    allow_from_main: Option<bool>,
     bands: Option<Vec<String>>,
     isolate: Option<bool>,
 }
@@ -400,6 +404,10 @@ async fn networks_upsert(
             txpower: req.txpower,
             txpower_dbm: req.txpower_dbm,
             vlan: req.vlan,
+            kind: req.kind,
+            internet: req.internet,
+            mdns_reflect: req.mdns_reflect,
+            allow_from_main: req.allow_from_main,
             bands: req.bands,
             isolate: req.isolate,
         })
@@ -3357,6 +3365,335 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(bad_port.status(), StatusCode::BAD_REQUEST);
+
+        let _ = http_shutdown.send(true);
+        http_server.await.unwrap();
+        ctrl.close();
+    }
+
+    #[tokio::test]
+    async fn http_networks_iot_and_guest_defaults_toggle_ports_render_and_delete() {
+        const SITE_ID: &str = "http-iot-guest-site";
+        let dir = TempDir::new().unwrap();
+        let dev = crate::render::Device {
+            board: "test-gw".to_string(),
+            ports: vec![
+                crate::render::Port {
+                    name: "eth0".to_string(),
+                    role: "wan".to_string(),
+                },
+                crate::render::Port {
+                    name: "lan1".to_string(),
+                    role: "lan".to_string(),
+                },
+                crate::render::Port {
+                    name: "lan2".to_string(),
+                    role: "lan".to_string(),
+                },
+            ],
+            radios: vec![
+                crate::render::Radio {
+                    name: "radio0".to_string(),
+                    path: "p0".to_string(),
+                    band: "2g".to_string(),
+                },
+                crate::render::Radio {
+                    name: "radio1".to_string(),
+                    path: "p1".to_string(),
+                    band: "5g".to_string(),
+                },
+            ],
+            ..Default::default()
+        };
+        let ctrl = Arc::new(
+            Controller::open(Config {
+                state_dir: dir.path().to_path_buf(),
+                site_id: SITE_ID.to_string(),
+                device: Some(dev.clone()),
+                device_for: None,
+                disable_discovery: true,
+                cluster: None,
+            })
+            .await
+            .unwrap(),
+        );
+
+        let (base, http_shutdown, http_server) = spawn_http(Arc::clone(&ctrl)).await;
+        let client = reqwest::Client::new();
+
+        let wid = "a1b2c3d4e5f6";
+        let initial = Intent {
+            site: Site {
+                site_id: SITE_ID.to_string(),
+                name: "Home".to_string(),
+                domain: "lan".to_string(),
+                country: "US".to_string(),
+                mgmt_vlan: 99,
+                ..Default::default()
+            },
+            ssids: vec![crate::intent::Ssid {
+                name: "HomeMain".to_string(),
+                vlan: 0,
+                passphrase: "main-password-123".to_string(),
+                security: "sae-mixed".to_string(),
+                ..Default::default()
+            }],
+            wires: vec![Wire {
+                wire_id: wid.to_string(),
+                pubkey: "pk-1".to_string(),
+                name: "gw-1".to_string(),
+                wan_port: "eth0".to_string(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        ctrl.intent.propose(&initial, "tester", "initial").unwrap();
+
+        // Create IoT network with minimal fields -> automagical defaults.
+        let r_iot = client
+            .post(format!("{base}/api/networks"))
+            .json(&json!({
+                "name": "SmartHome",
+                "kind": "iot",
+                "security": "psk2",
+                "passphrase": "iot-password-123"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_iot.status(), StatusCode::OK);
+
+        // Create Guest network with minimal fields (and attempt mdns_reflect: true -> forced false).
+        let r_guest = client
+            .post(format!("{base}/api/networks"))
+            .json(&json!({
+                "name": "Visitors",
+                "kind": "guest",
+                "security": "none",
+                "mdns_reflect": true
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_guest.status(), StatusCode::OK);
+
+        let snap: Value = client
+            .get(format!("{base}/api/networks"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let nets = snap["networks"].as_array().unwrap();
+        assert_eq!(nets.len(), 3);
+
+        let main = nets.iter().find(|n| n["name"] == "HomeMain").unwrap();
+        let iot = nets.iter().find(|n| n["name"] == "SmartHome").unwrap();
+        let guest = nets.iter().find(|n| n["name"] == "Visitors").unwrap();
+
+        assert_eq!(main["kind"], "main");
+        assert_eq!(main["vlan"], 10);
+        assert_eq!(main["internet"], true);
+        assert_eq!(main["mdns_reflect"], false);
+        assert_eq!(main["allow_from_main"], false);
+        assert_eq!(main["isolate"], false);
+        assert_eq!(main["ipv4_subnet"], crate::render::ipv4_subnet(SITE_ID, 10));
+
+        let iot_vlan = iot["vlan"].as_i64().unwrap() as i32;
+        assert!(iot_vlan >= 30, "expected iot vlan >= 30, got {iot_vlan}");
+        assert_eq!(iot["kind"], "iot");
+        assert_eq!(iot["internet"], true);
+        assert_eq!(iot["mdns_reflect"], true);
+        assert_eq!(iot["allow_from_main"], true);
+        assert_eq!(iot["isolate"], false);
+        assert_eq!(
+            iot["ipv4_subnet"],
+            crate::render::ipv4_subnet(SITE_ID, iot_vlan)
+        );
+
+        let guest_vlan = guest["vlan"].as_i64().unwrap() as i32;
+        assert!(
+            guest_vlan >= 40,
+            "expected guest vlan >= 40, got {guest_vlan}"
+        );
+        assert_eq!(guest["kind"], "guest");
+        assert_eq!(guest["internet"], true);
+        assert_eq!(guest["mdns_reflect"], false);
+        assert_eq!(guest["allow_from_main"], false);
+        assert_eq!(guest["isolate"], true);
+        assert_eq!(
+            guest["ipv4_subnet"],
+            crate::render::ipv4_subnet(SITE_ID, guest_vlan)
+        );
+
+        // Toggle IoT to local-only (internet: false), preserving other IoT defaults.
+        let r_toggle = client
+            .post(format!("{base}/api/networks"))
+            .json(&json!({
+                "original_name": "SmartHome",
+                "name": "SmartHome",
+                "security": "psk2",
+                "internet": false
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_toggle.status(), StatusCode::OK);
+
+        let snap_after_toggle: Value = client
+            .get(format!("{base}/api/networks"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let iot2 = snap_after_toggle["networks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["name"] == "SmartHome")
+            .unwrap();
+        assert_eq!(iot2["kind"], "iot");
+        assert_eq!(iot2["internet"], false);
+        assert_eq!(iot2["mdns_reflect"], true);
+        assert_eq!(iot2["allow_from_main"], true);
+        assert_eq!(iot2["isolate"], false);
+
+        // Assign Ethernet ports lan1 -> SmartHome (IoT), lan2 -> Visitors (Guest).
+        let p_iot = client
+            .post(format!("{base}/api/networks/ports"))
+            .json(&json!({
+                "wire_id": wid,
+                "port": "lan1",
+                "network": "SmartHome"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(p_iot.status(), StatusCode::OK);
+        let p_guest = client
+            .post(format!("{base}/api/networks/ports"))
+            .json(&json!({
+                "wire_id": wid,
+                "port": "lan2",
+                "network": "Visitors"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(p_guest.status(), StatusCode::OK);
+
+        // Render and verify firewall, mDNS reflector, Wi-Fi isolation, and port isolation.
+        let (cur, cur_gen) = ctrl.intent.current().unwrap();
+        let files = crate::render::render(&cur, &cur.wires[0], &dev, cur_gen).unwrap();
+        let fw = std::str::from_utf8(files.get("gateway/firewall").unwrap()).unwrap();
+        let iot_zone = cur
+            .zones
+            .iter()
+            .find(|z| z.vlans.contains(&iot_vlan))
+            .unwrap();
+        let guest_zone = cur
+            .zones
+            .iter()
+            .find(|z| z.vlans.contains(&guest_vlan))
+            .unwrap();
+        let main_zone = cur.zones.iter().find(|z| z.vlans.contains(&10)).unwrap();
+
+        assert!(fw.contains(&format!(
+            "option src '{}'\n\toption dest '{}'",
+            main_zone.name, iot_zone.name
+        )));
+        assert!(!fw.contains(&format!(
+            "option src '{}'\n\toption dest '{}'",
+            iot_zone.name, main_zone.name
+        )));
+        assert!(!fw.contains(&format!(
+            "option src '{}'\n\toption dest 'wan'",
+            iot_zone.name
+        )));
+        assert!(fw.contains(&format!(
+            "option name 'Reject-Guest-to-Private-{}-v4'",
+            guest_zone.name
+        )));
+        assert!(fw.contains(&format!(
+            "option name 'Reject-Guest-to-Private-{}-v6'",
+            guest_zone.name
+        )));
+        assert!(fw.contains(&format!("option name 'allow-mdns-{}'", main_zone.name)));
+        assert!(fw.contains(&format!("option name 'allow-mdns-{}'", iot_zone.name)));
+        assert!(!fw.contains(&format!("allow-mdns-{}", guest_zone.name)));
+
+        let avahi = std::str::from_utf8(files.get("gateway/avahi-daemon.conf").unwrap()).unwrap();
+        assert!(avahi.contains(&format!(
+            "allow-interfaces=br-fabric.10,br-fabric.{iot_vlan}\n"
+        )));
+        assert!(!avahi.contains(&format!("br-fabric.{guest_vlan}")));
+
+        let hw = std::str::from_utf8(files.get("config/headwire").unwrap()).unwrap();
+        let guest_prof_name = cur
+            .port_profiles
+            .iter()
+            .find(|p| p.pvid == guest_vlan)
+            .unwrap()
+            .name
+            .clone();
+        let iot_prof_name = cur
+            .port_profiles
+            .iter()
+            .find(|p| p.pvid == iot_vlan)
+            .unwrap()
+            .name
+            .clone();
+        let guest_prof_blk = hw
+            .split(&format!("config profile '{guest_prof_name}'"))
+            .nth(1)
+            .unwrap()
+            .split("config profile")
+            .next()
+            .unwrap();
+        assert!(guest_prof_blk.contains("option isolated '1'"));
+        let iot_prof_blk = hw
+            .split(&format!("config profile '{iot_prof_name}'"))
+            .nth(1)
+            .unwrap()
+            .split("config profile")
+            .next()
+            .unwrap();
+        assert!(!iot_prof_blk.contains("option isolated"));
+
+        let wifi = std::str::from_utf8(files.get("config/wireless").unwrap()).unwrap();
+        let guest_wifi_blk = wifi
+            .split("option ssid 'Visitors'")
+            .nth(1)
+            .unwrap()
+            .split("config wifi-iface")
+            .next()
+            .unwrap();
+        assert!(guest_wifi_blk.contains("option isolate '1'"));
+
+        // Delete IoT and Guest networks: orphaned Zones and PortProfiles cleaned up, main intact.
+        for del_name in ["SmartHome", "Visitors"] {
+            let r_del = client
+                .post(format!("{base}/api/networks/delete"))
+                .json(&json!({ "name": del_name }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r_del.status(), StatusCode::OK);
+        }
+        let (after_del, _) = ctrl.intent.current().unwrap();
+        assert_eq!(after_del.ssids.len(), 1);
+        assert_eq!(after_del.ssids[0].name, "HomeMain");
+        assert_eq!(after_del.zones.len(), 1);
+        assert_eq!(after_del.zones[0].vlans, vec![10]);
+        assert!(!after_del
+            .port_profiles
+            .iter()
+            .any(|p| p.pvid == iot_vlan || p.pvid == guest_vlan));
+        assert!(after_del.port_profiles.iter().any(|p| p.pvid == 10));
+        assert!(after_del.wires[0].ports.is_empty());
 
         let _ = http_shutdown.send(true);
         http_server.await.unwrap();
