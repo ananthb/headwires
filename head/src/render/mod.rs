@@ -573,23 +573,32 @@ fn render_wireless(
         f.option("type", "mac80211");
         f.option("path", &r.path);
         f.option("band", &r.band);
-        if let Some(assign) = ctx
+        let txpower_override = ssids_sorted(&s.ssids)
+            .into_iter()
+            .filter(|ssid| ssid_on_band(ssid, &r.band))
+            .find_map(|ssid| ssid_txpower_override(ssid, &r.band));
+        let planned_txpower = if let Some(assign) = ctx
             .rf_plan
             .and_then(|p| p.assignments.get(&w.wire_id))
             .and_then(|m| m.get(&r.name))
         {
             f.option("channel", &assign.channel.to_string());
             f.option("htmode", &assign.htmode);
-            f.option("txpower", &assign.txpower_dbm.to_string());
+            Some(assign.txpower_dbm.to_string())
         } else {
             f.option("channel", "auto");
+            None
+        };
+        if let Some(dbm) = txpower_override {
+            f.option("txpower", &dbm.to_string());
+        } else if let Some(dbm) = planned_txpower {
+            f.option("txpower", &dbm);
         }
         f.option("country", &it.site.country);
         f.option_bool("disabled", false);
     }
 
-    let mut ssids = s.ssids.clone();
-    ssids.sort_by(|a, b| a.name.cmp(&b.name));
+    let ssids = ssids_sorted(&s.ssids);
 
     for (i, ssid) in ssids.iter().enumerate() {
         for r in &radios {
@@ -601,7 +610,22 @@ fn render_wireless(
             f.option("mode", "ap");
             f.option("ssid", &ssid.name);
             f.option("encryption", &ssid.security);
-            f.option("key", &ssid.passphrase);
+            match ssid.security.as_str() {
+                "psk2" | "sae" | "sae-mixed" => {
+                    f.option("key", &ssid.passphrase);
+                }
+                "wpa2" | "wpa3" | "wpa3-mixed" => {
+                    if let Some(server) = &ssid.radius_server {
+                        f.option("auth_server", server);
+                    }
+                    f.option("auth_port", &ssid.radius_port.unwrap_or(1812).to_string());
+                    if let Some(secret) = &ssid.radius_secret {
+                        f.option("auth_secret", secret);
+                    }
+                }
+                "none" => {}
+                _ => {}
+            }
             let net = if ssid.vlan == 0 { 1 } else { ssid.vlan };
             f.option("network", &vlan_ifname(net));
             if ssid.isolate {
@@ -1299,6 +1323,30 @@ fn vlan_ifname(id: i32) -> String {
     }
 }
 
+fn ssids_sorted(ssids: &[Ssid]) -> Vec<&Ssid> {
+    let mut out: Vec<&Ssid> = ssids.iter().collect();
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out
+}
+
+fn txpower_preset_dbm(preset: &str, band: &str) -> Option<u8> {
+    match preset {
+        "low" => Some(if band == "2g" { 10 } else { 13 }),
+        "medium" => Some(if band == "2g" { 14 } else { 17 }),
+        "high" => Some(20),
+        _ => None,
+    }
+}
+
+fn ssid_txpower_override(s: &Ssid, band: &str) -> Option<u8> {
+    if let Some(dbm) = s.txpower_dbm {
+        return Some(dbm);
+    }
+    s.txpower
+        .as_deref()
+        .and_then(|p| txpower_preset_dbm(p, band))
+}
+
 fn ssid_on_band(s: &Ssid, band: &str) -> bool {
     if s.bands.is_empty() {
         return true;
@@ -1362,6 +1410,7 @@ mod tests {
                     security: "sae-mixed".to_string(),
                     bands: vec![],
                     isolate: false,
+                    ..Default::default()
                 },
                 Ssid {
                     name: "Example Guest".to_string(),
@@ -1370,6 +1419,7 @@ mod tests {
                     security: "psk2".to_string(),
                     bands: vec!["2g".to_string()],
                     isolate: true,
+                    ..Default::default()
                 },
             ],
             port_profiles: vec![PortProfile {
@@ -1791,6 +1841,7 @@ mod tests {
                 security: "sae-mixed".to_string(),
                 bands: vec!["2g".to_string(), "5g".to_string()],
                 isolate: false,
+                ..Default::default()
             }],
             port_profiles: vec![],
             wires: vec![Wire {
@@ -2520,5 +2571,159 @@ mod tests {
         assert!(!files_c.contains_key("config/usteer"));
         assert!(!as_str(&files_c, "manifest.json").contains("config/usteer"));
         assert!(as_str(&files_c, "config/wireless").contains("option ieee80211r '1'"));
+    }
+
+    #[test]
+    fn test_render_open_enterprise_radius_and_txpower_overrides() {
+        let mut it = test_intent();
+        it.ssids = vec![
+            Ssid {
+                name: "OpenGuest".to_string(),
+                vlan: 20,
+                security: "none".to_string(),
+                bands: vec!["2g".to_string()],
+                txpower: Some("low".to_string()),
+                ..Default::default()
+            },
+            Ssid {
+                name: "Corp8021X".to_string(),
+                vlan: 10,
+                security: "wpa3".to_string(),
+                radius_server: Some("192.0.2.50".to_string()),
+                radius_port: None, // defaults to 1812
+                radius_secret: Some("rad'secret".to_string()),
+                bands: vec!["5g".to_string()],
+                txpower: Some("medium".to_string()),
+                ..Default::default()
+            },
+            Ssid {
+                name: "CorpLegacy".to_string(),
+                vlan: 10,
+                security: "wpa2".to_string(),
+                radius_server: Some("radius.example".to_string()),
+                radius_port: Some(1813),
+                radius_secret: Some("other-secret".to_string()),
+                bands: vec!["6g".to_string()],
+                txpower: Some("high".to_string()),
+                ..Default::default()
+            },
+        ];
+
+        let mut dev = test_device();
+        dev.radios.push(Radio {
+            name: "radio2".to_string(),
+            path: "platform/soc/wifi@2".to_string(),
+            band: "6g".to_string(),
+        });
+
+        let master = [0x33u8; 32];
+        let mut devices = BTreeMap::new();
+        devices.insert(it.wires[0].wire_id.clone(), dev.clone());
+        let rf_plan = crate::rf::plan(&it, &devices, &[], None, true);
+        let roaming = crate::rf::generate_site_roaming(&it, &devices, Some(&rf_plan), &master);
+        let ctx = RenderContext {
+            rf_plan: Some(&rf_plan),
+            roaming: roaming.wires.get(&it.wires[0].wire_id),
+        };
+        let files = render_with_context(&it, &it.wires[0], &dev, 4, ctx).unwrap();
+        let wifi = as_str(&files, "config/wireless");
+
+        // TX power presets override RF planner defaults per band.
+        let radio0 = wifi
+            .split("config wifi-device 'radio0'")
+            .nth(1)
+            .unwrap()
+            .split("config wifi-device")
+            .next()
+            .unwrap();
+        let radio1 = wifi
+            .split("config wifi-device 'radio1'")
+            .nth(1)
+            .unwrap()
+            .split("config wifi-device")
+            .next()
+            .unwrap();
+        let radio2 = wifi
+            .split("config wifi-device 'radio2'")
+            .nth(1)
+            .unwrap()
+            .split("config wifi-iface")
+            .next()
+            .unwrap();
+        assert_eq!(radio0.matches("option txpower").count(), 1);
+        assert!(radio0.contains("option txpower '10'"));
+        assert_eq!(radio1.matches("option txpower").count(), 1);
+        assert!(radio1.contains("option txpower '17'"));
+        assert_eq!(radio2.matches("option txpower").count(), 1);
+        assert!(radio2.contains("option txpower '20'"));
+
+        // Open SSID omits key, RADIUS options, and 802.11r FT options.
+        let open_blk = wifi
+            .split("option ssid 'OpenGuest'")
+            .nth(1)
+            .unwrap()
+            .split("config wifi-iface")
+            .next()
+            .unwrap();
+        assert!(open_blk.contains("option encryption 'none'"));
+        assert!(!open_blk.contains("option key"));
+        assert!(!open_blk.contains("auth_server"));
+        assert!(!open_blk.contains("ieee80211r"));
+
+        // Enterprise WPA3 renders default auth_port 1812, server, escaped secret, and FT-EAP-SHA384.
+        let ent3_blk = wifi
+            .split("option ssid 'Corp8021X'")
+            .nth(1)
+            .unwrap()
+            .split("config wifi-iface")
+            .next()
+            .unwrap();
+        assert!(ent3_blk.contains("option encryption 'wpa3'"));
+        assert!(!ent3_blk.contains("option key"));
+        assert!(ent3_blk.contains("option auth_server '192.0.2.50'"));
+        assert!(ent3_blk.contains("option auth_port '1812'"));
+        assert!(ent3_blk.contains(r"option auth_secret 'rad'\''secret'"));
+        assert!(ent3_blk.contains("option wpa_key_mgmt 'FT-EAP-SHA384 WPA-EAP-SHA256'"));
+
+        // Enterprise WPA2 renders explicit auth_port 1813.
+        let ent2_blk = wifi
+            .split("option ssid 'CorpLegacy'")
+            .nth(1)
+            .unwrap()
+            .split("config wifi-iface")
+            .next()
+            .unwrap();
+        assert!(ent2_blk.contains("option encryption 'wpa2'"));
+        assert!(ent2_blk.contains("option auth_server 'radius.example'"));
+        assert!(ent2_blk.contains("option auth_port '1813'"));
+        assert!(ent2_blk.contains("option auth_secret 'other-secret'"));
+        assert!(ent2_blk.contains("option wpa_key_mgmt 'FT-EAP WPA-EAP'"));
+
+        // Expert txpower_dbm takes precedence over preset even without an RF plan.
+        it.ssids[0].txpower = Some("high".to_string());
+        it.ssids[0].txpower_dbm = Some(12);
+        it.ssids[1].txpower = Some("auto".to_string());
+        it.ssids[1].txpower_dbm = None;
+        it.ssids[2].txpower = None;
+        it.ssids[2].txpower_dbm = None;
+        let files_expert = render(&it, &it.wires[0], &dev, 5).unwrap();
+        let wifi_expert = as_str(&files_expert, "config/wireless");
+        let r0_exp = wifi_expert
+            .split("config wifi-device 'radio0'")
+            .nth(1)
+            .unwrap()
+            .split("config wifi-device")
+            .next()
+            .unwrap();
+        let r1_exp = wifi_expert
+            .split("config wifi-device 'radio1'")
+            .nth(1)
+            .unwrap()
+            .split("config wifi-device")
+            .next()
+            .unwrap();
+        assert!(r0_exp.contains("option channel 'auto'"));
+        assert!(r0_exp.contains("option txpower '12'"));
+        assert!(!r1_exp.contains("option txpower"));
     }
 }

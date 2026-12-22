@@ -983,6 +983,247 @@ a.auth-link:hover {
   gap: 0.65rem 0.9rem;
 }
 
+/* Expert Toggle */
+
+.expert-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  padding: 0.14rem 0.55rem;
+  background: transparent;
+  border: 1px solid var(--line-2);
+  border-radius: 0;
+  font-family: var(--mono);
+  font-size: 0.72rem;
+  line-height: 1.4;
+  letter-spacing: 0.02em;
+  color: var(--muted);
+  cursor: pointer;
+  white-space: nowrap;
+  transition: border-color 120ms ease, color 120ms ease;
+}
+
+.expert-toggle:hover {
+  color: var(--fg);
+  border-color: var(--fg);
+}
+
+.expert-toggle.is-active {
+  color: var(--accent);
+  border-color: var(--accent);
+}
+
+/* Summary Strip Variants */
+
+.summary-strip-3 {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.summary-strip-5 {
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+}
+
+/* Wi-Fi Networks & Port Assignment */
+
+.wifi-card-list {
+  display: flex;
+  flex-direction: column;
+}
+
+.wifi-card {
+  padding: 0.9rem 0;
+  border-bottom: 1px solid var(--line);
+}
+
+.wifi-card-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0.5rem 1rem;
+}
+
+.wifi-card-main {
+  min-width: 0;
+  flex: 1;
+}
+
+.wifi-card-title {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 0.45rem 0.75rem;
+  font-size: 1rem;
+  font-weight: 500;
+  color: var(--fg);
+  word-break: break-word;
+}
+
+.wifi-card-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.35rem 0.85rem;
+  margin-top: 0.25rem;
+  font-size: 0.78rem;
+  color: var(--muted);
+}
+
+.wifi-card-badges {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+  margin-top: 0.45rem;
+}
+
+.wifi-card-actions {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.5rem 0.75rem;
+  flex-shrink: 0;
+}
+
+.wifi-chips {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+  margin-top: 0.5rem;
+}
+
+.chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  padding: 0.1rem 0.45rem;
+  border: 1px solid var(--line-2);
+  border-radius: 0;
+  font-family: var(--mono);
+  font-size: 0.7rem;
+  line-height: 1.4;
+  color: var(--fg);
+  white-space: nowrap;
+}
+
+.chip-muted {
+  color: var(--muted);
+}
+
+.network-form-panel {
+  margin-top: 0.9rem;
+  padding: 0.9rem 1rem 1rem;
+  border: 1px solid var(--line-2);
+  border-left: 2px solid var(--accent);
+  background: rgba(243, 243, 239, 0.02);
+}
+
+.network-form-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding-bottom: 0.5rem;
+  border-bottom: 1px solid var(--line);
+}
+
+.network-form-expert {
+  margin-top: 0.9rem;
+  padding-top: 0.25rem;
+  border-top: 1px dashed var(--line-2);
+}
+
+.port-wire-card {
+  padding: 0.9rem 0;
+  border-bottom: 1px solid var(--line);
+}
+
+.port-wire-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0.35rem 1rem;
+  margin-bottom: 0.65rem;
+}
+
+.port-wire-title {
+  display: inline-flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 0.45rem 0.65rem;
+  font-size: 0.9375rem;
+  color: var(--fg);
+}
+
+.port-wire-meta {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.4rem 0.75rem;
+  font-size: 0.75rem;
+  color: var(--muted);
+}
+
+.port-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(13rem, 1fr));
+  gap: 0.65rem;
+}
+
+.port-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  padding: 0.55rem 0.7rem;
+  border: 1px solid var(--line);
+  background: rgba(243, 243, 239, 0.015);
+}
+
+.port-label {
+  font-family: var(--mono);
+  font-size: 0.72rem;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.port-select {
+  width: 100%;
+  padding: 0.2rem 0;
+  background: var(--bg);
+  border: 0;
+  border-bottom: 1px solid var(--line-2);
+  border-radius: 0;
+  font-size: 0.85rem;
+  color: var(--fg);
+  outline: none;
+}
+
+.port-select:focus {
+  border-bottom-color: var(--accent);
+}
+
+.port-select:disabled {
+  color: var(--muted);
+  opacity: 0.65;
+}
+
+.manual-port-form {
+  display: flex;
+  align-items: flex-end;
+  flex-wrap: wrap;
+  gap: 0.65rem 0.9rem;
+  margin-top: 0.65rem;
+}
+
+.manual-port-field {
+  display: flex;
+  flex-direction: column;
+  gap: 0.2rem;
+}
+
 /* Responsive */
 
 @media (max-width: 640px) {
@@ -997,15 +1238,22 @@ a.auth-link:hover {
   .header-right {
     justify-content: flex-start;
   }
-  .summary-strip {
+  .summary-strip,
+  .summary-strip-3,
+  .summary-strip-5 {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
-  .summary-cell:nth-child(2) {
+  .summary-cell {
+    border-bottom: 1px solid var(--line);
+  }
+  .summary-cell:nth-child(2n) {
     border-right: 0;
   }
-  .summary-cell:nth-child(1),
-  .summary-cell:nth-child(2) {
-    border-bottom: 1px solid var(--line);
+  .summary-strip-3 .summary-cell:last-child,
+  .summary-strip-5 .summary-cell:last-child {
+    grid-column: 1 / -1;
+    border-right: 0;
+    border-bottom: 0;
   }
   .detail-row {
     grid-template-columns: 1fr;
@@ -1017,5 +1265,8 @@ a.auth-link:hover {
   }
   .data-table td.actions-cell {
     text-align: left;
+  }
+  .port-grid {
+    grid-template-columns: 1fr;
   }
 }

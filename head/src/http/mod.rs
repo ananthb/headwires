@@ -18,7 +18,8 @@ use tracing::info;
 
 use crate::controller::{
     CellularUpdate, Controller, InitialSetupRequest, IntentAlreadyInitializedError,
-    NoConnectedWireError, TailscaleUpdate, UpgradeAlreadyRunningError, WifiStaUpdate,
+    NoConnectedWireError, TailscaleUpdate, UpgradeAlreadyRunningError, UpsertNetworkRequest,
+    WifiStaUpdate,
 };
 use crate::intent::NoGenerationsError;
 use crate::upgrade::UpgradeRequest;
@@ -240,6 +241,34 @@ struct IntentRollbackRequest {
     by: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+struct UpsertNetworkHttpRequest {
+    original_name: Option<String>,
+    name: String,
+    security: String,
+    passphrase: Option<String>,
+    radius_server: Option<String>,
+    radius_port: Option<u16>,
+    radius_secret: Option<String>,
+    txpower: Option<String>,
+    txpower_dbm: Option<u8>,
+    vlan: Option<i32>,
+    bands: Option<Vec<String>>,
+    isolate: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DeleteNetworkHttpRequest {
+    name: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct AssignNetworkPortHttpRequest {
+    wire_id: String,
+    port: String,
+    network: Option<String>,
+}
+
 /// Builds the axum [`Router`] for the local HEAD HTTP UI/API.
 pub fn router(ctrl: Arc<Controller>) -> Router {
     Router::new()
@@ -248,6 +277,9 @@ pub fn router(ctrl: Arc<Controller>) -> Router {
         .route("/app.js", get(app_js))
         .route("/api/status", get(status))
         .route("/api/setup", post(setup))
+        .route("/api/networks", get(networks_list).post(networks_upsert))
+        .route("/api/networks/delete", post(networks_delete))
+        .route("/api/networks/ports", post(networks_assign_port))
         .route("/api/intent/history", get(intent_history))
         .route("/api/intent/rollback", post(intent_rollback))
         .route("/api/wifi/scan", get(wifi_scan))
@@ -342,6 +374,82 @@ async fn status(State(ctrl): State<Arc<Controller>>) -> Result<impl IntoResponse
         .status_snapshot()
         .map_err(|e| ApiError::from_anyhow(e, StatusCode::INTERNAL_SERVER_ERROR))?;
     Ok(Json(snap))
+}
+
+async fn networks_list(State(ctrl): State<Arc<Controller>>) -> Result<impl IntoResponse, ApiError> {
+    let snap = ctrl
+        .networks_snapshot()
+        .map_err(|e| ApiError::from_anyhow(e, StatusCode::INTERNAL_SERVER_ERROR))?;
+    Ok(Json(snap))
+}
+
+async fn networks_upsert(
+    State(ctrl): State<Arc<Controller>>,
+    Json(req): Json<UpsertNetworkHttpRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let name = req.name.trim().to_string();
+    let gen = ctrl
+        .upsert_network(UpsertNetworkRequest {
+            original_name: req.original_name,
+            name: req.name,
+            security: req.security,
+            passphrase: req.passphrase,
+            radius_server: req.radius_server,
+            radius_port: req.radius_port,
+            radius_secret: req.radius_secret,
+            txpower: req.txpower,
+            txpower_dbm: req.txpower_dbm,
+            vlan: req.vlan,
+            bands: req.bands,
+            isolate: req.isolate,
+        })
+        .await
+        .map_err(|e| ApiError::from_anyhow(e, StatusCode::BAD_REQUEST))?;
+    Ok(Json(json!({
+        "generation": gen,
+        "name": name,
+        "status": "ok",
+    })))
+}
+
+async fn networks_delete(
+    State(ctrl): State<Arc<Controller>>,
+    Json(req): Json<DeleteNetworkHttpRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let name = req.name.trim().to_string();
+    let gen = ctrl
+        .delete_network(&name)
+        .await
+        .map_err(|e| ApiError::from_anyhow(e, StatusCode::BAD_REQUEST))?;
+    Ok(Json(json!({
+        "generation": gen,
+        "deleted": name,
+        "status": "ok",
+    })))
+}
+
+async fn networks_assign_port(
+    State(ctrl): State<Arc<Controller>>,
+    Json(req): Json<AssignNetworkPortHttpRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let wire_id = req.wire_id.trim().to_string();
+    let port = req.port.trim().to_string();
+    let network = req
+        .network
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let gen = ctrl
+        .assign_network_port(&wire_id, &port, network.as_deref())
+        .await
+        .map_err(|e| ApiError::from_anyhow(e, StatusCode::BAD_REQUEST))?;
+    Ok(Json(json!({
+        "generation": gen,
+        "wire_id": wire_id,
+        "port": port,
+        "network": network,
+    })))
 }
 
 async fn setup(
@@ -2051,6 +2159,7 @@ mod tests {
                 security: "sae-mixed".to_string(),
                 bands: vec![],
                 isolate: false,
+                ..Default::default()
             }],
             wires: vec![
                 Wire {
@@ -2913,5 +3022,344 @@ mod tests {
 
         let _ = shutdown_tx.send(true);
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn http_networks_multi_ssid_enterprise_open_txpower_and_ports() {
+        const SITE_ID: &str = "http-networks-site";
+        let dir = TempDir::new().unwrap();
+        let ctrl = Arc::new(
+            Controller::open(Config {
+                state_dir: dir.path().to_path_buf(),
+                site_id: SITE_ID.to_string(),
+                device: Some(crate::render::Device {
+                    board: "test-ap".to_string(),
+                    ports: vec![
+                        crate::render::Port {
+                            name: "eth0".to_string(),
+                            role: "wan".to_string(),
+                        },
+                        crate::render::Port {
+                            name: "lan1".to_string(),
+                            role: "lan".to_string(),
+                        },
+                        crate::render::Port {
+                            name: "lan2".to_string(),
+                            role: "lan".to_string(),
+                        },
+                        crate::render::Port {
+                            name: "eth1".to_string(),
+                            role: "lan".to_string(),
+                        },
+                    ],
+                    radios: vec![
+                        crate::render::Radio {
+                            name: "radio0".to_string(),
+                            path: "p0".to_string(),
+                            band: "2g".to_string(),
+                        },
+                        crate::render::Radio {
+                            name: "radio1".to_string(),
+                            path: "p1".to_string(),
+                            band: "5g".to_string(),
+                        },
+                    ],
+                    ..Default::default()
+                }),
+                device_for: None,
+                disable_discovery: true,
+                cluster: None,
+            })
+            .await
+            .unwrap(),
+        );
+
+        let (base, http_shutdown, http_server) = spawn_http(Arc::clone(&ctrl)).await;
+        let client = reqwest::Client::new();
+
+        // Before any intent generation: GET /api/networks returns empty snapshot.
+        let empty: Value = client
+            .get(format!("{base}/api/networks"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(empty["generation"].is_null());
+        assert_eq!(empty["networks"], json!([]));
+        assert_eq!(empty["wires"], json!([]));
+
+        // Seed initial single-LAN intent with one SSID (vlan=0) and one uplink device eth1.
+        let wid = "a1b2c3d4e5f6";
+        let initial = Intent {
+            site: Site {
+                site_id: SITE_ID.to_string(),
+                name: "Office".to_string(),
+                domain: "lan".to_string(),
+                country: "US".to_string(),
+                mgmt_vlan: 4094,
+                ..Default::default()
+            },
+            ssids: vec![crate::intent::Ssid {
+                name: "HomeNet".to_string(),
+                vlan: 0,
+                passphrase: "home-password-123".to_string(),
+                security: "sae-mixed".to_string(),
+                ..Default::default()
+            }],
+            wires: vec![Wire {
+                wire_id: wid.to_string(),
+                pubkey: "pk-1".to_string(),
+                name: "gw-1".to_string(),
+                uplinks: vec![crate::intent::Uplink {
+                    name: "wan".to_string(),
+                    kind: UplinkKind::Ethernet,
+                    device: "eth1".to_string(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let gen1 = ctrl.intent.propose(&initial, "tester", "initial").unwrap();
+
+        let snap1: Value = client
+            .get(format!("{base}/api/networks"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(snap1["generation"], gen1);
+        assert_eq!(snap1["networks"].as_array().unwrap().len(), 1);
+        assert_eq!(snap1["networks"][0]["name"], "HomeNet");
+        assert_eq!(snap1["networks"][0]["vlan"], 0);
+        assert_eq!(snap1["networks"][0]["has_passphrase"], true);
+        assert_eq!(snap1["networks"][0]["txpower"], "auto");
+        assert!(snap1["networks"][0].get("passphrase").is_none());
+        assert_eq!(snap1["wires"][0]["wan_port"], "eth1");
+        // eth0 has role=wan and eth1 is the uplink device, so only lan1/lan2 are available.
+        assert_eq!(
+            snap1["wires"][0]["available_ports"],
+            json!(["lan1", "lan2"])
+        );
+
+        // Add 2nd SSID (Enterprise RADIUS): promotes HomeNet to VLAN 10 and allocates VLAN 20.
+        let r_ent = client
+            .post(format!("{base}/api/networks"))
+            .json(&json!({
+                "name": "Corp 802.1X",
+                "security": "wpa3",
+                "radius_server": "192.0.2.20",
+                "radius_port": 1812,
+                "radius_secret": "super-radius-secret",
+                "txpower": "medium",
+                "bands": ["5g"],
+                "isolate": false
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_ent.status(), StatusCode::OK);
+        let ent_body: Value = r_ent.json().await.unwrap();
+        assert_eq!(ent_body["name"], "Corp 802.1X");
+        assert_eq!(ent_body["status"], "ok");
+
+        // Add 3rd SSID (Open) with expert dBm.
+        let r_open = client
+            .post(format!("{base}/api/networks"))
+            .json(&json!({
+                "name": "Guest Open",
+                "security": "none",
+                "txpower_dbm": 12,
+                "bands": ["2g"],
+                "isolate": true
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_open.status(), StatusCode::OK);
+
+        // Inspect GET /api/networks: no raw secrets/passphrases leaked.
+        let snap2_raw = client
+            .get(format!("{base}/api/networks"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(!snap2_raw.contains("home-password-123"));
+        assert!(!snap2_raw.contains("super-radius-secret"));
+        let snap2: Value = serde_json::from_str(&snap2_raw).unwrap();
+        let nets = snap2["networks"].as_array().unwrap();
+        assert_eq!(nets.len(), 3);
+        assert_eq!(nets[0]["name"], "HomeNet");
+        assert_eq!(nets[0]["vlan"], 10);
+        assert_eq!(nets[1]["name"], "Corp 802.1X");
+        assert_eq!(nets[1]["vlan"], 20);
+        assert_eq!(nets[1]["has_radius_secret"], true);
+        assert_eq!(nets[1]["radius_server"], "192.0.2.20");
+        assert_eq!(nets[1]["radius_port"], 1812);
+        assert_eq!(nets[1]["txpower"], "medium");
+        assert_eq!(nets[2]["name"], "Guest Open");
+        assert_eq!(nets[2]["vlan"], 21);
+        assert_eq!(nets[2]["has_passphrase"], false);
+        assert_eq!(nets[2]["has_radius_secret"], false);
+        assert_eq!(nets[2]["txpower_dbm"], 12);
+        assert_eq!(nets[2]["isolate"], true);
+
+        // Edit Enterprise SSID omitting radius_secret: preserves secret.
+        let r_edit_ent = client
+            .post(format!("{base}/api/networks"))
+            .json(&json!({
+                "original_name": "Corp 802.1X",
+                "name": "Corp Staff",
+                "security": "wpa3-mixed",
+                "radius_server": "192.0.2.21",
+                "radius_secret": ""
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_edit_ent.status(), StatusCode::OK);
+        let (cur_it, _) = ctrl.intent.current().unwrap();
+        let edited_ent = cur_it
+            .ssids
+            .iter()
+            .find(|s| s.name == "Corp Staff")
+            .unwrap();
+        assert_eq!(
+            edited_ent.radius_secret.as_deref(),
+            Some("super-radius-secret")
+        );
+        assert_eq!(edited_ent.radius_server.as_deref(), Some("192.0.2.21"));
+        assert_eq!(edited_ent.radius_port, Some(1812));
+        assert_eq!(edited_ent.txpower.as_deref(), Some("medium"));
+
+        // Edit PSK SSID omitting passphrase: preserves passphrase and updates txpower to auto.
+        let r_edit_psk = client
+            .post(format!("{base}/api/networks"))
+            .json(&json!({
+                "original_name": "HomeNet",
+                "name": "HomeNet",
+                "security": "sae",
+                "txpower": "auto"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_edit_psk.status(), StatusCode::OK);
+        let (cur_it2, _) = ctrl.intent.current().unwrap();
+        let edited_psk = cur_it2.ssids.iter().find(|s| s.name == "HomeNet").unwrap();
+        assert_eq!(edited_psk.passphrase, "home-password-123");
+        assert_eq!(edited_psk.security, "sae");
+
+        // Assign lan1 -> Corp Staff and lan2 -> Guest Open.
+        let p1 = client
+            .post(format!("{base}/api/networks/ports"))
+            .json(&json!({
+                "wire_id": wid,
+                "port": "lan1",
+                "network": "Corp Staff"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(p1.status(), StatusCode::OK);
+        let p1_body: Value = p1.json().await.unwrap();
+        assert_eq!(p1_body["network"], "Corp Staff");
+
+        let p2 = client
+            .post(format!("{base}/api/networks/ports"))
+            .json(&json!({
+                "wire_id": wid,
+                "port": "lan2",
+                "network": "Guest Open"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(p2.status(), StatusCode::OK);
+
+        let snap3: Value = client
+            .get(format!("{base}/api/networks"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            snap3["wires"][0]["port_assignments"],
+            json!({ "lan1": "Corp Staff", "lan2": "Guest Open" })
+        );
+        let corp_net = snap3["networks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["name"] == "Corp Staff")
+            .unwrap();
+        assert_eq!(
+            corp_net["assigned_ports"],
+            json!([{ "wire_id": wid, "wire_name": "gw-1", "port": "lan1" }])
+        );
+
+        // Unassign lan1.
+        let p_unassign = client
+            .post(format!("{base}/api/networks/ports"))
+            .json(&json!({
+                "wire_id": wid,
+                "port": "lan1",
+                "network": ""
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(p_unassign.status(), StatusCode::OK);
+        let p_unassign_body: Value = p_unassign.json().await.unwrap();
+        assert!(p_unassign_body["network"].is_null());
+
+        // Delete Guest Open: detaches lan2 automatically.
+        let r_del = client
+            .post(format!("{base}/api/networks/delete"))
+            .json(&json!({ "name": "Guest Open" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_del.status(), StatusCode::OK);
+        let del_body: Value = r_del.json().await.unwrap();
+        assert_eq!(del_body["deleted"], "Guest Open");
+        assert_eq!(del_body["status"], "ok");
+
+        let snap4: Value = client
+            .get(format!("{base}/api/networks"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(snap4["networks"].as_array().unwrap().len(), 2);
+        assert_eq!(snap4["wires"][0]["port_assignments"], json!({}));
+
+        // Reject assigning a port to the WAN uplink device.
+        let bad_port = client
+            .post(format!("{base}/api/networks/ports"))
+            .json(&json!({
+                "wire_id": wid,
+                "port": "eth1",
+                "network": "Corp Staff"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_port.status(), StatusCode::BAD_REQUEST);
+
+        let _ = http_shutdown.send(true);
+        http_server.await.unwrap();
+        ctrl.close();
     }
 }

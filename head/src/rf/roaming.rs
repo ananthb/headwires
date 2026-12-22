@@ -84,13 +84,18 @@ pub fn pairwise_ft_key(
     hex::encode(&sum[..16])
 }
 
-/// Maps an intent SSID security mode to its hostapd FT-enabled `wpa_key_mgmt`.
-pub fn wpa_key_mgmt_for_ft(security: &str) -> &'static str {
+/// Maps an intent SSID security mode to its hostapd FT-enabled `wpa_key_mgmt`,
+/// or `None` when 802.11r Fast Transition does not apply (e.g. open `"none"`).
+pub fn wpa_key_mgmt_for_ft(security: &str) -> Option<&'static str> {
     match security {
-        "psk2" => "FT-PSK WPA-PSK",
-        "sae" => "FT-SAE SAE",
-        "sae-mixed" => "FT-PSK WPA-PSK FT-SAE SAE",
-        _ => "FT-PSK WPA-PSK FT-SAE SAE",
+        "none" => None,
+        "psk2" => Some("FT-PSK WPA-PSK"),
+        "sae" => Some("FT-SAE SAE"),
+        "sae-mixed" => Some("FT-PSK WPA-PSK FT-SAE SAE"),
+        "wpa2" => Some("FT-EAP WPA-EAP"),
+        "wpa3" => Some("FT-EAP-SHA384 WPA-EAP-SHA256"),
+        "wpa3-mixed" => Some("FT-EAP WPA-EAP FT-EAP-SHA384"),
+        _ => Some("FT-PSK WPA-PSK FT-SAE SAE"),
     }
 }
 
@@ -325,8 +330,10 @@ pub fn generate_site_roaming(
     let mut usteer_ssid_sets: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
 
     for ssid in &ssids {
+        let Some(key_mgmt) = wpa_key_mgmt_for_ft(&ssid.security) else {
+            continue;
+        };
         let mdid = mobility_domain(&intent.site.site_id, &ssid.name);
-        let key_mgmt = wpa_key_mgmt_for_ft(&ssid.security);
 
         let mut peers: Vec<PeerBss> = Vec::new();
         for w in &wires {
@@ -458,6 +465,7 @@ mod tests {
                     security: "sae-mixed".to_string(),
                     bands: vec![],
                     isolate: false,
+                    ..Default::default()
                 },
                 Ssid {
                     name: "IoT".to_string(),
@@ -466,6 +474,7 @@ mod tests {
                     security: "psk2".to_string(),
                     bands: vec!["2g".to_string()],
                     isolate: true,
+                    ..Default::default()
                 },
             ],
             wires: wire_ids
@@ -518,11 +527,21 @@ mod tests {
         assert_ne!(md, mobility_domain("site-alpha", "IoT"));
         assert_ne!(md, mobility_domain("site-beta", "Corp"));
 
-        assert_eq!(wpa_key_mgmt_for_ft("psk2"), "FT-PSK WPA-PSK");
-        assert_eq!(wpa_key_mgmt_for_ft("sae"), "FT-SAE SAE");
+        assert_eq!(wpa_key_mgmt_for_ft("none"), None);
+        assert_eq!(wpa_key_mgmt_for_ft("psk2"), Some("FT-PSK WPA-PSK"));
+        assert_eq!(wpa_key_mgmt_for_ft("sae"), Some("FT-SAE SAE"));
         assert_eq!(
             wpa_key_mgmt_for_ft("sae-mixed"),
-            "FT-PSK WPA-PSK FT-SAE SAE"
+            Some("FT-PSK WPA-PSK FT-SAE SAE")
+        );
+        assert_eq!(wpa_key_mgmt_for_ft("wpa2"), Some("FT-EAP WPA-EAP"));
+        assert_eq!(
+            wpa_key_mgmt_for_ft("wpa3"),
+            Some("FT-EAP-SHA384 WPA-EAP-SHA256")
+        );
+        assert_eq!(
+            wpa_key_mgmt_for_ft("wpa3-mixed"),
+            Some("FT-EAP WPA-EAP FT-EAP-SHA384")
         );
 
         let master = [0x42u8; 32];
@@ -711,6 +730,7 @@ mod tests {
             security: "sae".to_string(),
             bands: vec!["6g".to_string()],
             isolate: false,
+            ..Default::default()
         }];
         let mut tri = dev(false);
         tri.radios.push(render::Radio {
@@ -734,5 +754,52 @@ mod tests {
             "HE80",
         );
         assert_eq!(bss_a.rrm_neighbors, vec![expected_nr]);
+    }
+
+    #[test]
+    fn open_skips_ft_and_enterprise_sets_eap_key_mgmt() {
+        let wa = "010203040501";
+        let wb = "010203040502";
+        let mut intent = sample_intent(&[wa, wb]);
+        intent.ssids = vec![
+            Ssid {
+                name: "OpenCafe".to_string(),
+                security: "none".to_string(),
+                ..Default::default()
+            },
+            Ssid {
+                name: "Ent2".to_string(),
+                security: "wpa2".to_string(),
+                radius_server: Some("192.0.2.10".to_string()),
+                radius_secret: Some("radius-secret".to_string()),
+                ..Default::default()
+            },
+            Ssid {
+                name: "Ent3".to_string(),
+                security: "wpa3".to_string(),
+                radius_server: Some("192.0.2.10".to_string()),
+                radius_secret: Some("radius-secret".to_string()),
+                ..Default::default()
+            },
+            Ssid {
+                name: "EntMixed".to_string(),
+                security: "wpa3-mixed".to_string(),
+                radius_server: Some("192.0.2.10".to_string()),
+                radius_secret: Some("radius-secret".to_string()),
+                ..Default::default()
+            },
+        ];
+        let mut devices = BTreeMap::new();
+        devices.insert(wa.to_string(), dev(false));
+        devices.insert(wb.to_string(), dev(false));
+
+        let master = [0x22u8; 32];
+        let plan = generate_site_roaming(&intent, &devices, None, &master);
+        let r0 = &plan.wires[wa].bss["radio0"];
+        assert!(!r0.contains_key("OpenCafe"));
+        assert_eq!(r0["Ent2"].wpa_key_mgmt, "FT-EAP WPA-EAP");
+        assert_eq!(r0["Ent3"].wpa_key_mgmt, "FT-EAP-SHA384 WPA-EAP-SHA256");
+        assert_eq!(r0["EntMixed"].wpa_key_mgmt, "FT-EAP WPA-EAP FT-EAP-SHA384");
+        assert!(!plan.wires[wa].usteer_ssids.iter().any(|s| s == "OpenCafe"));
     }
 }

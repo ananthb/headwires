@@ -784,11 +784,11 @@ function _Debug_crash_UNUSED(identifier, fact1, fact2, fact3, fact4)
 
 function _Debug_regionToString(region)
 {
-	if (region.bT.a6 === region.ck.a6)
+	if (region.ce.br === region.cJ.br)
 	{
-		return 'on line ' + region.bT.a6;
+		return 'on line ' + region.ce.br;
 	}
-	return 'on lines ' + region.bT.a6 + ' through ' + region.ck.a6;
+	return 'on lines ' + region.ce.br + ' through ' + region.cJ.br;
 }
 
 
@@ -1857,9 +1857,9 @@ var _Platform_worker = F4(function(impl, flagDecoder, debugMetadata, args)
 	return _Platform_initialize(
 		flagDecoder,
 		args,
-		impl.dC,
-		impl.dT,
-		impl.dQ,
+		impl.dW,
+		impl.eb,
+		impl.d8,
 		function() { return function() {} }
 	);
 });
@@ -2719,9 +2719,9 @@ var _VirtualDom_mapEventTuple = F2(function(func, tuple)
 var _VirtualDom_mapEventRecord = F2(function(func, record)
 {
 	return {
-		aN: func(record.aN),
-		bV: record.bV,
-		bN: record.bN
+		a4: func(record.a4),
+		cg: record.cg,
+		b7: record.b7
 	}
 });
 
@@ -2989,11 +2989,11 @@ function _VirtualDom_makeCallback(eventNode, initialHandler)
 		// 3 = Custom
 
 		var value = result.a;
-		var message = !tag ? value : tag < 3 ? value.a : value.aN;
-		var stopPropagation = tag == 1 ? value.b : tag == 3 && value.bV;
+		var message = !tag ? value : tag < 3 ? value.a : value.a4;
+		var stopPropagation = tag == 1 ? value.b : tag == 3 && value.cg;
 		var currentEventNode = (
 			stopPropagation && event.stopPropagation(),
-			(tag == 2 ? value.b : tag == 3 && value.bN) && event.preventDefault(),
+			(tag == 2 ? value.b : tag == 3 && value.b7) && event.preventDefault(),
 			eventNode
 		);
 		var tagger;
@@ -3943,11 +3943,11 @@ var _Browser_element = _Debugger_element || F4(function(impl, flagDecoder, debug
 	return _Platform_initialize(
 		flagDecoder,
 		args,
-		impl.dC,
-		impl.dT,
-		impl.dQ,
+		impl.dW,
+		impl.eb,
+		impl.d8,
 		function(sendToApp, initialModel) {
-			var view = impl.dU;
+			var view = impl.ec;
 			/**/
 			var domNode = args['node'];
 			//*/
@@ -3979,12 +3979,12 @@ var _Browser_document = _Debugger_document || F4(function(impl, flagDecoder, deb
 	return _Platform_initialize(
 		flagDecoder,
 		args,
-		impl.dC,
-		impl.dT,
-		impl.dQ,
+		impl.dW,
+		impl.eb,
+		impl.d8,
 		function(sendToApp, initialModel) {
-			var divertHrefToApp = impl.bP && impl.bP(sendToApp)
-			var view = impl.dU;
+			var divertHrefToApp = impl.ca && impl.ca(sendToApp)
+			var view = impl.ec;
 			var title = _VirtualDom_doc.title;
 			var bodyNode = _VirtualDom_doc.body;
 			var currNode = _VirtualDom_virtualize(bodyNode);
@@ -3997,7 +3997,7 @@ var _Browser_document = _Debugger_document || F4(function(impl, flagDecoder, deb
 				bodyNode = _VirtualDom_applyPatches(bodyNode, currNode, patches, sendToApp);
 				currNode = nextNode;
 				_VirtualDom_divertHrefToApp = 0;
-				(title !== doc.dS) && (_VirtualDom_doc.title = title = doc.dS);
+				(title !== doc.ea) && (_VirtualDom_doc.title = title = doc.ea);
 			});
 		}
 	);
@@ -4053,12 +4053,12 @@ function _Browser_makeAnimator(model, draw)
 
 function _Browser_application(impl)
 {
-	var onUrlChange = impl.dG;
-	var onUrlRequest = impl.dH;
+	var onUrlChange = impl.d_;
+	var onUrlRequest = impl.d$;
 	var key = function() { key.a(onUrlChange(_Browser_getUrl())); };
 
 	return _Browser_document({
-		bP: function(sendToApp)
+		ca: function(sendToApp)
 		{
 			key.a = sendToApp;
 			_Browser_window.addEventListener('popstate', key);
@@ -4074,9 +4074,9 @@ function _Browser_application(impl)
 					var next = $elm$url$Url$fromString(href).a;
 					sendToApp(onUrlRequest(
 						(next
-							&& curr.cX === next.cX
-							&& curr.cv === next.cv
-							&& curr.cU.a === next.cU.a
+							&& curr.dh === next.dh
+							&& curr.cU === next.cU
+							&& curr.de.a === next.de.a
 						)
 							? $elm$browser$Browser$Internal(next)
 							: $elm$browser$Browser$External(href)
@@ -4084,13 +4084,13 @@ function _Browser_application(impl)
 				}
 			});
 		},
-		dC: function(flags)
+		dW: function(flags)
 		{
-			return A3(impl.dC, flags, _Browser_getUrl(), key);
+			return A3(impl.dW, flags, _Browser_getUrl(), key);
 		},
-		dU: impl.dU,
-		dT: impl.dT,
-		dQ: impl.dQ
+		ec: impl.ec,
+		eb: impl.eb,
+		d8: impl.d8
 	});
 }
 
@@ -4156,17 +4156,17 @@ var _Browser_decodeEvent = F2(function(decoder, event)
 function _Browser_visibilityInfo()
 {
 	return (typeof _VirtualDom_doc.hidden !== 'undefined')
-		? { dA: 'hidden', dt: 'visibilitychange' }
+		? { dU: 'hidden', dN: 'visibilitychange' }
 		:
 	(typeof _VirtualDom_doc.mozHidden !== 'undefined')
-		? { dA: 'mozHidden', dt: 'mozvisibilitychange' }
+		? { dU: 'mozHidden', dN: 'mozvisibilitychange' }
 		:
 	(typeof _VirtualDom_doc.msHidden !== 'undefined')
-		? { dA: 'msHidden', dt: 'msvisibilitychange' }
+		? { dU: 'msHidden', dN: 'msvisibilitychange' }
 		:
 	(typeof _VirtualDom_doc.webkitHidden !== 'undefined')
-		? { dA: 'webkitHidden', dt: 'webkitvisibilitychange' }
-		: { dA: 'hidden', dt: 'visibilitychange' };
+		? { dU: 'webkitHidden', dN: 'webkitvisibilitychange' }
+		: { dU: 'hidden', dN: 'visibilitychange' };
 }
 
 
@@ -4247,12 +4247,12 @@ var _Browser_call = F2(function(functionName, id)
 function _Browser_getViewport()
 {
 	return {
-		c8: _Browser_getScene(),
-		di: {
-			$7: _Browser_window.pageXOffset,
-			dp: _Browser_window.pageYOffset,
-			dk: _Browser_doc.documentElement.clientWidth,
-			cu: _Browser_doc.documentElement.clientHeight
+		dt: _Browser_getScene(),
+		dC: {
+			dI: _Browser_window.pageXOffset,
+			dJ: _Browser_window.pageYOffset,
+			dE: _Browser_doc.documentElement.clientWidth,
+			cT: _Browser_doc.documentElement.clientHeight
 		}
 	};
 }
@@ -4262,8 +4262,8 @@ function _Browser_getScene()
 	var body = _Browser_doc.body;
 	var elem = _Browser_doc.documentElement;
 	return {
-		dk: Math.max(body.scrollWidth, body.offsetWidth, elem.scrollWidth, elem.offsetWidth, elem.clientWidth),
-		cu: Math.max(body.scrollHeight, body.offsetHeight, elem.scrollHeight, elem.offsetHeight, elem.clientHeight)
+		dE: Math.max(body.scrollWidth, body.offsetWidth, elem.scrollWidth, elem.offsetWidth, elem.clientWidth),
+		cT: Math.max(body.scrollHeight, body.offsetHeight, elem.scrollHeight, elem.offsetHeight, elem.clientHeight)
 	};
 }
 
@@ -4286,15 +4286,15 @@ function _Browser_getViewportOf(id)
 	return _Browser_withNode(id, function(node)
 	{
 		return {
-			c8: {
-				dk: node.scrollWidth,
-				cu: node.scrollHeight
+			dt: {
+				dE: node.scrollWidth,
+				cT: node.scrollHeight
 			},
-			di: {
-				$7: node.scrollLeft,
-				dp: node.scrollTop,
-				dk: node.clientWidth,
-				cu: node.clientHeight
+			dC: {
+				dI: node.scrollLeft,
+				dJ: node.scrollTop,
+				dE: node.clientWidth,
+				cT: node.clientHeight
 			}
 		};
 	});
@@ -4324,18 +4324,18 @@ function _Browser_getElement(id)
 		var x = _Browser_window.pageXOffset;
 		var y = _Browser_window.pageYOffset;
 		return {
-			c8: _Browser_getScene(),
-			di: {
-				$7: x,
-				dp: y,
-				dk: _Browser_doc.documentElement.clientWidth,
-				cu: _Browser_doc.documentElement.clientHeight
+			dt: _Browser_getScene(),
+			dC: {
+				dI: x,
+				dJ: y,
+				dE: _Browser_doc.documentElement.clientWidth,
+				cT: _Browser_doc.documentElement.clientHeight
 			},
-			dx: {
-				$7: x + rect.left,
-				dp: y + rect.top,
-				dk: rect.width,
-				cu: rect.height
+			dR: {
+				dI: x + rect.left,
+				dJ: y + rect.top,
+				dE: rect.width,
+				cT: rect.height
 			}
 		};
 	});
@@ -4380,19 +4380,19 @@ var _Http_toTask = F3(function(router, toTask, request)
 	return _Scheduler_binding(function(callback)
 	{
 		function done(response) {
-			callback(toTask(request.e.a(response)));
+			callback(toTask(request.f.a(response)));
 		}
 
 		var xhr = new XMLHttpRequest();
 		xhr.addEventListener('error', function() { done($elm$http$Http$NetworkError_); });
 		xhr.addEventListener('timeout', function() { done($elm$http$Http$Timeout_); });
-		xhr.addEventListener('load', function() { done(_Http_toResponse(request.e.b, xhr)); });
-		$elm$core$Maybe$isJust(request.dg) && _Http_track(router, xhr, request.dg.a);
+		xhr.addEventListener('load', function() { done(_Http_toResponse(request.f.b, xhr)); });
+		$elm$core$Maybe$isJust(request.dB) && _Http_track(router, xhr, request.dB.a);
 
 		try {
-			xhr.open(request.dD, request.f, true);
+			xhr.open(request.dX, request.h, true);
 		} catch (e) {
-			return done($elm$http$Http$BadUrl_(request.f));
+			return done($elm$http$Http$BadUrl_(request.h));
 		}
 
 		_Http_configureRequest(xhr, request);
@@ -4409,13 +4409,13 @@ var _Http_toTask = F3(function(router, toTask, request)
 
 function _Http_configureRequest(xhr, request)
 {
-	for (var headers = request.ct; headers.b; headers = headers.b) // WHILE_CONS
+	for (var headers = request.cS; headers.b; headers = headers.b) // WHILE_CONS
 	{
 		xhr.setRequestHeader(headers.a.a, headers.a.b);
 	}
-	xhr.timeout = request.dR.a || 0;
-	xhr.responseType = request.e.d;
-	xhr.withCredentials = request.dr;
+	xhr.timeout = request.d9.a || 0;
+	xhr.responseType = request.f.d;
+	xhr.withCredentials = request.dL;
 }
 
 
@@ -4436,10 +4436,10 @@ function _Http_toResponse(toBody, xhr)
 function _Http_toMetadata(xhr)
 {
 	return {
-		f: xhr.responseURL,
-		dO: xhr.status,
-		dP: xhr.statusText,
-		ct: _Http_parseHeaders(xhr.getAllResponseHeaders())
+		h: xhr.responseURL,
+		d6: xhr.status,
+		d7: xhr.statusText,
+		cS: _Http_parseHeaders(xhr.getAllResponseHeaders())
 	};
 }
 
@@ -4534,15 +4534,15 @@ function _Http_track(router, xhr, tracker)
 	xhr.upload.addEventListener('progress', function(event) {
 		if (xhr.c) { return; }
 		_Scheduler_rawSpawn(A2($elm$core$Platform$sendToSelf, router, _Utils_Tuple2(tracker, $elm$http$Http$Sending({
-			dN: event.loaded,
-			da: event.total
+			d5: event.loaded,
+			dv: event.total
 		}))));
 	});
 	xhr.addEventListener('progress', function(event) {
 		if (xhr.c) { return; }
 		_Scheduler_rawSpawn(A2($elm$core$Platform$sendToSelf, router, _Utils_Tuple2(tracker, $elm$http$Http$Receiving({
-			dK: event.loaded,
-			da: event.lengthComputable ? $elm$core$Maybe$Just(event.total) : $elm$core$Maybe$Nothing
+			d2: event.loaded,
+			dv: event.lengthComputable ? $elm$core$Maybe$Just(event.total) : $elm$core$Maybe$Nothing
 		}))));
 	});
 }
@@ -5014,25 +5014,25 @@ var $elm$core$Array$treeFromBuilder = F2(
 	});
 var $elm$core$Array$builderToArray = F2(
 	function (reverseNodeList, builder) {
-		if (!builder.g) {
+		if (!builder.l) {
 			return A4(
 				$elm$core$Array$Array_elm_builtin,
-				$elm$core$Elm$JsArray$length(builder.i),
+				$elm$core$Elm$JsArray$length(builder.p),
 				$elm$core$Array$shiftStep,
 				$elm$core$Elm$JsArray$empty,
-				builder.i);
+				builder.p);
 		} else {
-			var treeLen = builder.g * $elm$core$Array$branchFactor;
+			var treeLen = builder.l * $elm$core$Array$branchFactor;
 			var depth = $elm$core$Basics$floor(
 				A2($elm$core$Basics$logBase, $elm$core$Array$branchFactor, treeLen - 1));
-			var correctNodeList = reverseNodeList ? $elm$core$List$reverse(builder.k) : builder.k;
-			var tree = A2($elm$core$Array$treeFromBuilder, correctNodeList, builder.g);
+			var correctNodeList = reverseNodeList ? $elm$core$List$reverse(builder.r) : builder.r;
+			var tree = A2($elm$core$Array$treeFromBuilder, correctNodeList, builder.l);
 			return A4(
 				$elm$core$Array$Array_elm_builtin,
-				$elm$core$Elm$JsArray$length(builder.i) + treeLen,
+				$elm$core$Elm$JsArray$length(builder.p) + treeLen,
 				A2($elm$core$Basics$max, 5, depth * $elm$core$Array$shiftStep),
 				tree,
-				builder.i);
+				builder.p);
 		}
 	});
 var $elm$core$Basics$idiv = _Basics_idiv;
@@ -5045,7 +5045,7 @@ var $elm$core$Array$initializeHelp = F5(
 				return A2(
 					$elm$core$Array$builderToArray,
 					false,
-					{k: nodeList, g: (len / $elm$core$Array$branchFactor) | 0, i: tail});
+					{r: nodeList, l: (len / $elm$core$Array$branchFactor) | 0, p: tail});
 			} else {
 				var leaf = $elm$core$Array$Leaf(
 					A3($elm$core$Elm$JsArray$initialize, $elm$core$Array$branchFactor, fromIndex, fn));
@@ -5112,7 +5112,7 @@ var $elm$url$Url$Http = 0;
 var $elm$url$Url$Https = 1;
 var $elm$url$Url$Url = F6(
 	function (protocol, host, port_, path, query, fragment) {
-		return {cp: fragment, cv: host, cP: path, cU: port_, cX: protocol, cY: query};
+		return {cO: fragment, cU: host, c9: path, de: port_, dh: protocol, di: query};
 	});
 var $elm$core$String$contains = _String_contains;
 var $elm$core$String$length = _String_length;
@@ -5395,9 +5395,11 @@ var $author$project$Main$Loading = {$: 1};
 var $author$project$Main$NotAsked = {$: 0};
 var $author$project$Main$OverviewTab = 0;
 var $author$project$Main$SyncAll = 1;
+var $elm$core$Dict$RBEmpty_elm_builtin = {$: -2};
+var $elm$core$Dict$empty = $elm$core$Dict$RBEmpty_elm_builtin;
 var $author$project$Main$GotStatus = F2(
 	function (a, b) {
-		return {$: 5, a: a, b: b};
+		return {$: 7, a: a, b: b};
 	});
 var $author$project$Main$BadUrlError = function (a) {
 	return {$: 4, a: a};
@@ -5442,8 +5444,6 @@ var $elm$http$Http$Sending = function (a) {
 	return {$: 0, a: a};
 };
 var $elm$http$Http$Timeout_ = {$: 1};
-var $elm$core$Dict$RBEmpty_elm_builtin = {$: -2};
-var $elm$core$Dict$empty = $elm$core$Dict$RBEmpty_elm_builtin;
 var $elm$core$Maybe$isJust = function (maybe) {
 	if (!maybe.$) {
 		return true;
@@ -6020,7 +6020,7 @@ var $author$project$Main$expectJsonWithError = F2(
 						var extracted = A2(
 							$elm$core$Maybe$withDefault,
 							$elm$core$String$isEmpty(
-								$elm$core$String$trim(body)) ? metadata.dP : $elm$core$String$trim(body),
+								$elm$core$String$trim(body)) ? metadata.d7 : $elm$core$String$trim(body),
 							A2(
 								$elm$core$Maybe$andThen,
 								function (s) {
@@ -6034,7 +6034,7 @@ var $author$project$Main$expectJsonWithError = F2(
 										A2($elm$json$Json$Decode$field, 'error', $elm$json$Json$Decode$string),
 										body))));
 						return $elm$core$Result$Err(
-							A2($author$project$Main$HttpError, metadata.dO, extracted));
+							A2($author$project$Main$HttpError, metadata.d6, extracted));
 					default:
 						var body = response.b;
 						var _v1 = A2($elm$json$Json$Decode$decodeString, decoder, body);
@@ -6056,7 +6056,7 @@ var $elm$http$Http$Request = function (a) {
 };
 var $elm$http$Http$State = F2(
 	function (reqs, subs) {
-		return {c1: reqs, db: subs};
+		return {dm: reqs, dw: subs};
 	});
 var $elm$http$Http$init = $elm$core$Task$succeed(
 	A2($elm$http$Http$State, $elm$core$Dict$empty, _List_Nil));
@@ -6100,7 +6100,7 @@ var $elm$http$Http$updateReqs = F3(
 					return A2(
 						$elm$core$Task$andThen,
 						function (pid) {
-							var _v4 = req.dg;
+							var _v4 = req.dB;
 							if (_v4.$ === 1) {
 								return A3($elm$http$Http$updateReqs, router, otherCmds, reqs);
 							} else {
@@ -6130,7 +6130,7 @@ var $elm$http$Http$onEffects = F4(
 				return $elm$core$Task$succeed(
 					A2($elm$http$Http$State, reqs, subs));
 			},
-			A3($elm$http$Http$updateReqs, router, cmds, state.c1));
+			A3($elm$http$Http$updateReqs, router, cmds, state.dm));
 	});
 var $elm$core$List$maybeCons = F3(
 	function (f, mx, xs) {
@@ -6173,7 +6173,7 @@ var $elm$http$Http$onSelfMsg = F3(
 				A2(
 					$elm$core$List$filterMap,
 					A3($elm$http$Http$maybeSend, router, tracker, progress),
-					state.db)));
+					state.dw)));
 	});
 var $elm$http$Http$Cancel = function (a) {
 	return {$: 0, a: a};
@@ -6187,14 +6187,14 @@ var $elm$http$Http$cmdMap = F2(
 			var r = cmd.a;
 			return $elm$http$Http$Request(
 				{
-					dr: r.dr,
+					dL: r.dL,
 					j: r.j,
-					e: A2(_Http_mapExpect, func, r.e),
-					ct: r.ct,
-					dD: r.dD,
-					dR: r.dR,
-					dg: r.dg,
-					f: r.f
+					f: A2(_Http_mapExpect, func, r.f),
+					cS: r.cS,
+					dX: r.dX,
+					d9: r.d9,
+					dB: r.dB,
+					h: r.h
 				});
 		}
 	});
@@ -6217,15 +6217,15 @@ var $elm$http$Http$subscription = _Platform_leaf('Http');
 var $elm$http$Http$request = function (r) {
 	return $elm$http$Http$command(
 		$elm$http$Http$Request(
-			{dr: false, j: r.j, e: r.e, ct: r.ct, dD: r.dD, dR: r.dR, dg: r.dg, f: r.f}));
+			{dL: false, j: r.j, f: r.f, cS: r.cS, dX: r.dX, d9: r.d9, dB: r.dB, h: r.h}));
 };
 var $elm$http$Http$get = function (r) {
 	return $elm$http$Http$request(
-		{j: $elm$http$Http$emptyBody, e: r.e, ct: _List_Nil, dD: 'GET', dR: $elm$core$Maybe$Nothing, dg: $elm$core$Maybe$Nothing, f: r.f});
+		{j: $elm$http$Http$emptyBody, f: r.f, cS: _List_Nil, dX: 'GET', d9: $elm$core$Maybe$Nothing, dB: $elm$core$Maybe$Nothing, h: r.h});
 };
 var $author$project$Main$StatusSnapshot = F4(
 	function (siteId, generation, connectedWires, sites) {
-		return {aK: connectedWires, n: generation, ba: siteId, bR: sites};
+		return {a0: connectedWires, q: generation, bv: siteId, cc: sites};
 	});
 var $elm$json$Json$Decode$andThen = _Json_andThen;
 var $elm$json$Json$Decode$decodeValue = _Json_run;
@@ -6287,12 +6287,12 @@ var $elm$json$Json$Decode$list = _Json_decodeList;
 var $elm$json$Json$Decode$map4 = _Json_map4;
 var $author$project$Main$SiteStatus = F6(
 	function (siteId, name, lanCidr, apSsid, tailscaleConfig, wires) {
-		return {ao: apSsid, au: lanCidr, y: name, ba: siteId, bW: tailscaleConfig, ac: wires};
+		return {aH: apSsid, aN: lanCidr, d: name, bv: siteId, ch: tailscaleConfig, A: wires};
 	});
 var $elm$json$Json$Decode$map6 = _Json_map6;
 var $author$project$Main$TailscaleConfigSummary = F7(
 	function (enabled, advertiseExitNode, acceptRoutes, ssh, hasAuthKey, advertiseRoutes, tailnetDomain) {
-		return {P: acceptRoutes, b$: advertiseExitNode, b0: advertiseRoutes, d: enabled, cs: hasAuthKey, Z: ssh, dd: tailnetDomain};
+		return {ad: acceptRoutes, cn: advertiseExitNode, co: advertiseRoutes, e: enabled, cR: hasAuthKey, ap: ssh, dy: tailnetDomain};
 	});
 var $elm$json$Json$Decode$bool = _Json_decodeBool;
 var $elm$json$Json$Decode$map7 = _Json_map7;
@@ -6312,11 +6312,11 @@ var $author$project$Main$tailscaleConfigDecoder = A8(
 	A2($author$project$Main$optionalField, 'tailnet_domain', $elm$json$Json$Decode$string));
 var $author$project$Main$WireStatus = F7(
 	function (wireId, name, connected, board, wanPort, wifiSta, cellular) {
-		return {by: board, cb: cellular, a2: connected, y: name, aE: wanPort, dl: wifiSta, c: wireId};
+		return {bi: board, cA: cellular, aI: connected, d: name, ac: wanPort, dF: wifiSta, c: wireId};
 	});
 var $author$project$Main$CellularStatus = F5(
 	function (name, device, apn, mtu, metric) {
-		return {ae: apn, K: device, W: metric, ai: mtu, y: name};
+		return {au: apn, W: device, al: metric, aA: mtu, d: name};
 	});
 var $elm$json$Json$Decode$map5 = _Json_map5;
 var $author$project$Main$cellularDecoder = A6(
@@ -6329,7 +6329,7 @@ var $author$project$Main$cellularDecoder = A6(
 	A2($author$project$Main$optionalField, 'metric', $elm$json$Json$Decode$int));
 var $author$project$Main$WifiStaStatus = F8(
 	function (name, device, ssid, bssid, security, untrusted, captivePortal, metric) {
-		return {E: bssid, T: captivePortal, K: device, W: metric, y: name, r: security, s: ssid, al: untrusted};
+		return {O: bssid, ah: captivePortal, W: device, al: metric, d: name, g: security, x: ssid, aE: untrusted};
 	});
 var $elm$json$Json$Decode$map8 = _Json_map8;
 var $author$project$Main$wifiStaDecoder = A9(
@@ -6388,26 +6388,26 @@ var $author$project$Main$statusDecoder = A5(
 var $author$project$Main$fetchStatus = function (syncMode) {
 	return $elm$http$Http$get(
 		{
-			e: A2(
+			f: A2(
 				$author$project$Main$expectJsonWithError,
 				$author$project$Main$GotStatus(syncMode),
 				$author$project$Main$statusDecoder),
-			f: '/api/status'
+			h: '/api/status'
 		});
 };
-var $author$project$Main$initialAddMemberForm = {at: '', av: '', z: '', ax: '', ay: ''};
-var $author$project$Main$initialCellularForm = {ae: '', K: '', d: false, W: '', ai: ''};
-var $author$project$Main$initialJoinForm = {H: '5g', E: '', T: false, Y: '', r: 'sae-mixed', bs: '', s: '', al: true};
-var $author$project$Main$initialSetupForm = {aG: '', aZ: 'sae-mixed', ao: '', a$: '', a0: '', a3: 'US', au: '', a8: '', bb: '', aQ: true, aR: '', be: '', C: false, aS: false, aT: false, aE: ''};
-var $author$project$Main$initialTailscaleForm = {P: true, Q: '', I: false, aL: '', d: false, aq: false, Z: false};
-var $author$project$Main$initialUpgradeForm = {a_: '', a7: '', _: ''};
+var $author$project$Main$initialAddMemberForm = {aM: '', aO: '', G: '', aR: '', aS: ''};
+var $author$project$Main$initialCellularForm = {au: '', W: '', e: false, al: '', aA: ''};
+var $author$project$Main$initialJoinForm = {T: '5g', O: '', ah: false, n: '', g: 'sae-mixed', bN: '', x: '', aE: true};
+var $author$project$Main$initialSetupForm = {aY: '', bg: 'sae-mixed', aH: '', bj: '', bk: '', bm: 'US', aN: '', bt: '', bw: '', a7: true, a8: '', bz: '', K: false, a9: false, ba: false, ac: ''};
+var $author$project$Main$initialTailscaleForm = {ad: true, ae: '', U: false, a1: '', e: false, aJ: false, ap: false};
+var $author$project$Main$initialUpgradeForm = {bh: '', bs: '', aq: ''};
 var $author$project$Main$init = function (_v0) {
 	return _Utils_Tuple2(
-		{D: 0, aF: 0, ad: $author$project$Main$initialAddMemberForm, l: $author$project$Main$NotAsked, u: $elm$core$Maybe$Nothing, S: $author$project$Main$NotAsked, U: $author$project$Main$initialCellularForm, m: $author$project$Main$NotAsked, J: $elm$core$Maybe$Nothing, ag: $elm$core$Maybe$Nothing, ap: $elm$core$Maybe$Nothing, p: $author$project$Main$NotAsked, b: $elm$core$Maybe$Nothing, bj: false, a: 1, V: $author$project$Main$NotAsked, x: $author$project$Main$initialJoinForm, aP: '', N: $author$project$Main$NotAsked, br: $elm$core$Maybe$Nothing, h: '', ak: $author$project$Main$initialSetupForm, A: false, O: $author$project$Main$Loading, B: $author$project$Main$NotAsked, G: $author$project$Main$initialTailscaleForm, aa: $author$project$Main$NotAsked, an: $author$project$Main$initialUpgradeForm, t: $author$project$Main$NotAsked},
+		{M: 0, N: 0, at: $author$project$Main$initialAddMemberForm, s: $author$project$Main$NotAsked, B: $elm$core$Maybe$Nothing, ag: $author$project$Main$NotAsked, ai: $author$project$Main$initialCellularForm, t: $author$project$Main$NotAsked, P: $elm$core$Maybe$Nothing, C: $elm$core$Maybe$Nothing, V: $elm$core$Maybe$Nothing, aj: $elm$core$Maybe$Nothing, k: false, m: $author$project$Main$NotAsked, b: $elm$core$Maybe$Nothing, bG: false, a: 1, ak: $author$project$Main$NotAsked, F: $author$project$Main$initialJoinForm, az: $elm$core$Dict$empty, a3: $elm$core$Dict$empty, R: $elm$core$Maybe$Nothing, i: $author$project$Main$NotAsked, a6: '', _: $author$project$Main$NotAsked, bM: $elm$core$Maybe$Nothing, o: '', aD: $author$project$Main$initialSetupForm, I: false, aa: $author$project$Main$Loading, J: $author$project$Main$NotAsked, S: $author$project$Main$initialTailscaleForm, ar: $author$project$Main$NotAsked, aG: $author$project$Main$initialUpgradeForm, z: $author$project$Main$NotAsked},
 		$author$project$Main$fetchStatus(1));
 };
 var $author$project$Main$PollUpgrades = function (a) {
-	return {$: 91, a: a};
+	return {$: 120, a: a};
 };
 var $elm$time$Time$Every = F2(
 	function (a, b) {
@@ -6415,7 +6415,7 @@ var $elm$time$Time$Every = F2(
 	});
 var $elm$time$Time$State = F2(
 	function (taggers, processes) {
-		return {cW: processes, dc: taggers};
+		return {dg: processes, dx: taggers};
 	});
 var $elm$time$Time$init = $elm$core$Task$succeed(
 	A2($elm$time$Time$State, $elm$core$Dict$empty, $elm$core$Dict$empty));
@@ -6562,7 +6562,7 @@ var $elm$time$Time$spawnHelp = F3(
 	});
 var $elm$time$Time$onEffects = F3(
 	function (router, subs, _v0) {
-		var processes = _v0.cW;
+		var processes = _v0.dg;
 		var rightStep = F3(
 			function (_v6, id, _v7) {
 				var spawns = _v7.a;
@@ -6631,7 +6631,7 @@ var $elm$time$Time$millisToPosix = $elm$core$Basics$identity;
 var $elm$time$Time$now = _Time_now($elm$time$Time$millisToPosix);
 var $elm$time$Time$onSelfMsg = F3(
 	function (router, interval, state) {
-		var _v0 = A2($elm$core$Dict$get, interval, state.dc);
+		var _v0 = A2($elm$core$Dict$get, interval, state.dx);
 		if (_v0.$ === 1) {
 			return $elm$core$Task$succeed(state);
 		} else {
@@ -6712,7 +6712,7 @@ var $elm$core$String$toLower = _String_toLower;
 var $author$project$Main$isRunActive = function (run) {
 	return !A2(
 		$elm$core$List$member,
-		$elm$core$String$toLower(run.aA),
+		$elm$core$String$toLower(run.aU),
 		_List_fromArray(
 			['completed', 'succeeded', 'failed', 'aborted', 'rolled_back']));
 };
@@ -6728,32 +6728,33 @@ var $elm$core$Platform$Sub$batch = _Platform_batch;
 var $elm$core$Platform$Sub$none = $elm$core$Platform$Sub$batch(_List_Nil);
 var $author$project$Main$upgradePollIntervalMs = 3000;
 var $author$project$Main$subscriptions = function (model) {
-	return $author$project$Main$hasActiveUpgrade(model.t) ? A2($elm$time$Time$every, $author$project$Main$upgradePollIntervalMs, $author$project$Main$PollUpgrades) : $elm$core$Platform$Sub$none;
+	return $author$project$Main$hasActiveUpgrade(model.z) ? A2($elm$time$Time$every, $author$project$Main$upgradePollIntervalMs, $author$project$Main$PollUpgrades) : $elm$core$Platform$Sub$none;
 };
 var $author$project$Main$Failed = function (a) {
 	return {$: 3, a: a};
 };
 var $author$project$Main$Feedback = F2(
 	function (kind, message) {
-		return {bm: kind, aN: message};
+		return {bI: kind, a4: message};
 	});
 var $author$project$Main$FeedbackErr = 1;
 var $author$project$Main$FeedbackInfo = 2;
 var $author$project$Main$FeedbackOk = 0;
 var $author$project$Main$GotApproveWireResult = F2(
 	function (a, b) {
-		return {$: 74, a: a, b: b};
+		return {$: 103, a: a, b: b};
 	});
 var $author$project$Main$GotRevokeWireResult = F2(
 	function (a, b) {
-		return {$: 78, a: a, b: b};
+		return {$: 107, a: a, b: b};
 	});
 var $author$project$Main$GotUpgrades = function (a) {
-	return {$: 11, a: a};
+	return {$: 14, a: a};
 };
 var $author$project$Main$GotUpgradesPoll = function (a) {
-	return {$: 12, a: a};
+	return {$: 15, a: a};
 };
+var $author$project$Main$HealthTab = 5;
 var $author$project$Main$Loaded = function (a) {
 	return {$: 2, a: a};
 };
@@ -6770,11 +6771,11 @@ var $author$project$Main$decInFlight = function (model) {
 };
 var $author$project$Main$GotAlerts = F2(
 	function (a, b) {
-		return {$: 13, a: a, b: b};
+		return {$: 16, a: a, b: b};
 	});
 var $author$project$Main$AlertItem = F7(
 	function (id, at, wireId, severity, kind, message, acked) {
-		return {aX: acked, aH: at, cy: id, bm: kind, aN: message, bQ: severity, c: wireId};
+		return {be: acked, aZ: at, cX: id, bI: kind, a4: message, cb: severity, c: wireId};
 	});
 var $author$project$Main$alertDecoder = A8(
 	$elm$json$Json$Decode$map7,
@@ -6790,22 +6791,22 @@ var $author$project$Main$fetchAlerts = function (includeAll) {
 	var qs = includeAll ? '?all=true' : '';
 	return $elm$http$Http$get(
 		{
-			e: A2(
+			f: A2(
 				$author$project$Main$expectJsonWithError,
 				$author$project$Main$GotAlerts(includeAll),
 				A2(
 					$elm$json$Json$Decode$field,
 					'alerts',
 					$elm$json$Json$Decode$list($author$project$Main$alertDecoder))),
-			f: '/api/alerts' + qs
+			h: '/api/alerts' + qs
 		});
 };
 var $author$project$Main$GotBackhaul = function (a) {
-	return {$: 9, a: a};
+	return {$: 12, a: a};
 };
 var $author$project$Main$BackhaulStatus = F4(
 	function (dppCsign, meshing, wires, dppRelayEvents) {
-		return {bA: dppCsign, bB: dppRelayEvents, bo: meshing, ac: wires};
+		return {bT: dppCsign, bU: dppRelayEvents, bK: meshing, A: wires};
 	});
 var $elm$core$Dict$fromList = function (assocs) {
 	return A3(
@@ -6828,11 +6829,11 @@ var $elm$json$Json$Decode$dict = function (decoder) {
 };
 var $author$project$Main$DppRelayEvent = F3(
 	function (at, wireId, frame) {
-		return {aH: at, a5: frame, c: wireId};
+		return {aZ: at, bp: frame, c: wireId};
 	});
 var $author$project$Main$DppRelayFrame = F4(
 	function (enrolleeMac, freqMhz, frameType, bootstrapMethod) {
-		return {b8: bootstrapMethod, cl: enrolleeMac, cq: frameType, bk: freqMhz};
+		return {cx: bootstrapMethod, cK: enrolleeMac, cP: frameType, bH: freqMhz};
 	});
 var $author$project$Main$dppRelayFrameDecoder = A5(
 	$elm$json$Json$Decode$map4,
@@ -6850,7 +6851,7 @@ var $author$project$Main$dppRelayEventDecoder = A4(
 	A2($elm$json$Json$Decode$field, 'frame', $author$project$Main$dppRelayFrameDecoder));
 var $author$project$Main$WireBackhaulLive = F6(
 	function (parentWireId, phyRateMbps, channel, freqMhz, mode, peersCount) {
-		return {aJ: channel, bk: freqMhz, dE: mode, cO: parentWireId, cQ: peersCount, cR: phyRateMbps};
+		return {a$: channel, bH: freqMhz, dY: mode, c8: parentWireId, da: peersCount, db: phyRateMbps};
 	});
 var $author$project$Main$andMap = $elm$json$Json$Decode$map2($elm$core$Basics$apR);
 var $elm$core$Result$withDefault = F2(
@@ -6954,15 +6955,15 @@ var $author$project$Main$backhaulStatusDecoder = A5(
 		$elm$json$Json$Decode$list($author$project$Main$dppRelayEventDecoder)));
 var $author$project$Main$fetchBackhaul = $elm$http$Http$get(
 	{
-		e: A2($author$project$Main$expectJsonWithError, $author$project$Main$GotBackhaul, $author$project$Main$backhaulStatusDecoder),
-		f: '/api/backhaul'
+		f: A2($author$project$Main$expectJsonWithError, $author$project$Main$GotBackhaul, $author$project$Main$backhaulStatusDecoder),
+		h: '/api/backhaul'
 	});
 var $author$project$Main$GotCluster = function (a) {
-	return {$: 15, a: a};
+	return {$: 18, a: a};
 };
 var $author$project$Main$AutoHaStatus = F4(
 	function (approvedWires, targetVoters, caughtUpLearners, maxVoters) {
-		return {b3: approvedWires, ca: caughtUpLearners, cG: maxVoters, bX: targetVoters};
+		return {cr: approvedWires, cz: caughtUpLearners, c1: maxVoters, ci: targetVoters};
 	});
 var $author$project$Main$ClusterStatus = function (enabled) {
 	return function (clustered) {
@@ -6977,7 +6978,7 @@ var $author$project$Main$ClusterStatus = function (enabled) {
 										return function (learners) {
 											return function (nodes) {
 												return function (autoHa) {
-													return {aI: autoHa, a1: clustered, ch: currentTerm, d: enabled, bF: isLeader, cB: lastApplied, cE: leaderHttpAddr, bG: leaderId, bn: learners, z: nodeId, bI: nodes, bq: role, aW: voters};
+													return {a_: autoHa, bl: clustered, cG: currentTerm, e: enabled, bX: isLeader, cZ: lastApplied, c$: leaderHttpAddr, b_: leaderId, bJ: learners, G: nodeId, b0: nodes, bL: role, bd: voters};
 												};
 											};
 										};
@@ -7004,7 +7005,7 @@ var $author$project$Main$autoHaDecoder = A5(
 	A3($author$project$Main$defaultField, 'max_voters', 7, $elm$json$Json$Decode$int));
 var $author$project$Main$HeadNodeMeta = F5(
 	function (raftAddr, httpAddr, mgmtEndpoint, pubkeyHex, headId) {
-		return {as: headId, at: httpAddr, av: mgmtEndpoint, bO: pubkeyHex, ay: raftAddr};
+		return {aL: headId, aM: httpAddr, aO: mgmtEndpoint, b8: pubkeyHex, aS: raftAddr};
 	});
 var $author$project$Main$headNodeMetaDecoder = A6(
 	$elm$json$Json$Decode$map5,
@@ -7072,19 +7073,19 @@ var $author$project$Main$clusterStatusDecoder = A2(
 													$elm$json$Json$Decode$succeed($author$project$Main$ClusterStatus))))))))))))));
 var $author$project$Main$fetchCluster = $elm$http$Http$get(
 	{
-		e: A2($author$project$Main$expectJsonWithError, $author$project$Main$GotCluster, $author$project$Main$clusterStatusDecoder),
-		f: '/api/cluster'
+		f: A2($author$project$Main$expectJsonWithError, $author$project$Main$GotCluster, $author$project$Main$clusterStatusDecoder),
+		h: '/api/cluster'
 	});
 var $author$project$Main$GotFabric = function (a) {
-	return {$: 8, a: a};
+	return {$: 11, a: a};
 };
 var $author$project$Main$FabricStatus = F5(
 	function (wiresVersion, pending, approved, wires, alerts) {
-		return {l: alerts, bw: approved, bp: pending, ac: wires, dm: wiresVersion};
+		return {s: alerts, bQ: approved, a5: pending, A: wires, dG: wiresVersion};
 	});
 var $author$project$Main$ApprovedWire = F4(
 	function (wireId, pubkey, approvedAt, approvedBy) {
-		return {b1: approvedAt, b2: approvedBy, ax: pubkey, c: wireId};
+		return {cp: approvedAt, cq: approvedBy, aR: pubkey, c: wireId};
 	});
 var $author$project$Main$approvedWireDecoder = A5(
 	$elm$json$Json$Decode$map4,
@@ -7095,7 +7096,7 @@ var $author$project$Main$approvedWireDecoder = A5(
 	A3($author$project$Main$defaultField, 'approved_by', '', $elm$json$Json$Decode$string));
 var $author$project$Main$FabricAlert = F3(
 	function (at, wireId, message) {
-		return {aH: at, aN: message, c: wireId};
+		return {aZ: at, a4: message, c: wireId};
 	});
 var $author$project$Main$fabricAlertDecoder = A4(
 	$elm$json$Json$Decode$map3,
@@ -7105,7 +7106,7 @@ var $author$project$Main$fabricAlertDecoder = A4(
 	A3($author$project$Main$defaultField, 'message', '', $elm$json$Json$Decode$string));
 var $author$project$Main$PendingWire = F7(
 	function (wireId, fingerprint, pubkey, firstSeen, lastSeen, reportedBy, observedPort) {
-		return {bD: fingerprint, dz: firstSeen, cD: lastSeen, cL: observedPort, ax: pubkey, c0: reportedBy, c: wireId};
+		return {bo: fingerprint, dT: firstSeen, bZ: lastSeen, b2: observedPort, aR: pubkey, b9: reportedBy, c: wireId};
 	});
 var $author$project$Main$pendingWireDecoder = A8(
 	$elm$json$Json$Decode$map7,
@@ -7119,7 +7120,7 @@ var $author$project$Main$pendingWireDecoder = A8(
 	A3($author$project$Main$defaultField, 'observed_port', '', $elm$json$Json$Decode$string));
 var $author$project$Main$WireFabricLive = F6(
 	function (isRoot, uplinkState, pathCost, hopCount, parentId, downstreamCount) {
-		return {cj: downstreamCount, bl: hopCount, cz: isRoot, cN: parentId, bM: pathCost, bu: uplinkState};
+		return {cI: downstreamCount, bq: hopCount, bY: isRoot, c7: parentId, b5: pathCost, bC: uplinkState};
 	});
 var $author$project$Main$wireFabricLiveDecoder = A7(
 	$elm$json$Json$Decode$map6,
@@ -7156,15 +7157,15 @@ var $author$project$Main$fabricStatusDecoder = A6(
 		$elm$json$Json$Decode$list($author$project$Main$fabricAlertDecoder)));
 var $author$project$Main$fetchFabric = $elm$http$Http$get(
 	{
-		e: A2($author$project$Main$expectJsonWithError, $author$project$Main$GotFabric, $author$project$Main$fabricStatusDecoder),
-		f: '/api/fabric'
+		f: A2($author$project$Main$expectJsonWithError, $author$project$Main$GotFabric, $author$project$Main$fabricStatusDecoder),
+		h: '/api/fabric'
 	});
 var $author$project$Main$GotIntentHistory = function (a) {
-	return {$: 6, a: a};
+	return {$: 9, a: a};
 };
 var $author$project$Main$IntentGeneration = F4(
 	function (generation, createdAt, author, note) {
-		return {bx: author, cg: createdAt, n: generation, bJ: note};
+		return {bR: author, cF: createdAt, q: generation, b1: note};
 	});
 var $author$project$Main$intentGenerationDecoder = A5(
 	$elm$json$Json$Decode$map4,
@@ -7199,23 +7200,156 @@ var $author$project$Main$intentHistoryDecoder = $elm$json$Json$Decode$oneOf(
 		]));
 var $author$project$Main$fetchIntentHistory = $elm$http$Http$get(
 	{
-		e: A2($author$project$Main$expectJsonWithError, $author$project$Main$GotIntentHistory, $author$project$Main$intentHistoryDecoder),
-		f: '/api/intent/history'
+		f: A2($author$project$Main$expectJsonWithError, $author$project$Main$GotIntentHistory, $author$project$Main$intentHistoryDecoder),
+		h: '/api/intent/history'
+	});
+var $author$project$Main$GotNetworks = function (a) {
+	return {$: 8, a: a};
+};
+var $author$project$Main$NetworksSnapshot = F3(
+	function (generation, networks, wires) {
+		return {q: generation, i: networks, A: wires};
+	});
+var $author$project$Main$NetworkSummary = function (name) {
+	return function (vlan) {
+		return function (vlanName) {
+			return function (security) {
+				return function (hasPassphrase) {
+					return function (radiusServer) {
+						return function (radiusPort) {
+							return function (hasRadiusSecret) {
+								return function (txpower) {
+									return function (txpowerDbm) {
+										return function (bands) {
+											return function (isolate) {
+												return function (assignedPorts) {
+													return {cs: assignedPorts, v: bands, aw: hasPassphrase, ax: hasRadiusSecret, X: isolate, d: name, H: radiusPort, ao: radiusServer, g: security, ab: txpower, y: txpowerDbm, L: vlan, ed: vlanName};
+												};
+											};
+										};
+									};
+								};
+							};
+						};
+					};
+				};
+			};
+		};
+	};
+};
+var $author$project$Main$NetworkAssignedPort = F3(
+	function (wireId, wireName, portName) {
+		return {aC: portName, c: wireId, cl: wireName};
+	});
+var $author$project$Main$networkAssignedPortDecoder = A4(
+	$elm$json$Json$Decode$map3,
+	$author$project$Main$NetworkAssignedPort,
+	A2($elm$json$Json$Decode$field, 'wire_id', $elm$json$Json$Decode$string),
+	A3($author$project$Main$defaultField, 'wire_name', '', $elm$json$Json$Decode$string),
+	A2($elm$json$Json$Decode$field, 'port', $elm$json$Json$Decode$string));
+var $author$project$Main$networkSummaryDecoder = A2(
+	$author$project$Main$andMap,
+	A3(
+		$author$project$Main$defaultField,
+		'assigned_ports',
+		_List_Nil,
+		$elm$json$Json$Decode$list($author$project$Main$networkAssignedPortDecoder)),
+	A2(
+		$author$project$Main$andMap,
+		A3($author$project$Main$defaultField, 'isolate', false, $elm$json$Json$Decode$bool),
+		A2(
+			$author$project$Main$andMap,
+			A3(
+				$author$project$Main$defaultField,
+				'bands',
+				_List_Nil,
+				$elm$json$Json$Decode$list($elm$json$Json$Decode$string)),
+			A2(
+				$author$project$Main$andMap,
+				A2($author$project$Main$optionalField, 'txpower_dbm', $elm$json$Json$Decode$int),
+				A2(
+					$author$project$Main$andMap,
+					A3($author$project$Main$defaultField, 'txpower', 'auto', $elm$json$Json$Decode$string),
+					A2(
+						$author$project$Main$andMap,
+						A3($author$project$Main$defaultField, 'has_radius_secret', false, $elm$json$Json$Decode$bool),
+						A2(
+							$author$project$Main$andMap,
+							A2($author$project$Main$optionalField, 'radius_port', $elm$json$Json$Decode$int),
+							A2(
+								$author$project$Main$andMap,
+								A2($author$project$Main$optionalField, 'radius_server', $elm$json$Json$Decode$string),
+								A2(
+									$author$project$Main$andMap,
+									A3($author$project$Main$defaultField, 'has_passphrase', false, $elm$json$Json$Decode$bool),
+									A2(
+										$author$project$Main$andMap,
+										A3($author$project$Main$defaultField, 'security', 'none', $elm$json$Json$Decode$string),
+										A2(
+											$author$project$Main$andMap,
+											A2($author$project$Main$optionalField, 'vlan_name', $elm$json$Json$Decode$string),
+											A2(
+												$author$project$Main$andMap,
+												A3($author$project$Main$defaultField, 'vlan', 0, $elm$json$Json$Decode$int),
+												A2(
+													$author$project$Main$andMap,
+													A2($elm$json$Json$Decode$field, 'name', $elm$json$Json$Decode$string),
+													$elm$json$Json$Decode$succeed($author$project$Main$NetworkSummary))))))))))))));
+var $author$project$Main$NetworkWireSummary = F7(
+	function (wireId, name, board, connected, wanPort, availablePorts, portAssignments) {
+		return {bD: availablePorts, bi: board, aI: connected, d: name, b6: portAssignments, ac: wanPort, c: wireId};
+	});
+var $author$project$Main$networkWireSummaryDecoder = A8(
+	$elm$json$Json$Decode$map7,
+	$author$project$Main$NetworkWireSummary,
+	A2($elm$json$Json$Decode$field, 'wire_id', $elm$json$Json$Decode$string),
+	A3($author$project$Main$defaultField, 'name', '', $elm$json$Json$Decode$string),
+	A2($author$project$Main$optionalField, 'board', $elm$json$Json$Decode$string),
+	A3($author$project$Main$defaultField, 'connected', false, $elm$json$Json$Decode$bool),
+	A2($author$project$Main$optionalField, 'wan_port', $elm$json$Json$Decode$string),
+	A3(
+		$author$project$Main$defaultField,
+		'available_ports',
+		_List_Nil,
+		$elm$json$Json$Decode$list($elm$json$Json$Decode$string)),
+	A3(
+		$author$project$Main$defaultField,
+		'port_assignments',
+		$elm$core$Dict$empty,
+		$elm$json$Json$Decode$dict($elm$json$Json$Decode$string)));
+var $author$project$Main$networksSnapshotDecoder = A4(
+	$elm$json$Json$Decode$map3,
+	$author$project$Main$NetworksSnapshot,
+	A2($author$project$Main$optionalField, 'generation', $elm$json$Json$Decode$int),
+	A3(
+		$author$project$Main$defaultField,
+		'networks',
+		_List_Nil,
+		$elm$json$Json$Decode$list($author$project$Main$networkSummaryDecoder)),
+	A3(
+		$author$project$Main$defaultField,
+		'wires',
+		_List_Nil,
+		$elm$json$Json$Decode$list($author$project$Main$networkWireSummaryDecoder)));
+var $author$project$Main$fetchNetworks = $elm$http$Http$get(
+	{
+		f: A2($author$project$Main$expectJsonWithError, $author$project$Main$GotNetworks, $author$project$Main$networksSnapshotDecoder),
+		h: '/api/networks'
 	});
 var $author$project$Main$GotRf = function (a) {
-	return {$: 10, a: a};
+	return {$: 13, a: a};
 };
 var $author$project$Main$RfStatus = F3(
 	function (plan, telemetry, roamingSummary) {
-		return {cT: plan, c4: roamingSummary, B: telemetry};
+		return {dd: plan, dp: roamingSummary, J: telemetry};
 	});
 var $author$project$Main$RfPlan = F5(
 	function (version, computedAt, backhaulChannel, backhaulBand, assignments) {
-		return {b4: assignments, b5: backhaulBand, b6: backhaulChannel, cd: computedAt, bZ: version};
+		return {ct: assignments, cu: backhaulBand, cv: backhaulChannel, cC: computedAt, ck: version};
 	});
 var $author$project$Main$RadioAssignment = F3(
 	function (channel, htmode, txpowerDbm) {
-		return {aJ: channel, cx: htmode, dh: txpowerDbm};
+		return {a$: channel, cW: htmode, y: txpowerDbm};
 	});
 var $author$project$Main$radioAssignmentDecoder = A4(
 	$elm$json$Json$Decode$map3,
@@ -7238,11 +7372,11 @@ var $author$project$Main$rfPlanDecoder = A6(
 			$elm$json$Json$Decode$dict($author$project$Main$radioAssignmentDecoder))));
 var $author$project$Main$WireRoamingSummary = F4(
 	function (usteerEnabled, usteerSsids, usteerPeerAddrs, bss) {
-		return {b9: bss, bY: usteerEnabled, aU: usteerPeerAddrs, bv: usteerSsids};
+		return {cy: bss, cj: usteerEnabled, bb: usteerPeerAddrs, bP: usteerSsids};
 	});
 var $author$project$Main$BssRoamingSummary = F7(
 	function (macaddr, mobilityDomain, nasid, wpaKeyMgmt, r0khCount, r1khCount, rrmNeighborsCount) {
-		return {cF: macaddr, cJ: mobilityDomain, dF: nasid, cZ: r0khCount, c_: r1khCount, c6: rrmNeighborsCount, dn: wpaKeyMgmt};
+		return {c0: macaddr, c4: mobilityDomain, dZ: nasid, dj: r0khCount, dk: r1khCount, dr: rrmNeighborsCount, dH: wpaKeyMgmt};
 	});
 var $author$project$Main$bssRoamingSummaryDecoder = A8(
 	$elm$json$Json$Decode$map7,
@@ -7276,7 +7410,7 @@ var $author$project$Main$wireRoamingSummaryDecoder = A5(
 			$elm$json$Json$Decode$dict($author$project$Main$bssRoamingSummaryDecoder))));
 var $author$project$Main$WireTelemetry = F2(
 	function (wireId, radioCount) {
-		return {dJ: radioCount, c: wireId};
+		return {d1: radioCount, c: wireId};
 	});
 var $author$project$Main$wireTelemetryRfDecoder = A3(
 	$elm$json$Json$Decode$map2,
@@ -7306,16 +7440,16 @@ var $author$project$Main$rfStatusDecoder = A4(
 		$elm$json$Json$Decode$dict($author$project$Main$wireRoamingSummaryDecoder)));
 var $author$project$Main$fetchRf = $elm$http$Http$get(
 	{
-		e: A2($author$project$Main$expectJsonWithError, $author$project$Main$GotRf, $author$project$Main$rfStatusDecoder),
-		f: '/api/rf'
+		f: A2($author$project$Main$expectJsonWithError, $author$project$Main$GotRf, $author$project$Main$rfStatusDecoder),
+		h: '/api/rf'
 	});
 var $author$project$Main$GotTailscale = function (a) {
-	return {$: 7, a: a};
+	return {$: 10, a: a};
 };
 var $elm$url$Url$percentEncode = _Url_percentEncode;
 var $author$project$Main$TailscaleLive = F4(
 	function (backendState, hostname, tailscaleIps, authUrl) {
-		return {R: authUrl, bh: backendState, cw: hostname, de: tailscaleIps};
+		return {af: authUrl, bE: backendState, cV: hostname, dz: tailscaleIps};
 	});
 var $author$project$Main$tailscaleLiveDecoder = A5(
 	$elm$json$Json$Decode$map4,
@@ -7332,16 +7466,16 @@ var $author$project$Main$fetchTailscale = function (wireId) {
 	var qs = $elm$core$String$isEmpty(wireId) ? '' : ('?wire=' + $elm$url$Url$percentEncode(wireId));
 	return $elm$http$Http$get(
 		{
-			e: A2($author$project$Main$expectJsonWithError, $author$project$Main$GotTailscale, $author$project$Main$tailscaleLiveDecoder),
-			f: '/api/tailscale' + qs
+			f: A2($author$project$Main$expectJsonWithError, $author$project$Main$GotTailscale, $author$project$Main$tailscaleLiveDecoder),
+			h: '/api/tailscale' + qs
 		});
 };
 var $author$project$Main$GotTelemetry = function (a) {
-	return {$: 14, a: a};
+	return {$: 17, a: a};
 };
 var $author$project$Main$TelemetryPayload = F2(
 	function (snapshots, alerts) {
-		return {l: alerts, bS: snapshots};
+		return {s: alerts, cd: snapshots};
 	});
 var $author$project$Main$WireTelemetrySnapshot = function (wireId) {
 	return function (collectedAt) {
@@ -7365,7 +7499,7 @@ var $author$project$Main$WireTelemetrySnapshot = function (wireId) {
 																			return function (rollbackCount) {
 																				return function (lastRollbackReason) {
 																					return function (firmwareVersion) {
-																						return {b7: backhaulPhyRateMbps, du: collectedAt, ce: configDrifted, cf: configGeneration, a2: connected, dv: degraded, cj: downstreamCount, bC: driftedFiles, cn: expectedGeneration, co: firmwareVersion, bl: hopCount, cC: lastRollbackReason, cH: memAvailableKb, cI: memTotalKb, bL: oomKillCount, cN: parentId, bM: pathCost, dL: reparentCount10m, c5: rollbackCount, c7: rstpTcCount, bu: uplinkState, c: wireId};
+																						return {cw: backhaulPhyRateMbps, dO: collectedAt, cD: configDrifted, cE: configGeneration, aI: connected, dP: degraded, cI: downstreamCount, bV: driftedFiles, cM: expectedGeneration, cN: firmwareVersion, bq: hopCount, c_: lastRollbackReason, c2: memAvailableKb, c3: memTotalKb, b4: oomKillCount, c7: parentId, b5: pathCost, d3: reparentCount10m, dq: rollbackCount, ds: rstpTcCount, bC: uplinkState, c: wireId};
 																					};
 																				};
 																			};
@@ -7476,17 +7610,17 @@ var $author$project$Main$fetchTelemetry = function (collect) {
 	var qs = collect ? '?collect=true' : '';
 	return $elm$http$Http$get(
 		{
-			e: A2($author$project$Main$expectJsonWithError, $author$project$Main$GotTelemetry, $author$project$Main$telemetryPayloadDecoder),
-			f: '/api/telemetry' + qs
+			f: A2($author$project$Main$expectJsonWithError, $author$project$Main$GotTelemetry, $author$project$Main$telemetryPayloadDecoder),
+			h: '/api/telemetry' + qs
 		});
 };
 var $author$project$Main$UpgradeRun = F9(
 	function (runId, targetRelease, state, currentWave, totalWaves, startedAt, finishedAt, error, wires) {
-		return {bz: currentWave, bi: error, bE: finishedAt, a9: runId, bU: startedAt, aA: state, _: targetRelease, bt: totalWaves, ac: wires};
+		return {bS: currentWave, bF: error, bW: finishedAt, bu: runId, cf: startedAt, aU: state, aq: targetRelease, bO: totalWaves, A: wires};
 	});
 var $author$project$Main$UpgradeWireStatus = F9(
 	function (runId, wireId, wave, state, startedAt, finishedAt, fromVersion, toVersion, error) {
-		return {bi: error, bE: finishedAt, cr: fromVersion, a9: runId, bU: startedAt, aA: state, df: toVersion, dj: wave, c: wireId};
+		return {bF: error, bW: finishedAt, cQ: fromVersion, bu: runId, cf: startedAt, aU: state, dA: toVersion, dD: wave, c: wireId};
 	});
 var $author$project$Main$upgradeWireStatusDecoder = A2(
 	$author$project$Main$andMap,
@@ -7551,14 +7685,14 @@ var $author$project$Main$upgradeRunDecoder = A2(
 var $author$project$Main$fetchUpgrades = function (tagger) {
 	return $elm$http$Http$get(
 		{
-			e: A2(
+			f: A2(
 				$author$project$Main$expectJsonWithError,
 				tagger,
 				A2(
 					$elm$json$Json$Decode$field,
 					'runs',
 					$elm$json$Json$Decode$list($author$project$Main$upgradeRunDecoder))),
-			f: '/api/upgrades'
+			h: '/api/upgrades'
 		});
 };
 var $elm$core$List$filter = F2(
@@ -7597,12 +7731,37 @@ var $author$project$Main$formatApiError = F2(
 				return 'Invalid URL: ' + url;
 		}
 	});
+var $author$project$Main$initialNetworkForm = {v: _List_Nil, aw: false, ax: false, X: false, d: '', aP: $elm$core$Maybe$Nothing, n: '', H: '1812', an: '', ao: '', g: 'sae-mixed', ab: 'auto', y: '', L: ''};
 var $elm$core$List$isEmpty = function (xs) {
 	if (!xs.b) {
 		return true;
 	} else {
 		return false;
 	}
+};
+var $author$project$Main$isEnterpriseSecurity = function (sec) {
+	return A2(
+		$elm$core$List$member,
+		sec,
+		_List_fromArray(
+			['wpa3-mixed', 'wpa3', 'wpa2']));
+};
+var $author$project$Main$isExpertOnlyTab = function (tab) {
+	switch (tab) {
+		case 0:
+			return false;
+		case 1:
+			return false;
+		default:
+			return true;
+	}
+};
+var $author$project$Main$isPskSecurity = function (sec) {
+	return A2(
+		$elm$core$List$member,
+		sec,
+		_List_fromArray(
+			['sae-mixed', 'sae', 'psk2']));
 };
 var $author$project$Main$keepLoadedOrLoading = function (st) {
 	if (st.$ === 2) {
@@ -7615,10 +7774,10 @@ var $author$project$Main$keepLoadedOrLoading = function (st) {
 var $elm$core$Platform$Cmd$none = $elm$core$Platform$Cmd$batch(_List_Nil);
 var $author$project$Main$loadTabData = F2(
 	function (tab, model) {
-		var _v0 = model.O;
+		var _v0 = model.aa;
 		if (_v0.$ === 2) {
 			var snap = _v0.a;
-			if (_Utils_eq(snap.n, $elm$core$Maybe$Nothing)) {
+			if (_Utils_eq(snap.q, $elm$core$Maybe$Nothing)) {
 				return _Utils_Tuple2(model, $elm$core$Platform$Cmd$none);
 			} else {
 				switch (tab) {
@@ -7627,13 +7786,17 @@ var $author$project$Main$loadTabData = F2(
 							_Utils_update(
 								model,
 								{
-									a: model.a + 2,
-									V: $author$project$Main$keepLoadedOrLoading(model.V)
+									m: $author$project$Main$keepLoadedOrLoading(model.m),
+									a: model.a + 4,
+									ak: $author$project$Main$keepLoadedOrLoading(model.ak),
+									i: $author$project$Main$keepLoadedOrLoading(model.i)
 								}),
 							$elm$core$Platform$Cmd$batch(
 								_List_fromArray(
 									[
 										$author$project$Main$fetchStatus(0),
+										$author$project$Main$fetchFabric,
+										$author$project$Main$fetchNetworks,
 										$author$project$Main$fetchIntentHistory
 									])));
 					case 1:
@@ -7641,44 +7804,53 @@ var $author$project$Main$loadTabData = F2(
 							_Utils_update(
 								model,
 								{
-									S: $author$project$Main$keepLoadedOrLoading(model.S),
-									p: $author$project$Main$keepLoadedOrLoading(model.p),
-									a: model.a + 2
+									a: model.a + 1,
+									i: $author$project$Main$keepLoadedOrLoading(model.i)
 								}),
-							$elm$core$Platform$Cmd$batch(
-								_List_fromArray(
-									[$author$project$Main$fetchFabric, $author$project$Main$fetchBackhaul])));
+							$author$project$Main$fetchNetworks);
 					case 2:
 						return _Utils_Tuple2(
 							_Utils_update(
 								model,
 								{
-									a: model.a + 1,
-									N: $author$project$Main$keepLoadedOrLoading(model.N)
+									ag: $author$project$Main$keepLoadedOrLoading(model.ag),
+									m: $author$project$Main$keepLoadedOrLoading(model.m),
+									a: model.a + 2
 								}),
-							$author$project$Main$fetchRf);
+							$elm$core$Platform$Cmd$batch(
+								_List_fromArray(
+									[$author$project$Main$fetchFabric, $author$project$Main$fetchBackhaul])));
 					case 3:
 						return _Utils_Tuple2(
 							_Utils_update(
 								model,
 								{
 									a: model.a + 1,
-									t: $author$project$Main$keepLoadedOrLoading(model.t)
+									_: $author$project$Main$keepLoadedOrLoading(model._)
 								}),
-							$author$project$Main$fetchUpgrades($author$project$Main$GotUpgrades));
+							$author$project$Main$fetchRf);
 					case 4:
 						return _Utils_Tuple2(
 							_Utils_update(
 								model,
 								{
-									l: $author$project$Main$keepLoadedOrLoading(model.l),
+									a: model.a + 1,
+									z: $author$project$Main$keepLoadedOrLoading(model.z)
+								}),
+							$author$project$Main$fetchUpgrades($author$project$Main$GotUpgrades));
+					case 5:
+						return _Utils_Tuple2(
+							_Utils_update(
+								model,
+								{
+									s: $author$project$Main$keepLoadedOrLoading(model.s),
 									a: model.a + 2,
-									B: $author$project$Main$keepLoadedOrLoading(model.B)
+									J: $author$project$Main$keepLoadedOrLoading(model.J)
 								}),
 							$elm$core$Platform$Cmd$batch(
 								_List_fromArray(
 									[
-										$author$project$Main$fetchAlerts(model.A),
+										$author$project$Main$fetchAlerts(model.I),
 										$author$project$Main$fetchTelemetry(false)
 									])));
 					default:
@@ -7686,7 +7858,7 @@ var $author$project$Main$loadTabData = F2(
 							_Utils_update(
 								model,
 								{
-									m: $author$project$Main$keepLoadedOrLoading(model.m),
+									t: $author$project$Main$keepLoadedOrLoading(model.t),
 									a: model.a + 1
 								}),
 							$author$project$Main$fetchCluster);
@@ -7708,7 +7880,7 @@ var $elm$core$Maybe$map = F2(
 	});
 var $elm$core$Basics$neq = _Utils_notEqual;
 var $author$project$Main$networkKey = function (net) {
-	return net.s + ('\u0000' + net.H);
+	return net.x + ('\u0000' + net.T);
 };
 var $elm$core$Result$map = F2(
 	function (func, ra) {
@@ -7759,11 +7931,11 @@ var $author$project$Main$plural = function (n) {
 	return (n === 1) ? '' : 's';
 };
 var $author$project$Main$GotWifiScan = function (a) {
-	return {$: 41, a: a};
+	return {$: 44, a: a};
 };
 var $author$project$Main$WifiNetwork = F6(
 	function (ssid, bssid, band, channel, security, signalDbm) {
-		return {H: band, E: bssid, aJ: channel, r: security, c9: signalDbm, s: ssid};
+		return {T: band, O: bssid, a$: channel, g: security, du: signalDbm, x: ssid};
 	});
 var $author$project$Main$wifiNetworkDecoder = A7(
 	$elm$json$Json$Decode$map6,
@@ -7778,7 +7950,7 @@ var $author$project$Main$scanWifi = function (wireId) {
 	var qs = $elm$core$String$isEmpty(wireId) ? '' : ('?wire=' + $elm$url$Url$percentEncode(wireId));
 	return $elm$http$Http$get(
 		{
-			e: A2(
+			f: A2(
 				$author$project$Main$expectJsonWithError,
 				$author$project$Main$GotWifiScan,
 				A3(
@@ -7786,12 +7958,12 @@ var $author$project$Main$scanWifi = function (wireId) {
 					'networks',
 					_List_Nil,
 					$elm$json$Json$Decode$list($author$project$Main$wifiNetworkDecoder))),
-			f: '/api/wifi/scan' + qs
+			h: '/api/wifi/scan' + qs
 		});
 };
 var $author$project$Main$GotAbortUpgradeResult = F2(
 	function (a, b) {
-		return {$: 98, a: a, b: b};
+		return {$: 127, a: a, b: b};
 	});
 var $elm$http$Http$jsonBody = function (value) {
 	return A2(
@@ -7814,7 +7986,7 @@ var $elm$json$Json$Encode$object = function (pairs) {
 };
 var $elm$http$Http$post = function (r) {
 	return $elm$http$Http$request(
-		{j: r.j, e: r.e, ct: _List_Nil, dD: 'POST', dR: $elm$core$Maybe$Nothing, dg: $elm$core$Maybe$Nothing, f: r.f});
+		{j: r.j, f: r.f, cS: _List_Nil, dX: 'POST', d9: $elm$core$Maybe$Nothing, dB: $elm$core$Maybe$Nothing, h: r.h});
 };
 var $elm$json$Json$Encode$string = _Json_wrap;
 var $author$project$Main$submitAbortUpgrade = function (runId) {
@@ -7828,15 +8000,15 @@ var $author$project$Main$submitAbortUpgrade = function (runId) {
 							'run_id',
 							$elm$json$Json$Encode$string(runId))
 						]))),
-			e: A2(
+			f: A2(
 				$author$project$Main$expectJsonWithError,
 				$author$project$Main$GotAbortUpgradeResult(runId),
 				A3($author$project$Main$defaultField, 'aborted', true, $elm$json$Json$Decode$bool)),
-			f: '/api/upgrades/abort'
+			h: '/api/upgrades/abort'
 		});
 };
 var $author$project$Main$GotAckAlertsResult = function (a) {
-	return {$: 103, a: a};
+	return {$: 132, a: a};
 };
 var $elm$json$Json$Encode$bool = _Json_wrap;
 var $elm$json$Json$Encode$int = _Json_wrap;
@@ -7867,15 +8039,15 @@ var $author$project$Main$submitAckAlert = F2(
 			{
 				j: $elm$http$Http$jsonBody(
 					$elm$json$Json$Encode$object(fields)),
-				e: A2(
+				f: A2(
 					$author$project$Main$expectJsonWithError,
 					$author$project$Main$GotAckAlertsResult,
 					A3($author$project$Main$defaultField, 'acked', 0, $elm$json$Json$Decode$int)),
-				f: '/api/alerts/ack'
+				h: '/api/alerts/ack'
 			});
 	});
 var $author$project$Main$GotAddMemberResult = function (a) {
-	return {$: 119, a: a};
+	return {$: 148, a: a};
 };
 var $author$project$Main$submitAddMember = F2(
 	function (nodeId, af) {
@@ -7891,31 +8063,31 @@ var $author$project$Main$submitAddMember = F2(
 								_Utils_Tuple2(
 								'pubkey',
 								$elm$json$Json$Encode$string(
-									$elm$core$String$trim(af.ax))),
+									$elm$core$String$trim(af.aR))),
 								_Utils_Tuple2(
 								'mgmt_endpoint',
 								$elm$json$Json$Encode$string(
-									$elm$core$String$trim(af.av))),
+									$elm$core$String$trim(af.aO))),
 								_Utils_Tuple2(
 								'raft_addr',
 								$elm$json$Json$Encode$string(
-									$elm$core$String$trim(af.ay))),
+									$elm$core$String$trim(af.aS))),
 								_Utils_Tuple2(
 								'http_addr',
 								$elm$json$Json$Encode$string(
-									$elm$core$String$trim(af.at)))
+									$elm$core$String$trim(af.aM)))
 							]))),
-				e: A2($author$project$Main$expectJsonWithError, $author$project$Main$GotAddMemberResult, $author$project$Main$clusterStatusDecoder),
-				f: '/api/cluster/add-member'
+				f: A2($author$project$Main$expectJsonWithError, $author$project$Main$GotAddMemberResult, $author$project$Main$clusterStatusDecoder),
+				h: '/api/cluster/add-member'
 			});
 	});
 var $author$project$Main$GotArmPortResult = F3(
 	function (a, b, c) {
-		return {$: 84, a: a, b: b, c: c};
+		return {$: 113, a: a, b: b, c: c};
 	});
 var $elm$json$Json$Encode$null = _Json_encodeNull;
 var $author$project$Main$submitArmPort = function (af) {
-	var portText = $elm$core$String$trim(af.aO);
+	var portText = $elm$core$String$trim(af.aC);
 	var durationVal = A2(
 		$elm$core$Maybe$withDefault,
 		$elm$json$Json$Encode$null,
@@ -7923,7 +8095,7 @@ var $author$project$Main$submitArmPort = function (af) {
 			$elm$core$Maybe$map,
 			$elm$json$Json$Encode$int,
 			$elm$core$String$toInt(
-				$elm$core$String$trim(af.a4))));
+				$elm$core$String$trim(af.bn))));
 	var body = $elm$json$Json$Encode$object(
 		_List_fromArray(
 			[
@@ -7938,16 +8110,48 @@ var $author$project$Main$submitArmPort = function (af) {
 	return $elm$http$Http$post(
 		{
 			j: $elm$http$Http$jsonBody(body),
-			e: A2(
+			f: A2(
 				$author$project$Main$expectJsonWithError,
 				A2($author$project$Main$GotArmPortResult, af.c, portText),
 				$elm$json$Json$Decode$succeed('ok')),
-			f: '/api/fabric/arm-port'
+			h: '/api/fabric/arm-port'
 		});
 };
+var $author$project$Main$GotAssignPortResult = F4(
+	function (a, b, c, d) {
+		return {$: 100, a: a, b: b, c: c, d: d};
+	});
+var $author$project$Main$submitAssignNetworkPort = F3(
+	function (wireId, portName, maybeNet) {
+		var body = $elm$json$Json$Encode$object(
+			_List_fromArray(
+				[
+					_Utils_Tuple2(
+					'wire_id',
+					$elm$json$Json$Encode$string(wireId)),
+					_Utils_Tuple2(
+					'port',
+					$elm$json$Json$Encode$string(portName)),
+					_Utils_Tuple2(
+					'network',
+					A2(
+						$elm$core$Maybe$withDefault,
+						$elm$json$Json$Encode$null,
+						A2($elm$core$Maybe$map, $elm$json$Json$Encode$string, maybeNet)))
+				]));
+		return $elm$http$Http$post(
+			{
+				j: $elm$http$Http$jsonBody(body),
+				f: A2(
+					$author$project$Main$expectJsonWithError,
+					A3($author$project$Main$GotAssignPortResult, wireId, portName, maybeNet),
+					A2($elm$json$Json$Decode$field, 'generation', $elm$json$Json$Decode$int)),
+				h: '/api/networks/ports'
+			});
+	});
 var $author$project$Main$GotCaptivePortalResult = F2(
 	function (a, b) {
-		return {$: 54, a: a, b: b};
+		return {$: 57, a: a, b: b};
 	});
 var $author$project$Main$encodeNullableTrimmed = function (raw) {
 	var trimmed = $elm$core$String$trim(raw);
@@ -7971,35 +8175,35 @@ var $author$project$Main$submitCaptivePortal = F3(
 		return $elm$http$Http$post(
 			{
 				j: $elm$http$Http$jsonBody(body),
-				e: A2(
+				f: A2(
 					$author$project$Main$expectJsonWithError,
 					$author$project$Main$GotCaptivePortalResult(enabled),
 					A2($elm$json$Json$Decode$field, 'generation', $elm$json$Json$Decode$int)),
-				f: '/api/wifi/captive-portal'
+				h: '/api/wifi/captive-portal'
 			});
 	});
 var $author$project$Main$GotCellularUpdateResult = F2(
 	function (a, b) {
-		return {$: 71, a: a, b: b};
+		return {$: 74, a: a, b: b};
 	});
 var $author$project$Main$submitCellular = F2(
 	function (wireId, cf) {
-		var mtuVal = cf.d ? A2(
+		var mtuVal = cf.e ? A2(
 			$elm$core$Maybe$withDefault,
 			$elm$json$Json$Encode$null,
 			A2(
 				$elm$core$Maybe$map,
 				$elm$json$Json$Encode$int,
 				$elm$core$String$toInt(
-					$elm$core$String$trim(cf.ai)))) : $elm$json$Json$Encode$null;
-		var metricVal = cf.d ? A2(
+					$elm$core$String$trim(cf.aA)))) : $elm$json$Json$Encode$null;
+		var metricVal = cf.e ? A2(
 			$elm$core$Maybe$withDefault,
 			$elm$json$Json$Encode$null,
 			A2(
 				$elm$core$Maybe$map,
 				$elm$json$Json$Encode$int,
 				$elm$core$String$toInt(
-					$elm$core$String$trim(cf.W)))) : $elm$json$Json$Encode$null;
+					$elm$core$String$trim(cf.al)))) : $elm$json$Json$Encode$null;
 		var body = $elm$json$Json$Encode$object(
 			_List_fromArray(
 				[
@@ -8008,33 +8212,55 @@ var $author$project$Main$submitCellular = F2(
 					$author$project$Main$encodeNullableTrimmed(wireId)),
 					_Utils_Tuple2(
 					'enabled',
-					$elm$json$Json$Encode$bool(cf.d)),
+					$elm$json$Json$Encode$bool(cf.e)),
 					_Utils_Tuple2(
 					'device',
-					cf.d ? $author$project$Main$encodeNullableTrimmed(cf.K) : $elm$json$Json$Encode$null),
+					cf.e ? $author$project$Main$encodeNullableTrimmed(cf.W) : $elm$json$Json$Encode$null),
 					_Utils_Tuple2(
 					'apn',
-					cf.d ? $author$project$Main$encodeNullableTrimmed(cf.ae) : $elm$json$Json$Encode$null),
+					cf.e ? $author$project$Main$encodeNullableTrimmed(cf.au) : $elm$json$Json$Encode$null),
 					_Utils_Tuple2('mtu', mtuVal),
 					_Utils_Tuple2('metric', metricVal)
 				]));
 		return $elm$http$Http$post(
 			{
 				j: $elm$http$Http$jsonBody(body),
-				e: A2(
+				f: A2(
 					$author$project$Main$expectJsonWithError,
-					$author$project$Main$GotCellularUpdateResult(cf.d),
+					$author$project$Main$GotCellularUpdateResult(cf.e),
 					A2($elm$json$Json$Decode$field, 'generation', $elm$json$Json$Decode$int)),
-				f: '/api/uplinks/cellular'
+				h: '/api/uplinks/cellular'
 			});
 	});
+var $author$project$Main$GotDeleteNetworkResult = F2(
+	function (a, b) {
+		return {$: 95, a: a, b: b};
+	});
+var $author$project$Main$submitDeleteNetwork = function (netName) {
+	return $elm$http$Http$post(
+		{
+			j: $elm$http$Http$jsonBody(
+				$elm$json$Json$Encode$object(
+					_List_fromArray(
+						[
+							_Utils_Tuple2(
+							'name',
+							$elm$json$Json$Encode$string(netName))
+						]))),
+			f: A2(
+				$author$project$Main$expectJsonWithError,
+				$author$project$Main$GotDeleteNetworkResult(netName),
+				A2($elm$json$Json$Decode$field, 'generation', $elm$json$Json$Decode$int)),
+			h: '/api/networks/delete'
+		});
+};
 var $author$project$Main$GotJoinResult = F2(
 	function (a, b) {
-		return {$: 52, a: a, b: b};
+		return {$: 55, a: a, b: b};
 	});
 var $author$project$Main$submitJoinWifi = F2(
 	function (wireId, jf) {
-		var ssid = $elm$core$String$trim(jf.s);
+		var ssid = $elm$core$String$trim(jf.x);
 		var body = $elm$json$Json$Encode$object(
 			_List_fromArray(
 				[
@@ -8043,39 +8269,39 @@ var $author$project$Main$submitJoinWifi = F2(
 					$author$project$Main$encodeNullableTrimmed(wireId)),
 					_Utils_Tuple2(
 					'device',
-					$elm$json$Json$Encode$string(jf.H)),
+					$elm$json$Json$Encode$string(jf.T)),
 					_Utils_Tuple2(
 					'ssid',
 					$elm$json$Json$Encode$string(ssid)),
 					_Utils_Tuple2(
 					'bssid',
-					$author$project$Main$encodeNullableTrimmed(jf.E)),
+					$author$project$Main$encodeNullableTrimmed(jf.O)),
 					_Utils_Tuple2(
 					'security',
-					$elm$json$Json$Encode$string(jf.r)),
+					$elm$json$Json$Encode$string(jf.g)),
 					_Utils_Tuple2(
 					'passphrase',
-					(jf.r === 'none') ? $elm$json$Json$Encode$null : $elm$json$Json$Encode$string(jf.Y)),
+					(jf.g === 'none') ? $elm$json$Json$Encode$null : $elm$json$Json$Encode$string(jf.n)),
 					_Utils_Tuple2(
 					'untrusted',
-					$elm$json$Json$Encode$bool(jf.al)),
+					$elm$json$Json$Encode$bool(jf.aE)),
 					_Utils_Tuple2(
 					'captive_portal',
-					$elm$json$Json$Encode$bool(jf.T))
+					$elm$json$Json$Encode$bool(jf.ah))
 				]));
 		return $elm$http$Http$post(
 			{
 				j: $elm$http$Http$jsonBody(body),
-				e: A2(
+				f: A2(
 					$author$project$Main$expectJsonWithError,
 					$author$project$Main$GotJoinResult(ssid),
 					A2($elm$json$Json$Decode$field, 'generation', $elm$json$Json$Decode$int)),
-				f: '/api/wifi/join'
+				h: '/api/wifi/join'
 			});
 	});
 var $author$project$Main$GotMeshingResult = F2(
 	function (a, b) {
-		return {$: 86, a: a, b: b};
+		return {$: 115, a: a, b: b};
 	});
 var $author$project$Main$submitMeshing = function (enabled) {
 	return $elm$http$Http$post(
@@ -8088,15 +8314,15 @@ var $author$project$Main$submitMeshing = function (enabled) {
 							'enabled',
 							$elm$json$Json$Encode$bool(enabled))
 						]))),
-			e: A2(
+			f: A2(
 				$author$project$Main$expectJsonWithError,
 				$author$project$Main$GotMeshingResult(enabled),
 				A2($elm$json$Json$Decode$field, 'generation', $elm$json$Json$Decode$int)),
-			f: '/api/fabric/meshing'
+			h: '/api/fabric/meshing'
 		});
 };
 var $author$project$Main$GotPromoteVotersResult = function (a) {
-	return {$: 122, a: a};
+	return {$: 151, a: a};
 };
 var $elm$json$Json$Encode$list = F2(
 	function (func, entries) {
@@ -8118,13 +8344,13 @@ var $author$project$Main$submitPromoteVoters = function (voterIds) {
 							'voter_ids',
 							A2($elm$json$Json$Encode$list, $elm$json$Json$Encode$int, voterIds))
 						]))),
-			e: A2($author$project$Main$expectJsonWithError, $author$project$Main$GotPromoteVotersResult, $author$project$Main$clusterStatusDecoder),
-			f: '/api/cluster/promote-voters'
+			f: A2($author$project$Main$expectJsonWithError, $author$project$Main$GotPromoteVotersResult, $author$project$Main$clusterStatusDecoder),
+			h: '/api/cluster/promote-voters'
 		});
 };
 var $author$project$Main$GotRemoveMemberResult = F2(
 	function (a, b) {
-		return {$: 112, a: a, b: b};
+		return {$: 141, a: a, b: b};
 	});
 var $author$project$Main$submitRemoveMember = F2(
 	function (nodeId, headId) {
@@ -8141,16 +8367,16 @@ var $author$project$Main$submitRemoveMember = F2(
 								'head_id',
 								$elm$json$Json$Encode$string(headId))
 							]))),
-				e: A2(
+				f: A2(
 					$author$project$Main$expectJsonWithError,
 					$author$project$Main$GotRemoveMemberResult(nodeId),
 					$author$project$Main$clusterStatusDecoder),
-				f: '/api/cluster/remove-member'
+				h: '/api/cluster/remove-member'
 			});
 	});
 var $author$project$Main$GotRfReplanResult = F2(
 	function (a, b) {
-		return {$: 89, a: a, b: b};
+		return {$: 118, a: a, b: b};
 	});
 var $author$project$Main$submitRfReplan = function (force) {
 	return $elm$http$Http$post(
@@ -8163,16 +8389,16 @@ var $author$project$Main$submitRfReplan = function (force) {
 							'force',
 							$elm$json$Json$Encode$bool(force))
 						]))),
-			e: A2(
+			f: A2(
 				$author$project$Main$expectJsonWithError,
 				$author$project$Main$GotRfReplanResult(force),
 				A2($elm$json$Json$Decode$field, 'plan', $author$project$Main$rfPlanDecoder)),
-			f: '/api/rf/replan'
+			h: '/api/rf/replan'
 		});
 };
 var $author$project$Main$GotRollbackResult = F2(
 	function (a, b) {
-		return {$: 39, a: a, b: b};
+		return {$: 42, a: a, b: b};
 	});
 var $author$project$Main$generationResponseDecoder = $elm$json$Json$Decode$oneOf(
 	_List_fromArray(
@@ -8191,15 +8417,106 @@ var $author$project$Main$submitRollback = function (gen) {
 							'generation',
 							$elm$json$Json$Encode$int(gen))
 						]))),
-			e: A2(
+			f: A2(
 				$author$project$Main$expectJsonWithError,
 				$author$project$Main$GotRollbackResult(gen),
 				$author$project$Main$generationResponseDecoder),
-			f: '/api/intent/rollback'
+			h: '/api/intent/rollback'
+		});
+};
+var $author$project$Main$GotSaveNetworkResult = function (a) {
+	return {$: 91, a: a};
+};
+var $author$project$Main$encodeNullableRaw = function (raw) {
+	return $elm$core$String$isEmpty(raw) ? $elm$json$Json$Encode$null : $elm$json$Json$Encode$string(raw);
+};
+var $elm$core$Tuple$pair = F2(
+	function (a, b) {
+		return _Utils_Tuple2(a, b);
+	});
+var $author$project$Main$submitSaveNetwork = function (f) {
+	var isPsk = $author$project$Main$isPskSecurity(f.g);
+	var isEnt = $author$project$Main$isEnterpriseSecurity(f.g);
+	var radiusPortVal = isEnt ? $elm$json$Json$Encode$int(
+		A2(
+			$elm$core$Maybe$withDefault,
+			1812,
+			$elm$core$String$toInt(
+				$elm$core$String$trim(f.H)))) : $elm$json$Json$Encode$null;
+	var decoder = A3(
+		$elm$json$Json$Decode$map2,
+		$elm$core$Tuple$pair,
+		A2($elm$json$Json$Decode$field, 'generation', $elm$json$Json$Decode$int),
+		A3(
+			$author$project$Main$defaultField,
+			'name',
+			$elm$core$String$trim(f.d),
+			$elm$json$Json$Decode$string));
+	var body = $elm$json$Json$Encode$object(
+		_List_fromArray(
+			[
+				_Utils_Tuple2(
+				'original_name',
+				A2(
+					$elm$core$Maybe$withDefault,
+					$elm$json$Json$Encode$null,
+					A2($elm$core$Maybe$map, $elm$json$Json$Encode$string, f.aP))),
+				_Utils_Tuple2(
+				'name',
+				$elm$json$Json$Encode$string(
+					$elm$core$String$trim(f.d))),
+				_Utils_Tuple2(
+				'security',
+				$elm$json$Json$Encode$string(f.g)),
+				_Utils_Tuple2(
+				'passphrase',
+				isPsk ? $author$project$Main$encodeNullableRaw(f.n) : $elm$json$Json$Encode$null),
+				_Utils_Tuple2(
+				'radius_server',
+				isEnt ? $author$project$Main$encodeNullableTrimmed(f.ao) : $elm$json$Json$Encode$null),
+				_Utils_Tuple2('radius_port', radiusPortVal),
+				_Utils_Tuple2(
+				'radius_secret',
+				isEnt ? $author$project$Main$encodeNullableRaw(f.an) : $elm$json$Json$Encode$null),
+				_Utils_Tuple2(
+				'txpower',
+				$elm$json$Json$Encode$string(f.ab)),
+				_Utils_Tuple2(
+				'txpower_dbm',
+				A2(
+					$elm$core$Maybe$withDefault,
+					$elm$json$Json$Encode$null,
+					A2(
+						$elm$core$Maybe$map,
+						$elm$json$Json$Encode$int,
+						$elm$core$String$toInt(
+							$elm$core$String$trim(f.y))))),
+				_Utils_Tuple2(
+				'vlan',
+				A2(
+					$elm$core$Maybe$withDefault,
+					$elm$json$Json$Encode$null,
+					A2(
+						$elm$core$Maybe$map,
+						$elm$json$Json$Encode$int,
+						$elm$core$String$toInt(
+							$elm$core$String$trim(f.L))))),
+				_Utils_Tuple2(
+				'bands',
+				A2($elm$json$Json$Encode$list, $elm$json$Json$Encode$string, f.v)),
+				_Utils_Tuple2(
+				'isolate',
+				$elm$json$Json$Encode$bool(f.X))
+			]));
+	return $elm$http$Http$post(
+		{
+			j: $elm$http$Http$jsonBody(body),
+			f: A2($author$project$Main$expectJsonWithError, $author$project$Main$GotSaveNetworkResult, decoder),
+			h: '/api/networks'
 		});
 };
 var $author$project$Main$GotSetupResult = function (a) {
-	return {$: 33, a: a};
+	return {$: 36, a: a};
 };
 var $author$project$Main$submitSetup = function (sf) {
 	var body = $elm$json$Json$Encode$object(
@@ -8207,66 +8524,66 @@ var $author$project$Main$submitSetup = function (sf) {
 			[
 				_Utils_Tuple2(
 				'router_name',
-				$author$project$Main$encodeNullableTrimmed(sf.a8)),
+				$author$project$Main$encodeNullableTrimmed(sf.bt)),
 				_Utils_Tuple2(
 				'site_name',
-				$author$project$Main$encodeNullableTrimmed(sf.bb)),
+				$author$project$Main$encodeNullableTrimmed(sf.bw)),
 				_Utils_Tuple2(
 				'country',
-				$author$project$Main$encodeNullableTrimmed(sf.a3)),
+				$author$project$Main$encodeNullableTrimmed(sf.bm)),
 				_Utils_Tuple2(
 				'lan_cidr',
-				$author$project$Main$encodeNullableTrimmed(sf.au)),
+				$author$project$Main$encodeNullableTrimmed(sf.aN)),
 				_Utils_Tuple2(
 				'wan_port',
-				$author$project$Main$encodeNullableTrimmed(sf.aE)),
+				$author$project$Main$encodeNullableTrimmed(sf.ac)),
 				_Utils_Tuple2(
 				'ap_ssid',
 				$elm$json$Json$Encode$string(
-					$elm$core$String$trim(sf.ao))),
+					$elm$core$String$trim(sf.aH))),
 				_Utils_Tuple2(
 				'ap_passphrase',
-				$elm$json$Json$Encode$string(sf.aG)),
+				$elm$json$Json$Encode$string(sf.aY)),
 				_Utils_Tuple2(
 				'ap_security',
-				$elm$json$Json$Encode$string(sf.aZ)),
+				$elm$json$Json$Encode$string(sf.bg)),
 				_Utils_Tuple2(
 				'cellular_device',
-				$author$project$Main$encodeNullableTrimmed(sf.a0)),
+				$author$project$Main$encodeNullableTrimmed(sf.bk)),
 				_Utils_Tuple2(
 				'cellular_apn',
-				$author$project$Main$encodeNullableTrimmed(sf.a$)),
+				$author$project$Main$encodeNullableTrimmed(sf.bj)),
 				_Utils_Tuple2(
 				'tailscale_enabled',
-				$elm$json$Json$Encode$bool(sf.C)),
+				$elm$json$Json$Encode$bool(sf.K)),
 				_Utils_Tuple2(
 				'tailscale_auth_key',
-				sf.C ? $author$project$Main$encodeNullableTrimmed(sf.aR) : $elm$json$Json$Encode$null),
+				sf.K ? $author$project$Main$encodeNullableTrimmed(sf.a8) : $elm$json$Json$Encode$null),
 				_Utils_Tuple2(
 				'tailscale_exit_node',
-				$elm$json$Json$Encode$bool(sf.C && sf.aS)),
+				$elm$json$Json$Encode$bool(sf.K && sf.a9)),
 				_Utils_Tuple2(
 				'tailscale_accept_routes',
-				sf.C ? $elm$json$Json$Encode$bool(sf.aQ) : $elm$json$Json$Encode$null),
+				sf.K ? $elm$json$Json$Encode$bool(sf.a7) : $elm$json$Json$Encode$null),
 				_Utils_Tuple2(
 				'tailscale_ssh',
-				$elm$json$Json$Encode$bool(sf.C && sf.aT)),
+				$elm$json$Json$Encode$bool(sf.K && sf.ba)),
 				_Utils_Tuple2(
 				'tailscale_domain',
-				sf.C ? $author$project$Main$encodeNullableTrimmed(sf.be) : $elm$json$Json$Encode$null)
+				sf.K ? $author$project$Main$encodeNullableTrimmed(sf.bz) : $elm$json$Json$Encode$null)
 			]));
 	return $elm$http$Http$post(
 		{
 			j: $elm$http$Http$jsonBody(body),
-			e: A2(
+			f: A2(
 				$author$project$Main$expectJsonWithError,
 				$author$project$Main$GotSetupResult,
 				A2($elm$json$Json$Decode$field, 'generation', $elm$json$Json$Decode$int)),
-			f: '/api/setup'
+			h: '/api/setup'
 		});
 };
 var $author$project$Main$GotStartUpgradeResult = function (a) {
-	return {$: 96, a: a};
+	return {$: 125, a: a};
 };
 var $author$project$Main$submitStartUpgrade = function (uf) {
 	var pkgs = A2(
@@ -8275,17 +8592,17 @@ var $author$project$Main$submitStartUpgrade = function (uf) {
 		A2(
 			$elm$core$List$map,
 			$elm$core$String$trim,
-			A2($elm$core$String$split, ',', uf.a7)));
+			A2($elm$core$String$split, ',', uf.bs)));
 	var body = $elm$json$Json$Encode$object(
 		_List_fromArray(
 			[
 				_Utils_Tuple2(
 				'target_release',
 				$elm$json$Json$Encode$string(
-					$elm$core$String$trim(uf._))),
+					$elm$core$String$trim(uf.aq))),
 				_Utils_Tuple2(
 				'asu_url',
-				$author$project$Main$encodeNullableTrimmed(uf.a_)),
+				$author$project$Main$encodeNullableTrimmed(uf.bh)),
 				_Utils_Tuple2(
 				'packages',
 				A2($elm$json$Json$Encode$list, $elm$json$Json$Encode$string, pkgs))
@@ -8293,25 +8610,25 @@ var $author$project$Main$submitStartUpgrade = function (uf) {
 	return $elm$http$Http$post(
 		{
 			j: $elm$http$Http$jsonBody(body),
-			e: A2($author$project$Main$expectJsonWithError, $author$project$Main$GotStartUpgradeResult, $author$project$Main$upgradeRunDecoder),
-			f: '/api/upgrades/start'
+			f: A2($author$project$Main$expectJsonWithError, $author$project$Main$GotStartUpgradeResult, $author$project$Main$upgradeRunDecoder),
+			h: '/api/upgrades/start'
 		});
 };
 var $author$project$Main$GotStepDownResult = function (a) {
-	return {$: 107, a: a};
+	return {$: 136, a: a};
 };
 var $author$project$Main$submitStepDown = $elm$http$Http$post(
 	{
 		j: $elm$http$Http$emptyBody,
-		e: A2(
+		f: A2(
 			$author$project$Main$expectJsonWithError,
 			$author$project$Main$GotStepDownResult,
 			$elm$json$Json$Decode$succeed(0)),
-		f: '/api/cluster/step-down'
+		h: '/api/cluster/step-down'
 	});
 var $author$project$Main$GotTailscaleUpdateResult = F2(
 	function (a, b) {
-		return {$: 64, a: a, b: b};
+		return {$: 67, a: a, b: b};
 	});
 var $author$project$Main$submitTailscale = function (tf) {
 	var body = $elm$json$Json$Encode$object(
@@ -8319,34 +8636,34 @@ var $author$project$Main$submitTailscale = function (tf) {
 			[
 				_Utils_Tuple2(
 				'enabled',
-				$elm$json$Json$Encode$bool(tf.d)),
+				$elm$json$Json$Encode$bool(tf.e)),
 				_Utils_Tuple2(
 				'auth_key',
-				(tf.d && (!tf.I)) ? $author$project$Main$encodeNullableTrimmed(tf.Q) : $elm$json$Json$Encode$null),
+				(tf.e && (!tf.U)) ? $author$project$Main$encodeNullableTrimmed(tf.ae) : $elm$json$Json$Encode$null),
 				_Utils_Tuple2(
 				'clear_auth_key',
-				$elm$json$Json$Encode$bool(tf.d && tf.I)),
+				$elm$json$Json$Encode$bool(tf.e && tf.U)),
 				_Utils_Tuple2(
 				'advertise_exit_node',
-				$elm$json$Json$Encode$bool(tf.d && tf.aq)),
+				$elm$json$Json$Encode$bool(tf.e && tf.aJ)),
 				_Utils_Tuple2(
 				'accept_routes',
-				tf.d ? $elm$json$Json$Encode$bool(tf.P) : $elm$json$Json$Encode$bool(true)),
+				tf.e ? $elm$json$Json$Encode$bool(tf.ad) : $elm$json$Json$Encode$bool(true)),
 				_Utils_Tuple2(
 				'ssh',
-				$elm$json$Json$Encode$bool(tf.d && tf.Z)),
+				$elm$json$Json$Encode$bool(tf.e && tf.ap)),
 				_Utils_Tuple2(
 				'tailnet_domain',
-				tf.d ? $author$project$Main$encodeNullableTrimmed(tf.aL) : $elm$json$Json$Encode$null)
+				tf.e ? $author$project$Main$encodeNullableTrimmed(tf.a1) : $elm$json$Json$Encode$null)
 			]));
 	return $elm$http$Http$post(
 		{
 			j: $elm$http$Http$jsonBody(body),
-			e: A2(
+			f: A2(
 				$author$project$Main$expectJsonWithError,
-				$author$project$Main$GotTailscaleUpdateResult(tf.d),
+				$author$project$Main$GotTailscaleUpdateResult(tf.e),
 				A2($elm$json$Json$Decode$field, 'generation', $elm$json$Json$Decode$int)),
-			f: '/api/tailscale'
+			h: '/api/tailscale'
 		});
 };
 var $author$project$Main$submitWireAction = F3(
@@ -8361,11 +8678,11 @@ var $author$project$Main$submitWireAction = F3(
 								'wire_id',
 								$elm$json$Json$Encode$string(wireId))
 							]))),
-				e: A2(
+				f: A2(
 					$author$project$Main$expectJsonWithError,
 					tagger,
 					A2($author$project$Main$optionalField, 'wires_version', $elm$json$Json$Decode$int)),
-				f: url
+				h: url
 			});
 	});
 var $elm$core$List$head = function (list) {
@@ -8378,7 +8695,7 @@ var $elm$core$List$head = function (list) {
 	}
 };
 var $author$project$Main$activeSite = function (snap) {
-	return $elm$core$List$head(snap.bR);
+	return $elm$core$List$head(snap.cc);
 };
 var $elm$core$List$append = F2(
 	function (xs, ys) {
@@ -8400,9 +8717,9 @@ var $author$project$Main$allWires = function (snap) {
 	return A2(
 		$elm$core$List$concatMap,
 		function ($) {
-			return $.ac;
+			return $.A;
 		},
-		snap.bR);
+		snap.cc);
 };
 var $author$project$Main$findWire = F2(
 	function (wireId, wires) {
@@ -8423,7 +8740,7 @@ var $author$project$Main$hydrateCellularForm = function (maybeWire) {
 	var _v0 = A2(
 		$elm$core$Maybe$andThen,
 		function ($) {
-			return $.cb;
+			return $.cA;
 		},
 		maybeWire);
 	if (_v0.$ === 1) {
@@ -8431,17 +8748,17 @@ var $author$project$Main$hydrateCellularForm = function (maybeWire) {
 	} else {
 		var cell = _v0.a;
 		return {
-			ae: A2($elm$core$Maybe$withDefault, '', cell.ae),
-			K: cell.K,
-			d: true,
-			W: A2(
+			au: A2($elm$core$Maybe$withDefault, '', cell.au),
+			W: cell.W,
+			e: true,
+			al: A2(
 				$elm$core$Maybe$withDefault,
 				'',
-				A2($elm$core$Maybe$map, $elm$core$String$fromInt, cell.W)),
-			ai: A2(
+				A2($elm$core$Maybe$map, $elm$core$String$fromInt, cell.al)),
+			aA: A2(
 				$elm$core$Maybe$withDefault,
 				'',
-				A2($elm$core$Maybe$map, $elm$core$String$fromInt, cell.ai))
+				A2($elm$core$Maybe$map, $elm$core$String$fromInt, cell.aA))
 		};
 	}
 };
@@ -8449,7 +8766,7 @@ var $author$project$Main$hydrateTailscaleForm = function (maybeSite) {
 	var _v0 = A2(
 		$elm$core$Maybe$andThen,
 		function ($) {
-			return $.bW;
+			return $.ch;
 		},
 		maybeSite);
 	if (_v0.$ === 1) {
@@ -8457,13 +8774,13 @@ var $author$project$Main$hydrateTailscaleForm = function (maybeSite) {
 	} else {
 		var cfg = _v0.a;
 		return {
-			P: cfg.P,
-			Q: '',
-			I: false,
-			aL: A2($elm$core$Maybe$withDefault, '', cfg.dd),
-			d: cfg.d,
-			aq: cfg.b$,
-			Z: cfg.Z
+			ad: cfg.ad,
+			ae: '',
+			U: false,
+			a1: A2($elm$core$Maybe$withDefault, '', cfg.dy),
+			e: cfg.e,
+			aJ: cfg.cn,
+			ap: cfg.ap
 		};
 	}
 };
@@ -8472,15 +8789,15 @@ var $author$project$Main$syncForms = F3(
 		var wires = $author$project$Main$allWires(snap);
 		var site = $author$project$Main$activeSite(snap);
 		var selectedWire = function () {
-			if ((!$elm$core$String$isEmpty(model.h)) && A2(
+			if ((!$elm$core$String$isEmpty(model.o)) && A2(
 				$elm$core$List$any,
 				function (w) {
-					return _Utils_eq(w.c, model.h);
+					return _Utils_eq(w.c, model.o);
 				},
 				wires)) {
-				return model.h;
+				return model.o;
 			} else {
-				var _v2 = $elm$core$List$head(snap.aK);
+				var _v2 = $elm$core$List$head(snap.a0);
 				if (!_v2.$) {
 					var wid = _v2.a;
 					return wid;
@@ -8505,7 +8822,7 @@ var $author$project$Main$syncForms = F3(
 				case 2:
 					return $author$project$Main$hydrateTailscaleForm(site);
 				default:
-					return model.G;
+					return model.S;
 			}
 		}();
 		var nextCell = function () {
@@ -8515,19 +8832,19 @@ var $author$project$Main$syncForms = F3(
 				case 3:
 					return $author$project$Main$hydrateCellularForm(targetWire);
 				default:
-					return model.U;
+					return model.ai;
 			}
 		}();
 		return _Utils_update(
 			model,
-			{U: nextCell, h: selectedWire, G: nextTs});
+			{ai: nextCell, o: selectedWire, S: nextTs});
 	});
 var $author$project$Main$updateAddMember = F2(
 	function (fn, model) {
 		return _Utils_update(
 			model,
 			{
-				ad: fn(model.ad)
+				at: fn(model.at)
 			});
 	});
 var $author$project$Main$updateCell = F2(
@@ -8535,7 +8852,7 @@ var $author$project$Main$updateCell = F2(
 		return _Utils_update(
 			model,
 			{
-				U: fn(model.U)
+				ai: fn(model.ai)
 			});
 	});
 var $author$project$Main$updateJoin = F2(
@@ -8543,7 +8860,15 @@ var $author$project$Main$updateJoin = F2(
 		return _Utils_update(
 			model,
 			{
-				x: fn(model.x)
+				F: fn(model.F)
+			});
+	});
+var $author$project$Main$updateNetworkForm = F2(
+	function (fn, model) {
+		return _Utils_update(
+			model,
+			{
+				R: A2($elm$core$Maybe$map, fn, model.R)
 			});
 	});
 var $author$project$Main$updateSetup = F2(
@@ -8551,7 +8876,7 @@ var $author$project$Main$updateSetup = F2(
 		return _Utils_update(
 			model,
 			{
-				ak: fn(model.ak)
+				aD: fn(model.aD)
 			});
 	});
 var $author$project$Main$updateTs = F2(
@@ -8559,7 +8884,7 @@ var $author$project$Main$updateTs = F2(
 		return _Utils_update(
 			model,
 			{
-				G: fn(model.G)
+				S: fn(model.S)
 			});
 	});
 var $author$project$Main$updateUpgradeForm = F2(
@@ -8567,9 +8892,31 @@ var $author$project$Main$updateUpgradeForm = F2(
 		return _Utils_update(
 			model,
 			{
-				an: fn(model.an)
+				aG: fn(model.aG)
 			});
 	});
+var $elm$core$Basics$ge = _Utils_ge;
+var $author$project$Main$validRange = F3(
+	function (lo, hi, raw) {
+		var _v0 = $elm$core$String$toInt(raw);
+		if (!_v0.$) {
+			var n = _v0.a;
+			return (_Utils_cmp(n, lo) > -1) && (_Utils_cmp(n, hi) < 1);
+		} else {
+			return false;
+		}
+	});
+var $author$project$Main$validPort = A2($author$project$Main$validRange, 1, 65535);
+var $author$project$Main$validateNetworkForm = function (f) {
+	var vlanTrimmed = $elm$core$String$trim(f.L);
+	var radServer = $elm$core$String$trim(f.ao);
+	var radPortTrimmed = $elm$core$String$trim(f.H);
+	var passLen = $elm$core$String$length(f.n);
+	var name = $elm$core$String$trim(f.d);
+	var isEditing = !_Utils_eq(f.aP, $elm$core$Maybe$Nothing);
+	var dbmTrimmed = $elm$core$String$trim(f.y);
+	return $elm$core$String$isEmpty(name) ? $elm$core$Result$Err('Network name (SSID) is required.') : (($elm$core$String$length(name) > 32) ? $elm$core$Result$Err('Network name (SSID) must be 32 characters or fewer.') : (($author$project$Main$isPskSecurity(f.g) && ((!passLen) && (!(isEditing && f.aw)))) ? $elm$core$Result$Err('Password is required (8–63 characters).') : (($author$project$Main$isPskSecurity(f.g) && ((passLen > 0) && ((passLen < 8) || (passLen > 63)))) ? $elm$core$Result$Err('Password must be 8–63 characters.') : (($author$project$Main$isEnterpriseSecurity(f.g) && $elm$core$String$isEmpty(radServer)) ? $elm$core$Result$Err('RADIUS server is required for Enterprise security.') : (($author$project$Main$isEnterpriseSecurity(f.g) && ((!$elm$core$String$isEmpty(radPortTrimmed)) && (!$author$project$Main$validPort(radPortTrimmed)))) ? $elm$core$Result$Err('RADIUS port must be between 1 and 65535.') : (($author$project$Main$isEnterpriseSecurity(f.g) && ($elm$core$String$isEmpty(f.an) && (!(isEditing && f.ax)))) ? $elm$core$Result$Err('RADIUS secret is required for Enterprise security.') : (((!$elm$core$String$isEmpty(dbmTrimmed)) && (!A3($author$project$Main$validRange, 1, 30, dbmTrimmed))) ? $elm$core$Result$Err('Exact power (dBm) must be between 1 and 30.') : (((!$elm$core$String$isEmpty(vlanTrimmed)) && (!A3($author$project$Main$validRange, 2, 4094, vlanTrimmed))) ? $elm$core$Result$Err('VLAN ID must be between 2 and 4094.') : $elm$core$Result$Ok(0)))))))));
+};
 var $author$project$Main$update = F2(
 	function (msg, model) {
 		switch (msg.$) {
@@ -8585,24 +8932,37 @@ var $author$project$Main$update = F2(
 				var tab = msg.a;
 				var nextModel = _Utils_update(
 					model,
-					{aF: tab, J: $elm$core$Maybe$Nothing, ag: $elm$core$Maybe$Nothing, ap: $elm$core$Maybe$Nothing});
+					{N: tab, P: $elm$core$Maybe$Nothing, C: $elm$core$Maybe$Nothing, V: $elm$core$Maybe$Nothing, aj: $elm$core$Maybe$Nothing});
 				var _v1 = A2($author$project$Main$loadTabData, tab, nextModel);
 				var refreshedModel = _v1.a;
 				var cmd = _v1.b;
 				return _Utils_Tuple2(refreshedModel, cmd);
 			case 3:
+				var nextExpert = !model.k;
+				var nextTab = ((!nextExpert) && $author$project$Main$isExpertOnlyTab(model.N)) ? 0 : model.N;
 				return _Utils_Tuple2(
 					_Utils_update(
 						model,
-						{b: $elm$core$Maybe$Nothing, a: model.a + 1, O: $author$project$Main$Loading}),
-					$author$project$Main$fetchStatus(1));
+						{N: nextTab, P: $elm$core$Maybe$Nothing, C: $elm$core$Maybe$Nothing, V: $elm$core$Maybe$Nothing, aj: $elm$core$Maybe$Nothing, k: nextExpert}),
+					$elm$core$Platform$Cmd$none);
 			case 4:
+				var nextModel = _Utils_update(
+					model,
+					{N: 5, P: $elm$core$Maybe$Nothing, C: $elm$core$Maybe$Nothing, V: $elm$core$Maybe$Nothing, aj: $elm$core$Maybe$Nothing, k: true});
+				return A2($author$project$Main$loadTabData, 5, nextModel);
+			case 5:
+				return _Utils_Tuple2(
+					_Utils_update(
+						model,
+						{b: $elm$core$Maybe$Nothing, a: model.a + 1, aa: $author$project$Main$Loading}),
+					$author$project$Main$fetchStatus(1));
+			case 6:
 				var wireId = msg.a;
 				var nextBase = _Utils_update(
 					model,
-					{a: model.a + 1, h: wireId, aa: $author$project$Main$Loading});
+					{a: model.a + 1, o: wireId, ar: $author$project$Main$Loading});
 				var synced = function () {
-					var _v2 = model.O;
+					var _v2 = model.aa;
 					if (_v2.$ === 2) {
 						var snap = _v2.a;
 						return A3($author$project$Main$syncForms, 1, snap, nextBase);
@@ -8613,14 +8973,14 @@ var $author$project$Main$update = F2(
 				return _Utils_Tuple2(
 					synced,
 					$author$project$Main$fetchTailscale(wireId));
-			case 5:
+			case 7:
 				var syncMode = msg.a;
 				var result = msg.b;
 				var decModel = $author$project$Main$decInFlight(model);
 				if (result.$ === 1) {
 					var err = result.a;
 					var nextStatus = function () {
-						var _v4 = decModel.O;
+						var _v4 = decModel.aa;
 						if (_v4.$ === 2) {
 							var s = _v4.a;
 							return $author$project$Main$Loaded(s);
@@ -8638,43 +8998,68 @@ var $author$project$Main$update = F2(
 										$author$project$Main$Feedback,
 										1,
 										A2($author$project$Main$formatApiError, 'Loading status', err))),
-								O: nextStatus
+								aa: nextStatus
 							}),
 						$elm$core$Platform$Cmd$none);
 				} else {
 					var snap = result.a;
-					var resetToSetup = _Utils_eq(snap.n, $elm$core$Maybe$Nothing);
-					var enteringConfigured = (!decModel.bj) && (!_Utils_eq(snap.n, $elm$core$Maybe$Nothing));
+					var resetToSetup = _Utils_eq(snap.q, $elm$core$Maybe$Nothing);
+					var enteringConfigured = (!decModel.bG) && (!_Utils_eq(snap.q, $elm$core$Maybe$Nothing));
 					var base = _Utils_update(
 						decModel,
 						{
-							bj: resetToSetup ? false : true,
-							O: $author$project$Main$Loaded(snap)
+							bG: resetToSetup ? false : true,
+							aa: $author$project$Main$Loaded(snap)
 						});
 					var synced = resetToSetup ? base : (enteringConfigured ? A3($author$project$Main$syncForms, 1, snap, base) : A3($author$project$Main$syncForms, syncMode, snap, base));
 					var initialCmds = enteringConfigured ? _List_fromArray(
 						[
 							$author$project$Main$fetchIntentHistory,
-							$author$project$Main$fetchTailscale(synced.h),
+							$author$project$Main$fetchTailscale(synced.o),
 							$author$project$Main$fetchFabric,
-							$author$project$Main$fetchAlerts(synced.A),
+							$author$project$Main$fetchNetworks,
+							$author$project$Main$fetchAlerts(synced.I),
 							$author$project$Main$fetchCluster
 						]) : _List_Nil;
 					var configuredModel = enteringConfigured ? _Utils_update(
 						synced,
 						{
-							l: $author$project$Main$Loading,
+							s: $author$project$Main$Loading,
+							t: $author$project$Main$Loading,
 							m: $author$project$Main$Loading,
-							p: $author$project$Main$Loading,
 							a: synced.a + $elm$core$List$length(initialCmds),
-							V: $author$project$Main$Loading,
-							aa: $author$project$Main$Loading
+							ak: $author$project$Main$Loading,
+							i: $author$project$Main$Loading,
+							ar: $author$project$Main$Loading
 						}) : synced;
 					return _Utils_Tuple2(
 						configuredModel,
 						$elm$core$Platform$Cmd$batch(initialCmds));
 				}
-			case 6:
+			case 8:
+				var result = msg.a;
+				var m = $author$project$Main$decInFlight(model);
+				if (!result.$) {
+					var snap = result.a;
+					return _Utils_Tuple2(
+						_Utils_update(
+							m,
+							{
+								i: $author$project$Main$Loaded(snap)
+							}),
+						$elm$core$Platform$Cmd$none);
+				} else {
+					var err = result.a;
+					return _Utils_Tuple2(
+						_Utils_update(
+							m,
+							{
+								i: $author$project$Main$Failed(
+									A2($author$project$Main$formatApiError, 'Wi-Fi networks', err))
+							}),
+						$elm$core$Platform$Cmd$none);
+				}
+			case 9:
 				var result = msg.a;
 				var m = $author$project$Main$decInFlight(model);
 				if (!result.$) {
@@ -8683,7 +9068,7 @@ var $author$project$Main$update = F2(
 						_Utils_update(
 							m,
 							{
-								V: $author$project$Main$Loaded(list)
+								ak: $author$project$Main$Loaded(list)
 							}),
 						$elm$core$Platform$Cmd$none);
 				} else {
@@ -8692,12 +9077,12 @@ var $author$project$Main$update = F2(
 						_Utils_update(
 							m,
 							{
-								V: $author$project$Main$Failed(
+								ak: $author$project$Main$Failed(
 									A2($author$project$Main$formatApiError, 'Intent history', err))
 							}),
 						$elm$core$Platform$Cmd$none);
 				}
-			case 7:
+			case 10:
 				var result = msg.a;
 				var m = $author$project$Main$decInFlight(model);
 				if (!result.$) {
@@ -8706,7 +9091,7 @@ var $author$project$Main$update = F2(
 						_Utils_update(
 							m,
 							{
-								aa: $author$project$Main$Loaded(live)
+								ar: $author$project$Main$Loaded(live)
 							}),
 						$elm$core$Platform$Cmd$none);
 				} else {
@@ -8715,12 +9100,12 @@ var $author$project$Main$update = F2(
 						_Utils_update(
 							m,
 							{
-								aa: $author$project$Main$Failed(
+								ar: $author$project$Main$Failed(
 									A2($author$project$Main$formatApiError, 'Tailscale status', err))
 							}),
 						$elm$core$Platform$Cmd$none);
 				}
-			case 8:
+			case 11:
 				var result = msg.a;
 				var m = $author$project$Main$decInFlight(model);
 				if (!result.$) {
@@ -8729,7 +9114,7 @@ var $author$project$Main$update = F2(
 						_Utils_update(
 							m,
 							{
-								p: $author$project$Main$Loaded(fab)
+								m: $author$project$Main$Loaded(fab)
 							}),
 						$elm$core$Platform$Cmd$none);
 				} else {
@@ -8738,12 +9123,12 @@ var $author$project$Main$update = F2(
 						_Utils_update(
 							m,
 							{
-								p: $author$project$Main$Failed(
+								m: $author$project$Main$Failed(
 									A2($author$project$Main$formatApiError, 'Fabric status', err))
 							}),
 						$elm$core$Platform$Cmd$none);
 				}
-			case 9:
+			case 12:
 				var result = msg.a;
 				var m = $author$project$Main$decInFlight(model);
 				if (!result.$) {
@@ -8752,7 +9137,7 @@ var $author$project$Main$update = F2(
 						_Utils_update(
 							m,
 							{
-								S: $author$project$Main$Loaded(bh)
+								ag: $author$project$Main$Loaded(bh)
 							}),
 						$elm$core$Platform$Cmd$none);
 				} else {
@@ -8761,12 +9146,12 @@ var $author$project$Main$update = F2(
 						_Utils_update(
 							m,
 							{
-								S: $author$project$Main$Failed(
+								ag: $author$project$Main$Failed(
 									A2($author$project$Main$formatApiError, 'Backhaul status', err))
 							}),
 						$elm$core$Platform$Cmd$none);
 				}
-			case 10:
+			case 13:
 				var result = msg.a;
 				var m = $author$project$Main$decInFlight(model);
 				if (!result.$) {
@@ -8775,7 +9160,7 @@ var $author$project$Main$update = F2(
 						_Utils_update(
 							m,
 							{
-								N: $author$project$Main$Loaded(rf)
+								_: $author$project$Main$Loaded(rf)
 							}),
 						$elm$core$Platform$Cmd$none);
 				} else {
@@ -8784,12 +9169,12 @@ var $author$project$Main$update = F2(
 						_Utils_update(
 							m,
 							{
-								N: $author$project$Main$Failed(
+								_: $author$project$Main$Failed(
 									A2($author$project$Main$formatApiError, 'RF status', err))
 							}),
 						$elm$core$Platform$Cmd$none);
 				}
-			case 11:
+			case 14:
 				var result = msg.a;
 				var m = $author$project$Main$decInFlight(model);
 				if (!result.$) {
@@ -8798,7 +9183,7 @@ var $author$project$Main$update = F2(
 						_Utils_update(
 							m,
 							{
-								t: $author$project$Main$Loaded(runs)
+								z: $author$project$Main$Loaded(runs)
 							}),
 						$elm$core$Platform$Cmd$none);
 				} else {
@@ -8807,12 +9192,12 @@ var $author$project$Main$update = F2(
 						_Utils_update(
 							m,
 							{
-								t: $author$project$Main$Failed(
+								z: $author$project$Main$Failed(
 									A2($author$project$Main$formatApiError, 'Upgrades', err))
 							}),
 						$elm$core$Platform$Cmd$none);
 				}
-			case 12:
+			case 15:
 				var result = msg.a;
 				if (!result.$) {
 					var runs = result.a;
@@ -8820,13 +9205,13 @@ var $author$project$Main$update = F2(
 						_Utils_update(
 							model,
 							{
-								t: $author$project$Main$Loaded(runs)
+								z: $author$project$Main$Loaded(runs)
 							}),
 						$elm$core$Platform$Cmd$none);
 				} else {
 					return _Utils_Tuple2(model, $elm$core$Platform$Cmd$none);
 				}
-			case 13:
+			case 16:
 				var fetchedAll = msg.a;
 				var result = msg.b;
 				var m = $author$project$Main$decInFlight(model);
@@ -8839,16 +9224,16 @@ var $author$project$Main$update = F2(
 								$elm$core$Basics$composeL,
 								$elm$core$Basics$not,
 								function ($) {
-									return $.aX;
+									return $.be;
 								}),
 							items));
-					var nextCount = (fetchedAll || (!m.A)) ? unacked : m.D;
+					var nextCount = (fetchedAll || (!m.I)) ? unacked : m.M;
 					return _Utils_Tuple2(
 						_Utils_update(
 							m,
 							{
-								D: nextCount,
-								l: $author$project$Main$Loaded(items)
+								M: nextCount,
+								s: $author$project$Main$Loaded(items)
 							}),
 						$elm$core$Platform$Cmd$none);
 				} else {
@@ -8857,12 +9242,12 @@ var $author$project$Main$update = F2(
 						_Utils_update(
 							m,
 							{
-								l: $author$project$Main$Failed(
+								s: $author$project$Main$Failed(
 									A2($author$project$Main$formatApiError, 'Alerts', err))
 							}),
 						$elm$core$Platform$Cmd$none);
 				}
-			case 14:
+			case 17:
 				var result = msg.a;
 				var m = $author$project$Main$decInFlight(model);
 				if (!result.$) {
@@ -8874,15 +9259,15 @@ var $author$project$Main$update = F2(
 								$elm$core$Basics$composeL,
 								$elm$core$Basics$not,
 								function ($) {
-									return $.aX;
+									return $.be;
 								}),
-							payload.l));
+							payload.s));
 					return _Utils_Tuple2(
 						_Utils_update(
 							m,
 							{
-								D: unacked,
-								B: $author$project$Main$Loaded(payload)
+								M: unacked,
+								J: $author$project$Main$Loaded(payload)
 							}),
 						$elm$core$Platform$Cmd$none);
 				} else {
@@ -8891,12 +9276,12 @@ var $author$project$Main$update = F2(
 						_Utils_update(
 							m,
 							{
-								B: $author$project$Main$Failed(
+								J: $author$project$Main$Failed(
 									A2($author$project$Main$formatApiError, 'Telemetry', err))
 							}),
 						$elm$core$Platform$Cmd$none);
 				}
-			case 15:
+			case 18:
 				var result = msg.a;
 				var m = $author$project$Main$decInFlight(model);
 				if (!result.$) {
@@ -8905,7 +9290,7 @@ var $author$project$Main$update = F2(
 						_Utils_update(
 							m,
 							{
-								m: $author$project$Main$Loaded(st)
+								t: $author$project$Main$Loaded(st)
 							}),
 						$elm$core$Platform$Cmd$none);
 				} else {
@@ -8914,47 +9299,11 @@ var $author$project$Main$update = F2(
 						_Utils_update(
 							m,
 							{
-								m: $author$project$Main$Failed(
+								t: $author$project$Main$Failed(
 									A2($author$project$Main$formatApiError, 'Cluster status', err))
 							}),
 						$elm$core$Platform$Cmd$none);
 				}
-			case 16:
-				var v = msg.a;
-				return _Utils_Tuple2(
-					A2(
-						$author$project$Main$updateSetup,
-						function (f) {
-							return _Utils_update(
-								f,
-								{a8: v});
-						},
-						model),
-					$elm$core$Platform$Cmd$none);
-			case 17:
-				var v = msg.a;
-				return _Utils_Tuple2(
-					A2(
-						$author$project$Main$updateSetup,
-						function (f) {
-							return _Utils_update(
-								f,
-								{bb: v});
-						},
-						model),
-					$elm$core$Platform$Cmd$none);
-			case 18:
-				var v = msg.a;
-				return _Utils_Tuple2(
-					A2(
-						$author$project$Main$updateSetup,
-						function (f) {
-							return _Utils_update(
-								f,
-								{a3: v});
-						},
-						model),
-					$elm$core$Platform$Cmd$none);
 			case 19:
 				var v = msg.a;
 				return _Utils_Tuple2(
@@ -8963,7 +9312,7 @@ var $author$project$Main$update = F2(
 						function (f) {
 							return _Utils_update(
 								f,
-								{au: v});
+								{bt: v});
 						},
 						model),
 					$elm$core$Platform$Cmd$none);
@@ -8975,7 +9324,7 @@ var $author$project$Main$update = F2(
 						function (f) {
 							return _Utils_update(
 								f,
-								{aE: v});
+								{bw: v});
 						},
 						model),
 					$elm$core$Platform$Cmd$none);
@@ -8987,7 +9336,7 @@ var $author$project$Main$update = F2(
 						function (f) {
 							return _Utils_update(
 								f,
-								{ao: v});
+								{bm: v});
 						},
 						model),
 					$elm$core$Platform$Cmd$none);
@@ -8999,7 +9348,7 @@ var $author$project$Main$update = F2(
 						function (f) {
 							return _Utils_update(
 								f,
-								{aG: v});
+								{aN: v});
 						},
 						model),
 					$elm$core$Platform$Cmd$none);
@@ -9011,7 +9360,7 @@ var $author$project$Main$update = F2(
 						function (f) {
 							return _Utils_update(
 								f,
-								{aZ: v});
+								{ac: v});
 						},
 						model),
 					$elm$core$Platform$Cmd$none);
@@ -9023,7 +9372,7 @@ var $author$project$Main$update = F2(
 						function (f) {
 							return _Utils_update(
 								f,
-								{a0: v});
+								{aH: v});
 						},
 						model),
 					$elm$core$Platform$Cmd$none);
@@ -9035,18 +9384,19 @@ var $author$project$Main$update = F2(
 						function (f) {
 							return _Utils_update(
 								f,
-								{a$: v});
+								{aY: v});
 						},
 						model),
 					$elm$core$Platform$Cmd$none);
 			case 26:
+				var v = msg.a;
 				return _Utils_Tuple2(
 					A2(
 						$author$project$Main$updateSetup,
 						function (f) {
 							return _Utils_update(
 								f,
-								{C: !f.C});
+								{bg: v});
 						},
 						model),
 					$elm$core$Platform$Cmd$none);
@@ -9058,7 +9408,7 @@ var $author$project$Main$update = F2(
 						function (f) {
 							return _Utils_update(
 								f,
-								{aR: v});
+								{bk: v});
 						},
 						model),
 					$elm$core$Platform$Cmd$none);
@@ -9070,7 +9420,7 @@ var $author$project$Main$update = F2(
 						function (f) {
 							return _Utils_update(
 								f,
-								{be: v});
+								{bj: v});
 						},
 						model),
 					$elm$core$Platform$Cmd$none);
@@ -9081,33 +9431,68 @@ var $author$project$Main$update = F2(
 						function (f) {
 							return _Utils_update(
 								f,
-								{aS: !f.aS});
+								{K: !f.K});
 						},
 						model),
 					$elm$core$Platform$Cmd$none);
 			case 30:
+				var v = msg.a;
 				return _Utils_Tuple2(
 					A2(
 						$author$project$Main$updateSetup,
 						function (f) {
 							return _Utils_update(
 								f,
-								{aQ: !f.aQ});
+								{a8: v});
 						},
 						model),
 					$elm$core$Platform$Cmd$none);
 			case 31:
+				var v = msg.a;
 				return _Utils_Tuple2(
 					A2(
 						$author$project$Main$updateSetup,
 						function (f) {
 							return _Utils_update(
 								f,
-								{aT: !f.aT});
+								{bz: v});
 						},
 						model),
 					$elm$core$Platform$Cmd$none);
 			case 32:
+				return _Utils_Tuple2(
+					A2(
+						$author$project$Main$updateSetup,
+						function (f) {
+							return _Utils_update(
+								f,
+								{a9: !f.a9});
+						},
+						model),
+					$elm$core$Platform$Cmd$none);
+			case 33:
+				return _Utils_Tuple2(
+					A2(
+						$author$project$Main$updateSetup,
+						function (f) {
+							return _Utils_update(
+								f,
+								{a7: !f.a7});
+						},
+						model),
+					$elm$core$Platform$Cmd$none);
+			case 34:
+				return _Utils_Tuple2(
+					A2(
+						$author$project$Main$updateSetup,
+						function (f) {
+							return _Utils_update(
+								f,
+								{ba: !f.ba});
+						},
+						model),
+					$elm$core$Platform$Cmd$none);
+			case 35:
 				return _Utils_Tuple2(
 					_Utils_update(
 						model,
@@ -9116,8 +9501,8 @@ var $author$project$Main$update = F2(
 								A2($author$project$Main$Feedback, 2, 'Initializing router…')),
 							a: model.a + 1
 						}),
-					$author$project$Main$submitSetup(model.ak));
-			case 33:
+					$author$project$Main$submitSetup(model.aD));
+			case 36:
 				var result = msg.a;
 				var m = $author$project$Main$decInFlight(model);
 				if (!result.$) {
@@ -9132,11 +9517,11 @@ var $author$project$Main$update = F2(
 										0,
 										'Initialized router (gen ' + ($elm$core$String$fromInt(gen) + ').'))),
 								a: m.a + 1,
-								ak: function () {
-									var sf = m.ak;
+								aD: function () {
+									var sf = m.aD;
 									return _Utils_update(
 										sf,
-										{aG: '', aR: ''});
+										{aY: '', a8: ''});
 								}()
 							}),
 						$author$project$Main$fetchStatus(1));
@@ -9154,46 +9539,51 @@ var $author$project$Main$update = F2(
 							}),
 						$elm$core$Platform$Cmd$none);
 				}
-			case 34:
+			case 37:
+				var cmds = _List_fromArray(
+					[
+						$author$project$Main$fetchStatus(0),
+						$author$project$Main$fetchFabric,
+						$author$project$Main$fetchNetworks,
+						$author$project$Main$fetchIntentHistory,
+						$author$project$Main$fetchTailscale(model.o)
+					]);
 				return _Utils_Tuple2(
 					_Utils_update(
 						model,
-						{a: model.a + 3, aa: $author$project$Main$Loading}),
-					$elm$core$Platform$Cmd$batch(
-						_List_fromArray(
-							[
-								$author$project$Main$fetchStatus(0),
-								$author$project$Main$fetchIntentHistory,
-								$author$project$Main$fetchTailscale(model.h)
-							])));
-			case 35:
+						{
+							a: model.a + $elm$core$List$length(cmds),
+							ar: $author$project$Main$Loading
+						}),
+					$elm$core$Platform$Cmd$batch(cmds));
+			case 38:
 				return _Utils_Tuple2(
 					_Utils_update(
 						model,
-						{a: model.a + 1, V: $author$project$Main$Loading}),
+						{a: model.a + 1, ak: $author$project$Main$Loading}),
 					$author$project$Main$fetchIntentHistory);
-			case 36:
+			case 39:
 				var gen = msg.a;
 				return _Utils_Tuple2(
 					_Utils_update(
 						model,
 						{
-							ap: $elm$core$Maybe$Just(gen)
+							aj: $elm$core$Maybe$Just(gen)
 						}),
 					$elm$core$Platform$Cmd$none);
-			case 37:
+			case 40:
 				return _Utils_Tuple2(
 					_Utils_update(
 						model,
-						{ap: $elm$core$Maybe$Nothing}),
+						{aj: $elm$core$Maybe$Nothing}),
 					$elm$core$Platform$Cmd$none);
-			case 38:
+			case 41:
 				var gen = msg.a;
 				return _Utils_Tuple2(
 					_Utils_update(
 						model,
 						{
-							ap: $elm$core$Maybe$Nothing,
+							aj: $elm$core$Maybe$Nothing,
 							b: $elm$core$Maybe$Just(
 								A2(
 									$author$project$Main$Feedback,
@@ -9202,7 +9592,7 @@ var $author$project$Main$update = F2(
 							a: model.a + 1
 						}),
 					$author$project$Main$submitRollback(gen));
-			case 39:
+			case 42:
 				var targetGen = msg.a;
 				var result = msg.b;
 				var m = $author$project$Main$decInFlight(model);
@@ -9239,7 +9629,7 @@ var $author$project$Main$update = F2(
 							}),
 						$elm$core$Platform$Cmd$none);
 				}
-			case 40:
+			case 43:
 				return _Utils_Tuple2(
 					_Utils_update(
 						model,
@@ -9248,8 +9638,8 @@ var $author$project$Main$update = F2(
 								A2($author$project$Main$Feedback, 2, 'Scanning nearby Wi-Fi networks…')),
 							a: model.a + 1
 						}),
-					$author$project$Main$scanWifi(model.h));
-			case 41:
+					$author$project$Main$scanWifi(model.o));
+			case 44:
 				var result = msg.a;
 				var m = $author$project$Main$decInFlight(model);
 				if (!result.$) {
@@ -9265,7 +9655,7 @@ var $author$project$Main$update = F2(
 										0,
 										'Found ' + ($elm$core$String$fromInt(
 											$elm$core$List$length(nets)) + (' network' + (suffix + '.'))))),
-								br: $elm$core$Maybe$Just(nets)
+								bM: $elm$core$Maybe$Just(nets)
 							}),
 						$elm$core$Platform$Cmd$none);
 				} else {
@@ -9282,64 +9672,25 @@ var $author$project$Main$update = F2(
 							}),
 						$elm$core$Platform$Cmd$none);
 				}
-			case 42:
+			case 45:
 				var net = msg.a;
 				var key = $author$project$Main$networkKey(net);
-				var jf = model.x;
+				var jf = model.F;
 				return _Utils_Tuple2(
 					_Utils_update(
 						model,
 						{
-							x: _Utils_update(
+							F: _Utils_update(
 								jf,
 								{
-									H: net.H,
-									E: A2($elm$core$Maybe$withDefault, '', net.E),
-									Y: '',
-									r: net.r,
-									bs: key,
-									s: net.s
+									T: net.T,
+									O: A2($elm$core$Maybe$withDefault, '', net.O),
+									n: '',
+									g: net.g,
+									bN: key,
+									x: net.x
 								})
 						}),
-					$elm$core$Platform$Cmd$none);
-			case 43:
-				var v = msg.a;
-				return _Utils_Tuple2(
-					A2(
-						$author$project$Main$updateJoin,
-						function (f) {
-							return _Utils_update(
-								f,
-								{s: v});
-						},
-						model),
-					$elm$core$Platform$Cmd$none);
-			case 44:
-				var v = msg.a;
-				return _Utils_Tuple2(
-					A2(
-						$author$project$Main$updateJoin,
-						function (f) {
-							return _Utils_update(
-								f,
-								{H: v});
-						},
-						model),
-					$elm$core$Platform$Cmd$none);
-			case 45:
-				var v = msg.a;
-				return _Utils_Tuple2(
-					A2(
-						$author$project$Main$updateJoin,
-						function (f) {
-							return _Utils_update(
-								f,
-								{
-									Y: (v === 'none') ? '' : f.Y,
-									r: v
-								});
-						},
-						model),
 					$elm$core$Platform$Cmd$none);
 			case 46:
 				var v = msg.a;
@@ -9349,7 +9700,7 @@ var $author$project$Main$update = F2(
 						function (f) {
 							return _Utils_update(
 								f,
-								{Y: v});
+								{x: v});
 						},
 						model),
 					$elm$core$Platform$Cmd$none);
@@ -9361,40 +9712,79 @@ var $author$project$Main$update = F2(
 						function (f) {
 							return _Utils_update(
 								f,
-								{E: v});
+								{T: v});
 						},
 						model),
 					$elm$core$Platform$Cmd$none);
 			case 48:
+				var v = msg.a;
 				return _Utils_Tuple2(
 					A2(
 						$author$project$Main$updateJoin,
 						function (f) {
 							return _Utils_update(
 								f,
-								{al: !f.al});
+								{
+									n: (v === 'none') ? '' : f.n,
+									g: v
+								});
 						},
 						model),
 					$elm$core$Platform$Cmd$none);
 			case 49:
+				var v = msg.a;
 				return _Utils_Tuple2(
 					A2(
 						$author$project$Main$updateJoin,
 						function (f) {
 							return _Utils_update(
 								f,
-								{T: !f.T});
+								{n: v});
 						},
 						model),
 					$elm$core$Platform$Cmd$none);
 			case 50:
+				var v = msg.a;
+				return _Utils_Tuple2(
+					A2(
+						$author$project$Main$updateJoin,
+						function (f) {
+							return _Utils_update(
+								f,
+								{O: v});
+						},
+						model),
+					$elm$core$Platform$Cmd$none);
+			case 51:
+				return _Utils_Tuple2(
+					A2(
+						$author$project$Main$updateJoin,
+						function (f) {
+							return _Utils_update(
+								f,
+								{aE: !f.aE});
+						},
+						model),
+					$elm$core$Platform$Cmd$none);
+			case 52:
+				return _Utils_Tuple2(
+					A2(
+						$author$project$Main$updateJoin,
+						function (f) {
+							return _Utils_update(
+								f,
+								{ah: !f.ah});
+						},
+						model),
+					$elm$core$Platform$Cmd$none);
+			case 53:
 				return _Utils_Tuple2(
 					_Utils_update(
 						model,
-						{x: $author$project$Main$initialJoinForm}),
+						{F: $author$project$Main$initialJoinForm}),
 					$elm$core$Platform$Cmd$none);
-			case 51:
-				var ssid = $elm$core$String$trim(model.x.s);
+			case 54:
+				var ssid = $elm$core$String$trim(model.F.x);
 				return _Utils_Tuple2(
 					_Utils_update(
 						model,
@@ -9403,8 +9793,8 @@ var $author$project$Main$update = F2(
 								A2($author$project$Main$Feedback, 2, 'Joining ' + (ssid + '…'))),
 							a: model.a + 1
 						}),
-					A2($author$project$Main$submitJoinWifi, model.h, model.x));
-			case 52:
+					A2($author$project$Main$submitJoinWifi, model.o, model.F));
+			case 55:
 				var ssid = msg.a;
 				var result = msg.b;
 				var m = $author$project$Main$decInFlight(model);
@@ -9420,11 +9810,11 @@ var $author$project$Main$update = F2(
 										0,
 										'Applied ' + (ssid + (' (gen ' + ($elm$core$String$fromInt(gen) + ').'))))),
 								a: m.a + 2,
-								x: function () {
-									var jf = m.x;
+								F: function () {
+									var jf = m.F;
 									return _Utils_update(
 										jf,
-										{Y: ''});
+										{n: ''});
 								}()
 							}),
 						$elm$core$Platform$Cmd$batch(
@@ -9447,7 +9837,7 @@ var $author$project$Main$update = F2(
 							}),
 						$elm$core$Platform$Cmd$none);
 				}
-			case 53:
+			case 56:
 				var wireId = msg.a;
 				var name = msg.b;
 				var enabled = msg.c;
@@ -9461,7 +9851,7 @@ var $author$project$Main$update = F2(
 							a: model.a + 1
 						}),
 					A3($author$project$Main$submitCaptivePortal, wireId, name, enabled));
-			case 54:
+			case 57:
 				var enabled = msg.a;
 				var result = msg.b;
 				var m = $author$project$Main$decInFlight(model);
@@ -9499,47 +9889,12 @@ var $author$project$Main$update = F2(
 							}),
 						$elm$core$Platform$Cmd$none);
 				}
-			case 55:
+			case 58:
 				return _Utils_Tuple2(
 					_Utils_update(
 						model,
-						{a: model.a + 1, aa: $author$project$Main$Loading}),
-					$author$project$Main$fetchTailscale(model.h));
-			case 56:
-				return _Utils_Tuple2(
-					A2(
-						$author$project$Main$updateTs,
-						function (f) {
-							return _Utils_update(
-								f,
-								{d: !f.d});
-						},
-						model),
-					$elm$core$Platform$Cmd$none);
-			case 57:
-				var v = msg.a;
-				return _Utils_Tuple2(
-					A2(
-						$author$project$Main$updateTs,
-						function (f) {
-							return _Utils_update(
-								f,
-								{Q: v});
-						},
-						model),
-					$elm$core$Platform$Cmd$none);
-			case 58:
-				var v = msg.a;
-				return _Utils_Tuple2(
-					A2(
-						$author$project$Main$updateTs,
-						function (f) {
-							return _Utils_update(
-								f,
-								{aL: v});
-						},
-						model),
-					$elm$core$Platform$Cmd$none);
+						{a: model.a + 1, ar: $author$project$Main$Loading}),
+					$author$project$Main$fetchTailscale(model.o));
 			case 59:
 				return _Utils_Tuple2(
 					A2(
@@ -9547,29 +9902,31 @@ var $author$project$Main$update = F2(
 						function (f) {
 							return _Utils_update(
 								f,
-								{aq: !f.aq});
+								{e: !f.e});
 						},
 						model),
 					$elm$core$Platform$Cmd$none);
 			case 60:
+				var v = msg.a;
 				return _Utils_Tuple2(
 					A2(
 						$author$project$Main$updateTs,
 						function (f) {
 							return _Utils_update(
 								f,
-								{P: !f.P});
+								{ae: v});
 						},
 						model),
 					$elm$core$Platform$Cmd$none);
 			case 61:
+				var v = msg.a;
 				return _Utils_Tuple2(
 					A2(
 						$author$project$Main$updateTs,
 						function (f) {
 							return _Utils_update(
 								f,
-								{Z: !f.Z});
+								{a1: v});
 						},
 						model),
 					$elm$core$Platform$Cmd$none);
@@ -9578,18 +9935,51 @@ var $author$project$Main$update = F2(
 					A2(
 						$author$project$Main$updateTs,
 						function (f) {
-							var nextClear = !f.I;
 							return _Utils_update(
 								f,
-								{
-									Q: nextClear ? '' : f.Q,
-									I: nextClear
-								});
+								{aJ: !f.aJ});
 						},
 						model),
 					$elm$core$Platform$Cmd$none);
 			case 63:
-				var msgText = model.G.d ? 'Applying Tailscale settings…' : 'Disabling Tailscale…';
+				return _Utils_Tuple2(
+					A2(
+						$author$project$Main$updateTs,
+						function (f) {
+							return _Utils_update(
+								f,
+								{ad: !f.ad});
+						},
+						model),
+					$elm$core$Platform$Cmd$none);
+			case 64:
+				return _Utils_Tuple2(
+					A2(
+						$author$project$Main$updateTs,
+						function (f) {
+							return _Utils_update(
+								f,
+								{ap: !f.ap});
+						},
+						model),
+					$elm$core$Platform$Cmd$none);
+			case 65:
+				return _Utils_Tuple2(
+					A2(
+						$author$project$Main$updateTs,
+						function (f) {
+							var nextClear = !f.U;
+							return _Utils_update(
+								f,
+								{
+									ae: nextClear ? '' : f.ae,
+									U: nextClear
+								});
+						},
+						model),
+					$elm$core$Platform$Cmd$none);
+			case 66:
+				var msgText = model.S.e ? 'Applying Tailscale settings…' : 'Disabling Tailscale…';
 				return _Utils_Tuple2(
 					_Utils_update(
 						model,
@@ -9598,8 +9988,8 @@ var $author$project$Main$update = F2(
 								A2($author$project$Main$Feedback, 2, msgText)),
 							a: model.a + 1
 						}),
-					$author$project$Main$submitTailscale(model.G));
-			case 64:
+					$author$project$Main$submitTailscale(model.S));
+			case 67:
 				var enabled = msg.a;
 				var result = msg.b;
 				var m = $author$project$Main$decInFlight(model);
@@ -9616,18 +10006,18 @@ var $author$project$Main$update = F2(
 										0,
 										'Tailscale ' + (labelText + (' (gen ' + ($elm$core$String$fromInt(gen) + ').'))))),
 								a: m.a + 3,
-								G: function () {
-									var tf = m.G;
+								S: function () {
+									var tf = m.S;
 									return _Utils_update(
 										tf,
-										{Q: '', I: false});
+										{ae: '', U: false});
 								}()
 							}),
 						$elm$core$Platform$Cmd$batch(
 							_List_fromArray(
 								[
 									$author$project$Main$fetchStatus(2),
-									$author$project$Main$fetchTailscale(m.h),
+									$author$project$Main$fetchTailscale(m.o),
 									$author$project$Main$fetchIntentHistory
 								])));
 				} else {
@@ -9644,50 +10034,14 @@ var $author$project$Main$update = F2(
 							}),
 						$elm$core$Platform$Cmd$none);
 				}
-			case 65:
-				return _Utils_Tuple2(
-					A2(
-						$author$project$Main$updateCell,
-						function (f) {
-							return _Utils_update(
-								f,
-								{d: !f.d});
-						},
-						model),
-					$elm$core$Platform$Cmd$none);
-			case 66:
-				var v = msg.a;
-				return _Utils_Tuple2(
-					A2(
-						$author$project$Main$updateCell,
-						function (f) {
-							return _Utils_update(
-								f,
-								{K: v});
-						},
-						model),
-					$elm$core$Platform$Cmd$none);
-			case 67:
-				var v = msg.a;
-				return _Utils_Tuple2(
-					A2(
-						$author$project$Main$updateCell,
-						function (f) {
-							return _Utils_update(
-								f,
-								{ae: v});
-						},
-						model),
-					$elm$core$Platform$Cmd$none);
 			case 68:
-				var v = msg.a;
 				return _Utils_Tuple2(
 					A2(
 						$author$project$Main$updateCell,
 						function (f) {
 							return _Utils_update(
 								f,
-								{ai: v});
+								{e: !f.e});
 						},
 						model),
 					$elm$core$Platform$Cmd$none);
@@ -9704,7 +10058,43 @@ var $author$project$Main$update = F2(
 						model),
 					$elm$core$Platform$Cmd$none);
 			case 70:
-				var msgText = model.U.d ? 'Applying cellular uplink…' : 'Removing cellular uplink…';
+				var v = msg.a;
+				return _Utils_Tuple2(
+					A2(
+						$author$project$Main$updateCell,
+						function (f) {
+							return _Utils_update(
+								f,
+								{au: v});
+						},
+						model),
+					$elm$core$Platform$Cmd$none);
+			case 71:
+				var v = msg.a;
+				return _Utils_Tuple2(
+					A2(
+						$author$project$Main$updateCell,
+						function (f) {
+							return _Utils_update(
+								f,
+								{aA: v});
+						},
+						model),
+					$elm$core$Platform$Cmd$none);
+			case 72:
+				var v = msg.a;
+				return _Utils_Tuple2(
+					A2(
+						$author$project$Main$updateCell,
+						function (f) {
+							return _Utils_update(
+								f,
+								{al: v});
+						},
+						model),
+					$elm$core$Platform$Cmd$none);
+			case 73:
+				var msgText = model.ai.e ? 'Applying cellular uplink…' : 'Removing cellular uplink…';
 				return _Utils_Tuple2(
 					_Utils_update(
 						model,
@@ -9713,8 +10103,8 @@ var $author$project$Main$update = F2(
 								A2($author$project$Main$Feedback, 2, msgText)),
 							a: model.a + 1
 						}),
-					A2($author$project$Main$submitCellular, model.h, model.U));
-			case 71:
+					A2($author$project$Main$submitCellular, model.o, model.ai));
+			case 74:
 				var enabled = msg.a;
 				var result = msg.b;
 				var m = $author$project$Main$decInFlight(model);
@@ -9752,24 +10142,498 @@ var $author$project$Main$update = F2(
 							}),
 						$elm$core$Platform$Cmd$none);
 				}
-			case 72:
+			case 75:
 				return _Utils_Tuple2(
 					_Utils_update(
 						model,
 						{
-							S: function () {
-								var _v22 = model.S;
-								if (_v22.$ === 2) {
-									var b = _v22.a;
+							a: model.a + 1,
+							i: $author$project$Main$keepLoadedOrLoading(model.i)
+						}),
+					$author$project$Main$fetchNetworks);
+			case 76:
+				return _Utils_Tuple2(
+					_Utils_update(
+						model,
+						{
+							P: $elm$core$Maybe$Nothing,
+							R: $elm$core$Maybe$Just($author$project$Main$initialNetworkForm)
+						}),
+					$elm$core$Platform$Cmd$none);
+			case 77:
+				var net = msg.a;
+				var radPort = function () {
+					var _v23 = net.H;
+					if (!_v23.$) {
+						var p = _v23.a;
+						return $elm$core$String$fromInt(p);
+					} else {
+						return $author$project$Main$isEnterpriseSecurity(net.g) ? '1812' : '';
+					}
+				}();
+				var preset = A2(
+					$elm$core$List$member,
+					net.ab,
+					_List_fromArray(
+						['auto', 'low', 'medium', 'high'])) ? net.ab : 'auto';
+				return _Utils_Tuple2(
+					_Utils_update(
+						model,
+						{
+							P: $elm$core$Maybe$Nothing,
+							R: $elm$core$Maybe$Just(
+								{
+									v: net.v,
+									aw: net.aw,
+									ax: net.ax,
+									X: net.X,
+									d: net.d,
+									aP: $elm$core$Maybe$Just(net.d),
+									n: '',
+									H: radPort,
+									an: '',
+									ao: A2($elm$core$Maybe$withDefault, '', net.ao),
+									g: net.g,
+									ab: preset,
+									y: A2(
+										$elm$core$Maybe$withDefault,
+										'',
+										A2($elm$core$Maybe$map, $elm$core$String$fromInt, net.y)),
+									L: (net.L > 0) ? $elm$core$String$fromInt(net.L) : ''
+								})
+						}),
+					$elm$core$Platform$Cmd$none);
+			case 78:
+				return _Utils_Tuple2(
+					_Utils_update(
+						model,
+						{R: $elm$core$Maybe$Nothing}),
+					$elm$core$Platform$Cmd$none);
+			case 79:
+				var v = msg.a;
+				return _Utils_Tuple2(
+					A2(
+						$author$project$Main$updateNetworkForm,
+						function (f) {
+							return _Utils_update(
+								f,
+								{d: v});
+						},
+						model),
+					$elm$core$Platform$Cmd$none);
+			case 80:
+				var v = msg.a;
+				return _Utils_Tuple2(
+					A2(
+						$author$project$Main$updateNetworkForm,
+						function (f) {
+							return _Utils_update(
+								f,
+								{
+									n: $author$project$Main$isPskSecurity(v) ? f.n : '',
+									H: ($author$project$Main$isEnterpriseSecurity(v) && $elm$core$String$isEmpty(
+										$elm$core$String$trim(f.H))) ? '1812' : f.H,
+									an: $author$project$Main$isEnterpriseSecurity(v) ? f.an : '',
+									g: v
+								});
+						},
+						model),
+					$elm$core$Platform$Cmd$none);
+			case 81:
+				var v = msg.a;
+				return _Utils_Tuple2(
+					A2(
+						$author$project$Main$updateNetworkForm,
+						function (f) {
+							return _Utils_update(
+								f,
+								{n: v});
+						},
+						model),
+					$elm$core$Platform$Cmd$none);
+			case 82:
+				var v = msg.a;
+				return _Utils_Tuple2(
+					A2(
+						$author$project$Main$updateNetworkForm,
+						function (f) {
+							return _Utils_update(
+								f,
+								{ao: v});
+						},
+						model),
+					$elm$core$Platform$Cmd$none);
+			case 83:
+				var v = msg.a;
+				return _Utils_Tuple2(
+					A2(
+						$author$project$Main$updateNetworkForm,
+						function (f) {
+							return _Utils_update(
+								f,
+								{H: v});
+						},
+						model),
+					$elm$core$Platform$Cmd$none);
+			case 84:
+				var v = msg.a;
+				return _Utils_Tuple2(
+					A2(
+						$author$project$Main$updateNetworkForm,
+						function (f) {
+							return _Utils_update(
+								f,
+								{an: v});
+						},
+						model),
+					$elm$core$Platform$Cmd$none);
+			case 85:
+				var v = msg.a;
+				return _Utils_Tuple2(
+					A2(
+						$author$project$Main$updateNetworkForm,
+						function (f) {
+							return _Utils_update(
+								f,
+								{ab: v, y: ''});
+						},
+						model),
+					$elm$core$Platform$Cmd$none);
+			case 86:
+				var v = msg.a;
+				return _Utils_Tuple2(
+					A2(
+						$author$project$Main$updateNetworkForm,
+						function (f) {
+							return _Utils_update(
+								f,
+								{y: v});
+						},
+						model),
+					$elm$core$Platform$Cmd$none);
+			case 87:
+				var band = msg.a;
+				return _Utils_Tuple2(
+					A2(
+						$author$project$Main$updateNetworkForm,
+						function (f) {
+							var nextBands = A2($elm$core$List$member, band, f.v) ? A2(
+								$elm$core$List$filter,
+								function (b) {
+									return !_Utils_eq(b, band);
+								},
+								f.v) : A2(
+								$elm$core$List$filter,
+								function (b) {
+									return _Utils_eq(b, band) || A2($elm$core$List$member, b, f.v);
+								},
+								_List_fromArray(
+									['2g', '5g', '6g']));
+							return _Utils_update(
+								f,
+								{v: nextBands});
+						},
+						model),
+					$elm$core$Platform$Cmd$none);
+			case 88:
+				var v = msg.a;
+				return _Utils_Tuple2(
+					A2(
+						$author$project$Main$updateNetworkForm,
+						function (f) {
+							return _Utils_update(
+								f,
+								{L: v});
+						},
+						model),
+					$elm$core$Platform$Cmd$none);
+			case 89:
+				return _Utils_Tuple2(
+					A2(
+						$author$project$Main$updateNetworkForm,
+						function (f) {
+							return _Utils_update(
+								f,
+								{X: !f.X});
+						},
+						model),
+					$elm$core$Platform$Cmd$none);
+			case 90:
+				var _v24 = model.R;
+				if (_v24.$ === 1) {
+					return _Utils_Tuple2(model, $elm$core$Platform$Cmd$none);
+				} else {
+					var form = _v24.a;
+					var _v25 = $author$project$Main$validateNetworkForm(form);
+					if (_v25.$ === 1) {
+						var errMsg = _v25.a;
+						return _Utils_Tuple2(
+							_Utils_update(
+								model,
+								{
+									b: $elm$core$Maybe$Just(
+										A2($author$project$Main$Feedback, 1, errMsg))
+								}),
+							$elm$core$Platform$Cmd$none);
+					} else {
+						return _Utils_Tuple2(
+							_Utils_update(
+								model,
+								{
+									b: $elm$core$Maybe$Just(
+										A2(
+											$author$project$Main$Feedback,
+											2,
+											'Saving Wi-Fi network ' + ($elm$core$String$trim(form.d) + '…'))),
+									a: model.a + 1
+								}),
+							$author$project$Main$submitSaveNetwork(form));
+					}
+				}
+			case 91:
+				var result = msg.a;
+				var m = $author$project$Main$decInFlight(model);
+				if (!result.$) {
+					var _v27 = result.a;
+					var gen = _v27.a;
+					var savedName = _v27.b;
+					return _Utils_Tuple2(
+						_Utils_update(
+							m,
+							{
+								b: $elm$core$Maybe$Just(
+									A2(
+										$author$project$Main$Feedback,
+										0,
+										'Saved Wi-Fi network ' + (savedName + (' (gen ' + ($elm$core$String$fromInt(gen) + ').'))))),
+								a: m.a + 3,
+								R: $elm$core$Maybe$Nothing
+							}),
+						$elm$core$Platform$Cmd$batch(
+							_List_fromArray(
+								[
+									$author$project$Main$fetchNetworks,
+									$author$project$Main$fetchStatus(0),
+									$author$project$Main$fetchIntentHistory
+								])));
+				} else {
+					var err = result.a;
+					return _Utils_Tuple2(
+						_Utils_update(
+							m,
+							{
+								b: $elm$core$Maybe$Just(
+									A2(
+										$author$project$Main$Feedback,
+										1,
+										A2($author$project$Main$formatApiError, 'Save Wi-Fi network', err)))
+							}),
+						$elm$core$Platform$Cmd$none);
+				}
+			case 92:
+				var netName = msg.a;
+				return _Utils_Tuple2(
+					_Utils_update(
+						model,
+						{
+							P: $elm$core$Maybe$Just(netName)
+						}),
+					$elm$core$Platform$Cmd$none);
+			case 93:
+				return _Utils_Tuple2(
+					_Utils_update(
+						model,
+						{P: $elm$core$Maybe$Nothing}),
+					$elm$core$Platform$Cmd$none);
+			case 94:
+				var netName = msg.a;
+				return _Utils_Tuple2(
+					_Utils_update(
+						model,
+						{
+							P: $elm$core$Maybe$Nothing,
+							b: $elm$core$Maybe$Just(
+								A2($author$project$Main$Feedback, 2, 'Deleting Wi-Fi network ' + (netName + '…'))),
+							a: model.a + 1
+						}),
+					$author$project$Main$submitDeleteNetwork(netName));
+			case 95:
+				var netName = msg.a;
+				var result = msg.b;
+				var m = $author$project$Main$decInFlight(model);
+				if (!result.$) {
+					var gen = result.a;
+					return _Utils_Tuple2(
+						_Utils_update(
+							m,
+							{
+								b: $elm$core$Maybe$Just(
+									A2(
+										$author$project$Main$Feedback,
+										0,
+										'Deleted Wi-Fi network ' + (netName + (' (gen ' + ($elm$core$String$fromInt(gen) + ').'))))),
+								a: m.a + 3
+							}),
+						$elm$core$Platform$Cmd$batch(
+							_List_fromArray(
+								[
+									$author$project$Main$fetchNetworks,
+									$author$project$Main$fetchStatus(0),
+									$author$project$Main$fetchIntentHistory
+								])));
+				} else {
+					var err = result.a;
+					return _Utils_Tuple2(
+						_Utils_update(
+							m,
+							{
+								b: $elm$core$Maybe$Just(
+									A2(
+										$author$project$Main$Feedback,
+										1,
+										A2($author$project$Main$formatApiError, 'Delete Wi-Fi network', err)))
+							}),
+						$elm$core$Platform$Cmd$none);
+				}
+			case 96:
+				var wireId = msg.a;
+				var portName = msg.b;
+				var chosen = msg.c;
+				var trimmed = $elm$core$String$trim(chosen);
+				var maybeNet = $elm$core$String$isEmpty(trimmed) ? $elm$core$Maybe$Nothing : $elm$core$Maybe$Just(trimmed);
+				return _Utils_Tuple2(
+					_Utils_update(
+						model,
+						{
+							b: $elm$core$Maybe$Just(
+								A2(
+									$author$project$Main$Feedback,
+									2,
+									function () {
+										if (!maybeNet.$) {
+											var n = maybeNet.a;
+											return 'Assigning ' + (portName + (' to ' + (n + '…')));
+										} else {
+											return 'Clearing assignment for ' + (portName + '…');
+										}
+									}())),
+							a: model.a + 1
+						}),
+					A3($author$project$Main$submitAssignNetworkPort, wireId, portName, maybeNet));
+			case 97:
+				var wireId = msg.a;
+				var v = msg.b;
+				return _Utils_Tuple2(
+					_Utils_update(
+						model,
+						{
+							az: A3($elm$core$Dict$insert, wireId, v, model.az)
+						}),
+					$elm$core$Platform$Cmd$none);
+			case 98:
+				var wireId = msg.a;
+				var v = msg.b;
+				return _Utils_Tuple2(
+					_Utils_update(
+						model,
+						{
+							a3: A3($elm$core$Dict$insert, wireId, v, model.a3)
+						}),
+					$elm$core$Platform$Cmd$none);
+			case 99:
+				var wireId = msg.a;
+				var portName = $elm$core$String$trim(
+					A2(
+						$elm$core$Maybe$withDefault,
+						'',
+						A2($elm$core$Dict$get, wireId, model.az)));
+				var chosen = $elm$core$String$trim(
+					A2(
+						$elm$core$Maybe$withDefault,
+						'',
+						A2($elm$core$Dict$get, wireId, model.a3)));
+				var maybeNet = $elm$core$String$isEmpty(chosen) ? $elm$core$Maybe$Nothing : $elm$core$Maybe$Just(chosen);
+				return $elm$core$String$isEmpty(portName) ? _Utils_Tuple2(
+					_Utils_update(
+						model,
+						{
+							b: $elm$core$Maybe$Just(
+								A2($author$project$Main$Feedback, 1, 'Port name is required.'))
+						}),
+					$elm$core$Platform$Cmd$none) : _Utils_Tuple2(
+					_Utils_update(
+						model,
+						{
+							b: $elm$core$Maybe$Just(
+								A2($author$project$Main$Feedback, 2, 'Updating port ' + (portName + '…'))),
+							a: model.a + 1
+						}),
+					A3($author$project$Main$submitAssignNetworkPort, wireId, portName, maybeNet));
+			case 100:
+				var wireId = msg.a;
+				var portName = msg.b;
+				var maybeNet = msg.c;
+				var result = msg.d;
+				var m = $author$project$Main$decInFlight(model);
+				if (!result.$) {
+					var gen = result.a;
+					var msgText = function () {
+						if (!maybeNet.$) {
+							var n = maybeNet.a;
+							return 'Assigned ' + (portName + (' to ' + (n + (' (gen ' + ($elm$core$String$fromInt(gen) + ').')))));
+						} else {
+							return 'Cleared port ' + (portName + (' assignment (gen ' + ($elm$core$String$fromInt(gen) + ').')));
+						}
+					}();
+					return _Utils_Tuple2(
+						_Utils_update(
+							m,
+							{
+								b: $elm$core$Maybe$Just(
+									A2($author$project$Main$Feedback, 0, msgText)),
+								a: m.a + 3,
+								az: A2($elm$core$Dict$remove, wireId, m.az)
+							}),
+						$elm$core$Platform$Cmd$batch(
+							_List_fromArray(
+								[
+									$author$project$Main$fetchNetworks,
+									$author$project$Main$fetchStatus(0),
+									$author$project$Main$fetchIntentHistory
+								])));
+				} else {
+					var err = result.a;
+					return _Utils_Tuple2(
+						_Utils_update(
+							m,
+							{
+								b: $elm$core$Maybe$Just(
+									A2(
+										$author$project$Main$Feedback,
+										1,
+										A2($author$project$Main$formatApiError, 'Assign port', err))),
+								a: m.a + 1
+							}),
+						$author$project$Main$fetchNetworks);
+				}
+			case 101:
+				return _Utils_Tuple2(
+					_Utils_update(
+						model,
+						{
+							ag: function () {
+								var _v32 = model.ag;
+								if (_v32.$ === 2) {
+									var b = _v32.a;
 									return $author$project$Main$Loaded(b);
 								} else {
 									return $author$project$Main$Loading;
 								}
 							}(),
-							p: function () {
-								var _v23 = model.p;
-								if (_v23.$ === 2) {
-									var f = _v23.a;
+							m: function () {
+								var _v33 = model.m;
+								if (_v33.$ === 2) {
+									var f = _v33.a;
 									return $author$project$Main$Loaded(f);
 								} else {
 									return $author$project$Main$Loading;
@@ -9780,7 +10644,7 @@ var $author$project$Main$update = F2(
 					$elm$core$Platform$Cmd$batch(
 						_List_fromArray(
 							[$author$project$Main$fetchFabric, $author$project$Main$fetchBackhaul])));
-			case 73:
+			case 102:
 				var wireId = msg.a;
 				return _Utils_Tuple2(
 					_Utils_update(
@@ -9795,7 +10659,7 @@ var $author$project$Main$update = F2(
 						'/api/wires/approve',
 						wireId,
 						$author$project$Main$GotApproveWireResult(wireId)));
-			case 74:
+			case 103:
 				var wireId = msg.a;
 				var result = msg.b;
 				var m = $author$project$Main$decInFlight(model);
@@ -9815,13 +10679,14 @@ var $author$project$Main$update = F2(
 							{
 								b: $elm$core$Maybe$Just(
 									A2($author$project$Main$Feedback, 0, 'Approved WIRE ' + (wireId + (verSuffix + '.')))),
-								a: m.a + 2
+								a: m.a + 3
 							}),
 						$elm$core$Platform$Cmd$batch(
 							_List_fromArray(
 								[
 									$author$project$Main$fetchFabric,
-									$author$project$Main$fetchStatus(0)
+									$author$project$Main$fetchStatus(0),
+									$author$project$Main$fetchNetworks
 								])));
 				} else {
 					var err = result.a;
@@ -9837,29 +10702,29 @@ var $author$project$Main$update = F2(
 							}),
 						$elm$core$Platform$Cmd$none);
 				}
-			case 75:
+			case 104:
 				var wireId = msg.a;
 				return _Utils_Tuple2(
 					_Utils_update(
 						model,
 						{
-							u: $elm$core$Maybe$Nothing,
-							ag: $elm$core$Maybe$Just(wireId)
+							B: $elm$core$Maybe$Nothing,
+							V: $elm$core$Maybe$Just(wireId)
 						}),
 					$elm$core$Platform$Cmd$none);
-			case 76:
+			case 105:
 				return _Utils_Tuple2(
 					_Utils_update(
 						model,
-						{ag: $elm$core$Maybe$Nothing}),
+						{V: $elm$core$Maybe$Nothing}),
 					$elm$core$Platform$Cmd$none);
-			case 77:
+			case 106:
 				var wireId = msg.a;
 				return _Utils_Tuple2(
 					_Utils_update(
 						model,
 						{
-							ag: $elm$core$Maybe$Nothing,
+							V: $elm$core$Maybe$Nothing,
 							b: $elm$core$Maybe$Just(
 								A2($author$project$Main$Feedback, 2, 'Revoking WIRE ' + (wireId + '…'))),
 							a: model.a + 1
@@ -9869,7 +10734,7 @@ var $author$project$Main$update = F2(
 						'/api/wires/revoke',
 						wireId,
 						$author$project$Main$GotRevokeWireResult(wireId)));
-			case 78:
+			case 107:
 				var wireId = msg.a;
 				var result = msg.b;
 				var m = $author$project$Main$decInFlight(model);
@@ -9889,13 +10754,14 @@ var $author$project$Main$update = F2(
 							{
 								b: $elm$core$Maybe$Just(
 									A2($author$project$Main$Feedback, 0, 'Revoked WIRE ' + (wireId + (verSuffix + '.')))),
-								a: m.a + 2
+								a: m.a + 3
 							}),
 						$elm$core$Platform$Cmd$batch(
 							_List_fromArray(
 								[
 									$author$project$Main$fetchFabric,
-									$author$project$Main$fetchStatus(0)
+									$author$project$Main$fetchStatus(0),
+									$author$project$Main$fetchNetworks
 								])));
 				} else {
 					var err = result.a;
@@ -9911,62 +10777,62 @@ var $author$project$Main$update = F2(
 							}),
 						$elm$core$Platform$Cmd$none);
 				}
-			case 79:
+			case 108:
 				var wireId = msg.a;
 				return _Utils_Tuple2(
 					_Utils_update(
 						model,
 						{
-							u: $elm$core$Maybe$Just(
-								{a4: '60', aO: '', c: wireId}),
-							ag: $elm$core$Maybe$Nothing
+							B: $elm$core$Maybe$Just(
+								{bn: '60', aC: '', c: wireId}),
+							V: $elm$core$Maybe$Nothing
 						}),
 					$elm$core$Platform$Cmd$none);
-			case 80:
+			case 109:
 				var v = msg.a;
 				return _Utils_Tuple2(
 					_Utils_update(
 						model,
 						{
-							u: A2(
+							B: A2(
 								$elm$core$Maybe$map,
 								function (f) {
 									return _Utils_update(
 										f,
-										{aO: v});
+										{aC: v});
 								},
-								model.u)
+								model.B)
 						}),
 					$elm$core$Platform$Cmd$none);
-			case 81:
+			case 110:
 				var v = msg.a;
 				return _Utils_Tuple2(
 					_Utils_update(
 						model,
 						{
-							u: A2(
+							B: A2(
 								$elm$core$Maybe$map,
 								function (f) {
 									return _Utils_update(
 										f,
-										{a4: v});
+										{bn: v});
 								},
-								model.u)
+								model.B)
 						}),
 					$elm$core$Platform$Cmd$none);
-			case 82:
+			case 111:
 				return _Utils_Tuple2(
 					_Utils_update(
 						model,
-						{u: $elm$core$Maybe$Nothing}),
+						{B: $elm$core$Maybe$Nothing}),
 					$elm$core$Platform$Cmd$none);
-			case 83:
-				var _v28 = model.u;
-				if (_v28.$ === 1) {
+			case 112:
+				var _v38 = model.B;
+				if (_v38.$ === 1) {
 					return _Utils_Tuple2(model, $elm$core$Platform$Cmd$none);
 				} else {
-					var af = _v28.a;
-					var portText = $elm$core$String$trim(af.aO);
+					var af = _v38.a;
+					var portText = $elm$core$String$trim(af.aC);
 					return $elm$core$String$isEmpty(portText) ? _Utils_Tuple2(
 						_Utils_update(
 							model,
@@ -9984,7 +10850,7 @@ var $author$project$Main$update = F2(
 							}),
 						$author$project$Main$submitArmPort(af));
 				}
-			case 84:
+			case 113:
 				var wireId = msg.a;
 				var portName = msg.b;
 				var result = msg.c;
@@ -9994,7 +10860,7 @@ var $author$project$Main$update = F2(
 						_Utils_update(
 							m,
 							{
-								u: $elm$core$Maybe$Nothing,
+								B: $elm$core$Maybe$Nothing,
 								b: $elm$core$Maybe$Just(
 									A2($author$project$Main$Feedback, 0, 'Armed port ' + (portName + (' on ' + (wireId + '.')))))
 							}),
@@ -10013,7 +10879,7 @@ var $author$project$Main$update = F2(
 							}),
 						$elm$core$Platform$Cmd$none);
 				}
-			case 85:
+			case 114:
 				var enabled = msg.a;
 				var verb = enabled ? 'Enabling' : 'Disabling';
 				return _Utils_Tuple2(
@@ -10025,7 +10891,7 @@ var $author$project$Main$update = F2(
 							a: model.a + 1
 						}),
 					$author$project$Main$submitMeshing(enabled));
-			case 86:
+			case 115:
 				var enabled = msg.a;
 				var result = msg.b;
 				var m = $author$project$Main$decInFlight(model);
@@ -10064,16 +10930,16 @@ var $author$project$Main$update = F2(
 							}),
 						$elm$core$Platform$Cmd$none);
 				}
-			case 87:
+			case 116:
 				return _Utils_Tuple2(
 					_Utils_update(
 						model,
 						{
 							a: model.a + 1,
-							N: function () {
-								var _v31 = model.N;
-								if (_v31.$ === 2) {
-									var r = _v31.a;
+							_: function () {
+								var _v41 = model._;
+								if (_v41.$ === 2) {
+									var r = _v41.a;
 									return $author$project$Main$Loaded(r);
 								} else {
 									return $author$project$Main$Loading;
@@ -10081,7 +10947,7 @@ var $author$project$Main$update = F2(
 							}()
 						}),
 					$author$project$Main$fetchRf);
-			case 88:
+			case 117:
 				var force = msg.a;
 				var labelText = force ? 'Force re-planning RF channels…' : 'Re-planning RF channels…';
 				return _Utils_Tuple2(
@@ -10093,7 +10959,7 @@ var $author$project$Main$update = F2(
 							a: model.a + 1
 						}),
 					$author$project$Main$submitRfReplan(force));
-			case 89:
+			case 118:
 				var force = msg.a;
 				var result = msg.b;
 				var m = $author$project$Main$decInFlight(model);
@@ -10108,7 +10974,7 @@ var $author$project$Main$update = F2(
 									A2(
 										$author$project$Main$Feedback,
 										0,
-										prefix + (' (plan v' + ($elm$core$String$fromInt(plan.bZ) + ').')))),
+										prefix + (' (plan v' + ($elm$core$String$fromInt(plan.ck) + ').')))),
 								a: m.a + 1
 							}),
 						$author$project$Main$fetchRf);
@@ -10126,16 +10992,16 @@ var $author$project$Main$update = F2(
 							}),
 						$elm$core$Platform$Cmd$none);
 				}
-			case 90:
+			case 119:
 				return _Utils_Tuple2(
 					_Utils_update(
 						model,
 						{
 							a: model.a + 1,
-							t: function () {
-								var _v33 = model.t;
-								if (_v33.$ === 2) {
-									var u = _v33.a;
+							z: function () {
+								var _v43 = model.z;
+								if (_v43.$ === 2) {
+									var u = _v43.a;
 									return $author$project$Main$Loaded(u);
 								} else {
 									return $author$project$Main$Loading;
@@ -10143,11 +11009,11 @@ var $author$project$Main$update = F2(
 							}()
 						}),
 					$author$project$Main$fetchUpgrades($author$project$Main$GotUpgrades));
-			case 91:
-				return $author$project$Main$hasActiveUpgrade(model.t) ? _Utils_Tuple2(
+			case 120:
+				return $author$project$Main$hasActiveUpgrade(model.z) ? _Utils_Tuple2(
 					model,
 					$author$project$Main$fetchUpgrades($author$project$Main$GotUpgradesPoll)) : _Utils_Tuple2(model, $elm$core$Platform$Cmd$none);
-			case 92:
+			case 121:
 				var v = msg.a;
 				return _Utils_Tuple2(
 					A2(
@@ -10155,11 +11021,11 @@ var $author$project$Main$update = F2(
 						function (f) {
 							return _Utils_update(
 								f,
-								{_: v});
+								{aq: v});
 						},
 						model),
 					$elm$core$Platform$Cmd$none);
-			case 93:
+			case 122:
 				var v = msg.a;
 				return _Utils_Tuple2(
 					A2(
@@ -10167,11 +11033,11 @@ var $author$project$Main$update = F2(
 						function (f) {
 							return _Utils_update(
 								f,
-								{a_: v});
+								{bh: v});
 						},
 						model),
 					$elm$core$Platform$Cmd$none);
-			case 94:
+			case 123:
 				var v = msg.a;
 				return _Utils_Tuple2(
 					A2(
@@ -10179,12 +11045,12 @@ var $author$project$Main$update = F2(
 						function (f) {
 							return _Utils_update(
 								f,
-								{a7: v});
+								{bs: v});
 						},
 						model),
 					$elm$core$Platform$Cmd$none);
-			case 95:
-				var rel = $elm$core$String$trim(model.an._);
+			case 124:
+				var rel = $elm$core$String$trim(model.aG.aq);
 				return $elm$core$String$isEmpty(rel) ? _Utils_Tuple2(
 					_Utils_update(
 						model,
@@ -10200,8 +11066,8 @@ var $author$project$Main$update = F2(
 								A2($author$project$Main$Feedback, 2, 'Starting rolling upgrade to ' + (rel + '…'))),
 							a: model.a + 1
 						}),
-					$author$project$Main$submitStartUpgrade(model.an));
-			case 96:
+					$author$project$Main$submitStartUpgrade(model.aG));
+			case 125:
 				var result = msg.a;
 				var m = $author$project$Main$decInFlight(model);
 				if (!result.$) {
@@ -10211,9 +11077,9 @@ var $author$project$Main$update = F2(
 							m,
 							{
 								b: $elm$core$Maybe$Just(
-									A2($author$project$Main$Feedback, 0, 'Started upgrade ' + (run.a9 + (' for ' + (run._ + '.'))))),
+									A2($author$project$Main$Feedback, 0, 'Started upgrade ' + (run.bu + (' for ' + (run.aq + '.'))))),
 								a: m.a + 1,
-								an: $author$project$Main$initialUpgradeForm
+								aG: $author$project$Main$initialUpgradeForm
 							}),
 						$author$project$Main$fetchUpgrades($author$project$Main$GotUpgrades));
 				} else {
@@ -10230,7 +11096,7 @@ var $author$project$Main$update = F2(
 							}),
 						$elm$core$Platform$Cmd$none);
 				}
-			case 97:
+			case 126:
 				var runId = msg.a;
 				return _Utils_Tuple2(
 					_Utils_update(
@@ -10241,7 +11107,7 @@ var $author$project$Main$update = F2(
 							a: model.a + 1
 						}),
 					$author$project$Main$submitAbortUpgrade(runId));
-			case 98:
+			case 127:
 				var runId = msg.a;
 				var result = msg.b;
 				var m = $author$project$Main$decInFlight(model);
@@ -10271,25 +11137,25 @@ var $author$project$Main$update = F2(
 							}),
 						$elm$core$Platform$Cmd$none);
 				}
-			case 99:
+			case 128:
 				return _Utils_Tuple2(
 					_Utils_update(
 						model,
 						{
-							l: function () {
-								var _v36 = model.l;
-								if (_v36.$ === 2) {
-									var a = _v36.a;
+							s: function () {
+								var _v46 = model.s;
+								if (_v46.$ === 2) {
+									var a = _v46.a;
 									return $author$project$Main$Loaded(a);
 								} else {
 									return $author$project$Main$Loading;
 								}
 							}(),
 							a: model.a + 2,
-							B: function () {
-								var _v37 = model.B;
-								if (_v37.$ === 2) {
-									var t = _v37.a;
+							J: function () {
+								var _v47 = model.J;
+								if (_v47.$ === 2) {
+									var t = _v47.a;
 									return $author$project$Main$Loaded(t);
 								} else {
 									return $author$project$Main$Loading;
@@ -10299,17 +11165,17 @@ var $author$project$Main$update = F2(
 					$elm$core$Platform$Cmd$batch(
 						_List_fromArray(
 							[
-								$author$project$Main$fetchAlerts(model.A),
+								$author$project$Main$fetchAlerts(model.I),
 								$author$project$Main$fetchTelemetry(false)
 							])));
-			case 100:
-				var nextShow = !model.A;
+			case 129:
+				var nextShow = !model.I;
 				return _Utils_Tuple2(
 					_Utils_update(
 						model,
-						{a: model.a + 1, A: nextShow}),
+						{a: model.a + 1, I: nextShow}),
 					$author$project$Main$fetchAlerts(nextShow));
-			case 101:
+			case 130:
 				var alertId = msg.a;
 				return _Utils_Tuple2(
 					_Utils_update(
@@ -10319,7 +11185,7 @@ var $author$project$Main$update = F2(
 						$author$project$Main$submitAckAlert,
 						$elm$core$Maybe$Just(alertId),
 						false));
-			case 102:
+			case 131:
 				return _Utils_Tuple2(
 					_Utils_update(
 						model,
@@ -10329,7 +11195,7 @@ var $author$project$Main$update = F2(
 							a: model.a + 1
 						}),
 					A2($author$project$Main$submitAckAlert, $elm$core$Maybe$Nothing, true));
-			case 103:
+			case 132:
 				var result = msg.a;
 				var m = $author$project$Main$decInFlight(model);
 				if (!result.$) {
@@ -10345,7 +11211,7 @@ var $author$project$Main$update = F2(
 										'Acknowledged ' + ($elm$core$String$fromInt(count) + (' alert' + ($author$project$Main$plural(count) + '.'))))),
 								a: m.a + 1
 							}),
-						$author$project$Main$fetchAlerts(m.A));
+						$author$project$Main$fetchAlerts(m.I));
 				} else {
 					var err = result.a;
 					return _Utils_Tuple2(
@@ -10360,7 +11226,7 @@ var $author$project$Main$update = F2(
 							}),
 						$elm$core$Platform$Cmd$none);
 				}
-			case 104:
+			case 133:
 				return _Utils_Tuple2(
 					_Utils_update(
 						model,
@@ -10373,17 +11239,17 @@ var $author$project$Main$update = F2(
 						_List_fromArray(
 							[
 								$author$project$Main$fetchTelemetry(true),
-								$author$project$Main$fetchAlerts(model.A)
+								$author$project$Main$fetchAlerts(model.I)
 							])));
-			case 105:
+			case 134:
 				return _Utils_Tuple2(
 					_Utils_update(
 						model,
 						{
-							m: function () {
-								var _v39 = model.m;
-								if (_v39.$ === 2) {
-									var c = _v39.a;
+							t: function () {
+								var _v49 = model.t;
+								if (_v49.$ === 2) {
+									var c = _v49.a;
 									return $author$project$Main$Loaded(c);
 								} else {
 									return $author$project$Main$Loading;
@@ -10392,7 +11258,7 @@ var $author$project$Main$update = F2(
 							a: model.a + 1
 						}),
 					$author$project$Main$fetchCluster);
-			case 106:
+			case 135:
 				return _Utils_Tuple2(
 					_Utils_update(
 						model,
@@ -10402,7 +11268,7 @@ var $author$project$Main$update = F2(
 							a: model.a + 1
 						}),
 					$author$project$Main$submitStepDown);
-			case 107:
+			case 136:
 				var result = msg.a;
 				var m = $author$project$Main$decInFlight(model);
 				if (!result.$) {
@@ -10429,49 +11295,49 @@ var $author$project$Main$update = F2(
 							}),
 						$elm$core$Platform$Cmd$none);
 				}
-			case 108:
+			case 137:
 				var nodeId = msg.a;
 				var maybeHeadId = msg.b;
 				return _Utils_Tuple2(
 					_Utils_update(
 						model,
 						{
-							J: $elm$core$Maybe$Just(
+							C: $elm$core$Maybe$Just(
 								{
-									as: A2($elm$core$Maybe$withDefault, '', maybeHeadId),
-									z: nodeId
+									aL: A2($elm$core$Maybe$withDefault, '', maybeHeadId),
+									G: nodeId
 								})
 						}),
 					$elm$core$Platform$Cmd$none);
-			case 109:
+			case 138:
 				var v = msg.a;
 				return _Utils_Tuple2(
 					_Utils_update(
 						model,
 						{
-							J: A2(
+							C: A2(
 								$elm$core$Maybe$map,
 								function (c) {
 									return _Utils_update(
 										c,
-										{as: v});
+										{aL: v});
 								},
-								model.J)
+								model.C)
 						}),
 					$elm$core$Platform$Cmd$none);
-			case 110:
+			case 139:
 				return _Utils_Tuple2(
 					_Utils_update(
 						model,
-						{J: $elm$core$Maybe$Nothing}),
+						{C: $elm$core$Maybe$Nothing}),
 					$elm$core$Platform$Cmd$none);
-			case 111:
-				var _v41 = model.J;
-				if (_v41.$ === 1) {
+			case 140:
+				var _v51 = model.C;
+				if (_v51.$ === 1) {
 					return _Utils_Tuple2(model, $elm$core$Platform$Cmd$none);
 				} else {
-					var conf = _v41.a;
-					var hid = $elm$core$String$trim(conf.as);
+					var conf = _v51.a;
+					var hid = $elm$core$String$trim(conf.aL);
 					return $elm$core$String$isEmpty(hid) ? _Utils_Tuple2(
 						_Utils_update(
 							model,
@@ -10483,17 +11349,17 @@ var $author$project$Main$update = F2(
 						_Utils_update(
 							model,
 							{
-								J: $elm$core$Maybe$Nothing,
+								C: $elm$core$Maybe$Nothing,
 								b: $elm$core$Maybe$Just(
 									A2(
 										$author$project$Main$Feedback,
 										2,
-										'Removing cluster member ' + ($elm$core$String$fromInt(conf.z) + '…'))),
+										'Removing cluster member ' + ($elm$core$String$fromInt(conf.G) + '…'))),
 								a: model.a + 1
 							}),
-						A2($author$project$Main$submitRemoveMember, conf.z, hid));
+						A2($author$project$Main$submitRemoveMember, conf.G, hid));
 				}
-			case 112:
+			case 141:
 				var nodeId = msg.a;
 				var result = msg.b;
 				var m = $author$project$Main$decInFlight(model);
@@ -10503,7 +11369,7 @@ var $author$project$Main$update = F2(
 						_Utils_update(
 							m,
 							{
-								m: $author$project$Main$Loaded(st),
+								t: $author$project$Main$Loaded(st),
 								b: $elm$core$Maybe$Just(
 									A2(
 										$author$project$Main$Feedback,
@@ -10525,7 +11391,7 @@ var $author$project$Main$update = F2(
 							}),
 						$elm$core$Platform$Cmd$none);
 				}
-			case 113:
+			case 142:
 				var v = msg.a;
 				return _Utils_Tuple2(
 					A2(
@@ -10533,11 +11399,11 @@ var $author$project$Main$update = F2(
 						function (f) {
 							return _Utils_update(
 								f,
-								{z: v});
+								{G: v});
 						},
 						model),
 					$elm$core$Platform$Cmd$none);
-			case 114:
+			case 143:
 				var v = msg.a;
 				return _Utils_Tuple2(
 					A2(
@@ -10545,11 +11411,11 @@ var $author$project$Main$update = F2(
 						function (f) {
 							return _Utils_update(
 								f,
-								{ax: v});
+								{aR: v});
 						},
 						model),
 					$elm$core$Platform$Cmd$none);
-			case 115:
+			case 144:
 				var v = msg.a;
 				return _Utils_Tuple2(
 					A2(
@@ -10557,11 +11423,11 @@ var $author$project$Main$update = F2(
 						function (f) {
 							return _Utils_update(
 								f,
-								{av: v});
+								{aO: v});
 						},
 						model),
 					$elm$core$Platform$Cmd$none);
-			case 116:
+			case 145:
 				var v = msg.a;
 				return _Utils_Tuple2(
 					A2(
@@ -10569,11 +11435,11 @@ var $author$project$Main$update = F2(
 						function (f) {
 							return _Utils_update(
 								f,
-								{ay: v});
+								{aS: v});
 						},
 						model),
 					$elm$core$Platform$Cmd$none);
-			case 117:
+			case 146:
 				var v = msg.a;
 				return _Utils_Tuple2(
 					A2(
@@ -10581,14 +11447,14 @@ var $author$project$Main$update = F2(
 						function (f) {
 							return _Utils_update(
 								f,
-								{at: v});
+								{aM: v});
 						},
 						model),
 					$elm$core$Platform$Cmd$none);
-			case 118:
-				var _v43 = $elm$core$String$toInt(
-					$elm$core$String$trim(model.ad.z));
-				if (_v43.$ === 1) {
+			case 147:
+				var _v53 = $elm$core$String$toInt(
+					$elm$core$String$trim(model.at.G));
+				if (_v53.$ === 1) {
 					return _Utils_Tuple2(
 						_Utils_update(
 							model,
@@ -10598,7 +11464,7 @@ var $author$project$Main$update = F2(
 							}),
 						$elm$core$Platform$Cmd$none);
 				} else {
-					var nid = _v43.a;
+					var nid = _v53.a;
 					return (nid <= 0) ? _Utils_Tuple2(
 						_Utils_update(
 							model,
@@ -10617,9 +11483,9 @@ var $author$project$Main$update = F2(
 										'Adding cluster member ' + ($elm$core$String$fromInt(nid) + '…'))),
 								a: model.a + 1
 							}),
-						A2($author$project$Main$submitAddMember, nid, model.ad));
+						A2($author$project$Main$submitAddMember, nid, model.at));
 				}
-			case 119:
+			case 148:
 				var result = msg.a;
 				var m = $author$project$Main$decInFlight(model);
 				if (!result.$) {
@@ -10628,8 +11494,8 @@ var $author$project$Main$update = F2(
 						_Utils_update(
 							m,
 							{
-								ad: $author$project$Main$initialAddMemberForm,
-								m: $author$project$Main$Loaded(st),
+								at: $author$project$Main$initialAddMemberForm,
+								t: $author$project$Main$Loaded(st),
 								b: $elm$core$Maybe$Just(
 									A2($author$project$Main$Feedback, 0, 'Added cluster member.'))
 							}),
@@ -10648,15 +11514,15 @@ var $author$project$Main$update = F2(
 							}),
 						$elm$core$Platform$Cmd$none);
 				}
-			case 120:
+			case 149:
 				var v = msg.a;
 				return _Utils_Tuple2(
 					_Utils_update(
 						model,
-						{aP: v}),
+						{a6: v}),
 					$elm$core$Platform$Cmd$none);
-			case 121:
-				var parsed = $author$project$Main$parseIntList(model.aP);
+			case 150:
+				var parsed = $author$project$Main$parseIntList(model.a6);
 				if (parsed.$ === 1) {
 					var errMsg = parsed.a;
 					return _Utils_Tuple2(
@@ -10695,10 +11561,10 @@ var $author$project$Main$update = F2(
 						_Utils_update(
 							m,
 							{
-								m: $author$project$Main$Loaded(st),
+								t: $author$project$Main$Loaded(st),
 								b: $elm$core$Maybe$Just(
 									A2($author$project$Main$Feedback, 0, 'Updated cluster voters.')),
-								aP: ''
+								a6: ''
 							}),
 						$elm$core$Platform$Cmd$none);
 				} else {
@@ -10728,7 +11594,7 @@ var $elm$html$Html$Attributes$class = $elm$html$Html$Attributes$stringProperty('
 var $elm$html$Html$div = _VirtualDom_node('div');
 var $elm$virtual_dom$VirtualDom$text = _VirtualDom_text;
 var $elm$html$Html$text = $elm$virtual_dom$VirtualDom$text;
-var $author$project$Main$RetryStatus = {$: 3};
+var $author$project$Main$RetryStatus = {$: 5};
 var $elm$html$Html$button = _VirtualDom_node('button');
 var $elm$html$Html$h2 = _VirtualDom_node('h2');
 var $elm$html$Html$main_ = _VirtualDom_node('main');
@@ -10751,7 +11617,7 @@ var $elm$html$Html$Events$onClick = function (msg) {
 };
 var $elm$html$Html$section = _VirtualDom_node('section');
 var $elm$html$Html$Attributes$type_ = $elm$html$Html$Attributes$stringProperty('type');
-var $author$project$Main$RefreshCluster = {$: 105};
+var $author$project$Main$RefreshCluster = {$: 134};
 var $elm$virtual_dom$VirtualDom$attribute = F2(
 	function (key, value) {
 		return A2(
@@ -10809,17 +11675,17 @@ var $author$project$Main$formatIntList = function (xs) {
 };
 var $elm$html$Html$h3 = _VirtualDom_node('h3');
 var $author$project$Main$normalizeClusterRole = function (c) {
-	return ((!c.a1) || (c.bq === 'single')) ? 'standalone' : c.bq;
+	return ((!c.bl) || (c.bL === 'single')) ? 'standalone' : c.bL;
 };
 var $author$project$Main$AskRemoveMember = F2(
 	function (a, b) {
-		return {$: 108, a: a, b: b};
+		return {$: 137, a: a, b: b};
 	});
-var $author$project$Main$CancelRemoveMember = {$: 110};
-var $author$project$Main$ConfirmRemoveMember = {$: 111};
-var $author$project$Main$StepDownLeader = {$: 106};
+var $author$project$Main$CancelRemoveMember = {$: 139};
+var $author$project$Main$ConfirmRemoveMember = {$: 140};
+var $author$project$Main$StepDownLeader = {$: 135};
 var $author$project$Main$UpdateRemoveHeadId = function (a) {
-	return {$: 109, a: a};
+	return {$: 138, a: a};
 };
 var $elm$core$Set$Set_elm_builtin = $elm$core$Basics$identity;
 var $elm$core$Set$empty = $elm$core$Dict$empty;
@@ -10899,18 +11765,18 @@ var $author$project$Main$truncateStr = F2(
 var $elm$html$Html$Attributes$value = $elm$html$Html$Attributes$stringProperty('value');
 var $author$project$Main$viewClusterMembers = F2(
 	function (c, model) {
-		var voterSet = $elm$core$Set$fromList(c.aW);
+		var voterSet = $elm$core$Set$fromList(c.bd);
 		var nodeIdsFromMeta = A2(
 			$elm$core$List$filterMap,
 			$elm$core$String$toInt,
-			$elm$core$Dict$keys(c.bI));
-		var learnerSet = $elm$core$Set$fromList(c.bn);
+			$elm$core$Dict$keys(c.b0));
+		var learnerSet = $elm$core$Set$fromList(c.bJ);
 		var isBusy = model.a > 0;
 		var allIds = $elm$core$Set$toList(
 			$elm$core$Set$fromList(
 				_Utils_ap(
 					nodeIdsFromMeta,
-					_Utils_ap(c.aW, c.bn))));
+					_Utils_ap(c.bd, c.bJ))));
 		return A2(
 			$elm$html$Html$div,
 			_List_Nil,
@@ -11027,15 +11893,15 @@ var $author$project$Main$viewClusterMembers = F2(
 											var meta = A2(
 												$elm$core$Dict$get,
 												$elm$core$String$fromInt(nid),
-												c.bI);
+												c.b0);
 											var knownHeadId = A2(
 												$elm$core$Maybe$andThen,
 												function ($) {
-													return $.as;
+													return $.aL;
 												},
 												meta);
 											var isLeaderNode = _Utils_eq(
-												c.bG,
+												c.b_,
 												$elm$core$Maybe$Just(nid));
 											var roleText = isLeaderNode ? 'leader' : (A2($elm$core$Set$member, nid, voterSet) ? 'voter' : (A2($elm$core$Set$member, nid, learnerSet) ? 'learner' : 'member'));
 											var roleClass = function () {
@@ -11049,10 +11915,10 @@ var $author$project$Main$viewClusterMembers = F2(
 												}
 											}();
 											var confirmingThis = function () {
-												var _v2 = model.J;
+												var _v2 = model.C;
 												if (!_v2.$) {
 													var cr = _v2.a;
-													return _Utils_eq(cr.z, nid) ? $elm$core$Maybe$Just(cr) : $elm$core$Maybe$Nothing;
+													return _Utils_eq(cr.G, nid) ? $elm$core$Maybe$Just(cr) : $elm$core$Maybe$Nothing;
 												} else {
 													return $elm$core$Maybe$Nothing;
 												}
@@ -11107,7 +11973,7 @@ var $author$project$Main$viewClusterMembers = F2(
 																		A2(
 																			$elm$core$Maybe$map,
 																			function ($) {
-																				return $.av;
+																				return $.aO;
 																			},
 																			meta))))
 															])),
@@ -11129,7 +11995,7 @@ var $author$project$Main$viewClusterMembers = F2(
 																		A2(
 																			$elm$core$Maybe$map,
 																			function ($) {
-																				return $.ay;
+																				return $.aS;
 																			},
 																			meta))))
 															])),
@@ -11151,7 +12017,7 @@ var $author$project$Main$viewClusterMembers = F2(
 																		A2(
 																			$elm$core$Maybe$map,
 																			function ($) {
-																				return $.at;
+																				return $.aM;
 																			},
 																			meta))))
 															])),
@@ -11167,7 +12033,7 @@ var $author$project$Main$viewClusterMembers = F2(
 																	A2(
 																		$elm$core$Maybe$map,
 																		function ($) {
-																			return $.bO;
+																			return $.b8;
 																		},
 																		meta)))
 															]),
@@ -11182,7 +12048,7 @@ var $author$project$Main$viewClusterMembers = F2(
 																		A2(
 																			$elm$core$Basics$composeR,
 																			function ($) {
-																				return $.bO;
+																				return $.b8;
 																			},
 																			$author$project$Main$truncateStr(14)),
 																		meta)))
@@ -11197,7 +12063,7 @@ var $author$project$Main$viewClusterMembers = F2(
 															[
 																function () {
 																if (isLeaderNode) {
-																	return (c.bF && (c.a1 && ($elm$core$List$length(c.aW) > 1))) ? A2(
+																	return (c.bX && (c.bl && ($elm$core$List$length(c.bd) > 1))) ? A2(
 																		$elm$html$Html$button,
 																		_List_fromArray(
 																			[
@@ -11232,7 +12098,7 @@ var $author$project$Main$viewClusterMembers = F2(
 																									$elm$html$Html$Attributes$type_('text'),
 																									$elm$html$Html$Attributes$class('compact-input'),
 																									$elm$html$Html$Attributes$placeholder('head_id hex'),
-																									$elm$html$Html$Attributes$value(cr.as),
+																									$elm$html$Html$Attributes$value(cr.aL),
 																									$elm$html$Html$Events$onInput($author$project$Main$UpdateRemoveHeadId)
 																								]),
 																							_List_Nil);
@@ -11300,25 +12166,25 @@ var $author$project$Main$viewClusterMembers = F2(
 						]))
 				]));
 	});
-var $author$project$Main$SubmitAddMember = {$: 118};
-var $author$project$Main$SubmitPromoteVoters = {$: 121};
+var $author$project$Main$SubmitAddMember = {$: 147};
+var $author$project$Main$SubmitPromoteVoters = {$: 150};
 var $author$project$Main$UpdateAddHttpAddr = function (a) {
-	return {$: 117, a: a};
+	return {$: 146, a: a};
 };
 var $author$project$Main$UpdateAddMgmtEndpoint = function (a) {
-	return {$: 115, a: a};
+	return {$: 144, a: a};
 };
 var $author$project$Main$UpdateAddNodeId = function (a) {
-	return {$: 113, a: a};
+	return {$: 142, a: a};
 };
 var $author$project$Main$UpdateAddPubkey = function (a) {
-	return {$: 114, a: a};
+	return {$: 143, a: a};
 };
 var $author$project$Main$UpdateAddRaftAddr = function (a) {
-	return {$: 116, a: a};
+	return {$: 145, a: a};
 };
 var $author$project$Main$UpdatePromoteVoterIds = function (a) {
-	return {$: 120, a: a};
+	return {$: 149, a: a};
 };
 var $elm$html$Html$Attributes$for = $elm$html$Html$Attributes$stringProperty('htmlFor');
 var $elm$html$Html$Attributes$id = $elm$html$Html$Attributes$stringProperty('id');
@@ -11445,7 +12311,7 @@ var $elm$html$Html$p = _VirtualDom_node('p');
 var $elm$html$Html$summary = _VirtualDom_node('summary');
 var $author$project$Main$viewManualClusterControls = function (model) {
 	var isBusy = model.a > 0;
-	var af = model.ad;
+	var af = model.at;
 	return A2(
 		$elm$html$Html$details,
 		_List_fromArray(
@@ -11505,11 +12371,11 @@ var $author$project$Main$viewManualClusterControls = function (model) {
 							]),
 						_List_fromArray(
 							[
-								A9($author$project$Main$detailInputMono, 'cl-node-id', 'Node ID', af.z, 'e.g. 2', $author$project$Main$UpdateAddNodeId, true, $elm$core$Maybe$Nothing, $elm$core$Maybe$Nothing, 'number'),
-								A9($author$project$Main$detailInputMono, 'cl-pubkey', 'Pubkey (hex)', af.ax, 'X25519 public key hex', $author$project$Main$UpdateAddPubkey, true, $elm$core$Maybe$Nothing, $elm$core$Maybe$Nothing, 'text'),
-								A9($author$project$Main$detailInputMono, 'cl-mgmt', 'Mgmt Endpoint', af.av, 'host:port', $author$project$Main$UpdateAddMgmtEndpoint, true, $elm$core$Maybe$Nothing, $elm$core$Maybe$Nothing, 'text'),
-								A9($author$project$Main$detailInputMono, 'cl-raft', 'Raft Addr', af.ay, 'host:port', $author$project$Main$UpdateAddRaftAddr, true, $elm$core$Maybe$Nothing, $elm$core$Maybe$Nothing, 'text'),
-								A9($author$project$Main$detailInputMono, 'cl-http', 'HTTP Addr', af.at, 'http://host:port', $author$project$Main$UpdateAddHttpAddr, true, $elm$core$Maybe$Nothing, $elm$core$Maybe$Nothing, 'text'),
+								A9($author$project$Main$detailInputMono, 'cl-node-id', 'Node ID', af.G, 'e.g. 2', $author$project$Main$UpdateAddNodeId, true, $elm$core$Maybe$Nothing, $elm$core$Maybe$Nothing, 'number'),
+								A9($author$project$Main$detailInputMono, 'cl-pubkey', 'Pubkey (hex)', af.aR, 'X25519 public key hex', $author$project$Main$UpdateAddPubkey, true, $elm$core$Maybe$Nothing, $elm$core$Maybe$Nothing, 'text'),
+								A9($author$project$Main$detailInputMono, 'cl-mgmt', 'Mgmt Endpoint', af.aO, 'host:port', $author$project$Main$UpdateAddMgmtEndpoint, true, $elm$core$Maybe$Nothing, $elm$core$Maybe$Nothing, 'text'),
+								A9($author$project$Main$detailInputMono, 'cl-raft', 'Raft Addr', af.aS, 'host:port', $author$project$Main$UpdateAddRaftAddr, true, $elm$core$Maybe$Nothing, $elm$core$Maybe$Nothing, 'text'),
+								A9($author$project$Main$detailInputMono, 'cl-http', 'HTTP Addr', af.aM, 'http://host:port', $author$project$Main$UpdateAddHttpAddr, true, $elm$core$Maybe$Nothing, $elm$core$Maybe$Nothing, 'text'),
 								A2(
 								$elm$html$Html$div,
 								_List_fromArray(
@@ -11568,7 +12434,7 @@ var $author$project$Main$viewManualClusterControls = function (model) {
 							]),
 						_List_fromArray(
 							[
-								A9($author$project$Main$detailInputMono, 'cl-voters', 'Voter Node IDs', model.aP, 'e.g. 1, 2, 3', $author$project$Main$UpdatePromoteVoterIds, true, $elm$core$Maybe$Nothing, $elm$core$Maybe$Nothing, 'text'),
+								A9($author$project$Main$detailInputMono, 'cl-voters', 'Voter Node IDs', model.a6, 'e.g. 1, 2, 3', $author$project$Main$UpdatePromoteVoterIds, true, $elm$core$Maybe$Nothing, $elm$core$Maybe$Nothing, 'text'),
 								A2(
 								$elm$html$Html$div,
 								_List_fromArray(
@@ -11653,7 +12519,7 @@ var $author$project$Main$viewClusterTab = function (model) {
 									]))
 							])),
 						function () {
-						var _v0 = model.m;
+						var _v0 = model.t;
 						switch (_v0.$) {
 							case 0:
 								return A2(
@@ -11699,7 +12565,7 @@ var $author$project$Main$viewClusterTab = function (model) {
 											A3(
 											$author$project$Main$detailStatic,
 											'Mode',
-											c.a1 ? 'clustered' : 'single-node',
+											c.bl ? 'clustered' : 'single-node',
 											'mono'),
 											A3(
 											$author$project$Main$detailStatic,
@@ -11712,19 +12578,19 @@ var $author$project$Main$viewClusterTab = function (model) {
 											A2(
 												$elm$core$Maybe$withDefault,
 												'—',
-												A2($elm$core$Maybe$map, $elm$core$String$fromInt, c.z)),
+												A2($elm$core$Maybe$map, $elm$core$String$fromInt, c.G)),
 											'mono'),
 											A3(
 											$author$project$Main$detailStatic,
 											'Leader',
 											function () {
-												var _v1 = c.bG;
+												var _v1 = c.b_;
 												if (!_v1.$) {
 													var lid = _v1.a;
 													return _Utils_ap(
 														$elm$core$String$fromInt(lid),
 														function () {
-															var _v2 = c.cE;
+															var _v2 = c.c$;
 															if (!_v2.$) {
 																var addr = _v2.a;
 																return ' (' + (addr + ')');
@@ -11740,7 +12606,7 @@ var $author$project$Main$viewClusterTab = function (model) {
 											A3(
 											$author$project$Main$detailStatic,
 											'Current Term',
-											$elm$core$String$fromInt(c.ch),
+											$elm$core$String$fromInt(c.cG),
 											'mono'),
 											A3(
 											$author$project$Main$detailStatic,
@@ -11748,7 +12614,7 @@ var $author$project$Main$viewClusterTab = function (model) {
 											A2(
 												$elm$core$Maybe$withDefault,
 												'—',
-												A2($elm$core$Maybe$map, $elm$core$String$fromInt, c.cB)),
+												A2($elm$core$Maybe$map, $elm$core$String$fromInt, c.cZ)),
 											'mono'),
 											A2(
 											$elm$html$Html$h3,
@@ -11769,27 +12635,27 @@ var $author$project$Main$viewClusterTab = function (model) {
 											A3(
 											$author$project$Main$detailStatic,
 											'Approved WIREs',
-											$elm$core$String$fromInt(c.aI.b3),
+											$elm$core$String$fromInt(c.a_.cr),
 											'mono'),
 											A3(
 											$author$project$Main$detailStatic,
 											'Target Voters',
-											$elm$core$String$fromInt(c.aI.bX) + (' (max ' + ($elm$core$String$fromInt(c.aI.cG) + '; scales 3 / 5 / 7)')),
+											$elm$core$String$fromInt(c.a_.ci) + (' (max ' + ($elm$core$String$fromInt(c.a_.c1) + '; scales 3 / 5 / 7)')),
 											'mono'),
 											A3(
 											$author$project$Main$detailStatic,
 											'Voters',
-											$author$project$Main$formatIntList(c.aW),
+											$author$project$Main$formatIntList(c.bd),
 											'mono'),
 											A3(
 											$author$project$Main$detailStatic,
 											'Learners',
-											$author$project$Main$formatIntList(c.bn),
+											$author$project$Main$formatIntList(c.bJ),
 											'mono'),
 											A3(
 											$author$project$Main$detailStatic,
 											'Caught-up Learners',
-											$author$project$Main$formatIntList(c.aI.ca),
+											$author$project$Main$formatIntList(c.a_.cz),
 											'mono'),
 											A2($author$project$Main$viewClusterMembers, c, model),
 											$author$project$Main$viewManualClusterControls(model)
@@ -11800,9 +12666,9 @@ var $author$project$Main$viewClusterTab = function (model) {
 			]));
 };
 var $author$project$Main$ApproveWire = function (a) {
-	return {$: 73, a: a};
+	return {$: 102, a: a};
 };
-var $author$project$Main$RefreshFabric = {$: 72};
+var $author$project$Main$RefreshFabric = {$: 101};
 var $elm$core$String$replace = F3(
 	function (before, after, string) {
 		return A2(
@@ -11822,22 +12688,22 @@ var $author$project$Main$shortTimestamp = function (raw) {
 			A3($elm$core$String$replace, 'T', ' ', t)));
 };
 var $author$project$Main$AskRevokeWire = function (a) {
-	return {$: 75, a: a};
+	return {$: 104, a: a};
 };
-var $author$project$Main$CancelArmPort = {$: 82};
-var $author$project$Main$CancelRevokeWire = {$: 76};
+var $author$project$Main$CancelArmPort = {$: 111};
+var $author$project$Main$CancelRevokeWire = {$: 105};
 var $author$project$Main$ConfirmRevokeWire = function (a) {
-	return {$: 77, a: a};
+	return {$: 106, a: a};
 };
 var $author$project$Main$OpenArmPort = function (a) {
-	return {$: 79, a: a};
+	return {$: 108, a: a};
 };
-var $author$project$Main$SubmitArmPort = {$: 83};
+var $author$project$Main$SubmitArmPort = {$: 112};
 var $author$project$Main$UpdateArmPortDuration = function (a) {
-	return {$: 81, a: a};
+	return {$: 110, a: a};
 };
 var $author$project$Main$UpdateArmPortName = function (a) {
-	return {$: 80, a: a};
+	return {$: 109, a: a};
 };
 var $elm$html$Html$Attributes$colspan = function (n) {
 	return A2(
@@ -11848,7 +12714,7 @@ var $elm$html$Html$Attributes$colspan = function (n) {
 var $author$project$Main$viewApprovedWiresSection = F2(
 	function (fab, model) {
 		var verText = function () {
-			var _v3 = fab.dm;
+			var _v3 = fab.dG;
 			if (!_v3.$) {
 				var v = _v3.a;
 				return 'wires v' + $elm$core$String$fromInt(v);
@@ -11895,7 +12761,7 @@ var $author$project$Main$viewApprovedWiresSection = F2(
 									$elm$html$Html$text(verText)
 								]))
 						])),
-					$elm$core$List$isEmpty(fab.bw) ? A2(
+					$elm$core$List$isEmpty(fab.bQ) ? A2(
 					$elm$html$Html$div,
 					_List_fromArray(
 						[
@@ -11980,12 +12846,12 @@ var $author$project$Main$viewApprovedWiresSection = F2(
 									A2(
 										$elm$core$List$concatMap,
 										function (aw) {
-											var live = A2($elm$core$Dict$get, aw.c, fab.ac);
+											var live = A2($elm$core$Dict$get, aw.c, fab.A);
 											var rootBadge = function () {
 												var _v2 = A2(
 													$elm$core$Maybe$andThen,
 													function ($) {
-														return $.cz;
+														return $.bY;
 													},
 													live);
 												if (!_v2.$) {
@@ -12031,7 +12897,7 @@ var $author$project$Main$viewApprovedWiresSection = F2(
 												A2(
 													$elm$core$Maybe$andThen,
 													function ($) {
-														return $.bu;
+														return $.bC;
 													},
 													live));
 											var hopsText = A2(
@@ -12043,7 +12909,7 @@ var $author$project$Main$viewApprovedWiresSection = F2(
 													A2(
 														$elm$core$Maybe$andThen,
 														function ($) {
-															return $.bl;
+															return $.bq;
 														},
 														live)));
 											var costText = A2(
@@ -12055,11 +12921,11 @@ var $author$project$Main$viewApprovedWiresSection = F2(
 													A2(
 														$elm$core$Maybe$andThen,
 														function ($) {
-															return $.bM;
+															return $.b5;
 														},
 														live)));
 											var confirmingRevoke = _Utils_eq(
-												model.ag,
+												model.V,
 												$elm$core$Maybe$Just(aw.c));
 											var mainRow = A2(
 												$elm$html$Html$tr,
@@ -12084,7 +12950,7 @@ var $author$project$Main$viewApprovedWiresSection = F2(
 																_List_fromArray(
 																	[
 																		$elm$html$Html$text(
-																		'by ' + (aw.b2 + (' · ' + $author$project$Main$shortTimestamp(aw.b1))))
+																		'by ' + (aw.cq + (' · ' + $author$project$Main$shortTimestamp(aw.cp))))
 																	]))
 															])),
 														A2(
@@ -12214,7 +13080,7 @@ var $author$project$Main$viewApprovedWiresSection = F2(
 															]))
 													]));
 											var armingThis = function () {
-												var _v1 = model.u;
+												var _v1 = model.B;
 												if (!_v1.$) {
 													var af = _v1.a;
 													return _Utils_eq(af.c, aw.c) ? $elm$core$Maybe$Just(af) : $elm$core$Maybe$Nothing;
@@ -12272,7 +13138,7 @@ var $author$project$Main$viewApprovedWiresSection = F2(
 																						$elm$html$Html$Attributes$type_('text'),
 																						$elm$html$Html$Attributes$class('compact-input'),
 																						$elm$html$Html$Attributes$placeholder('e.g. lan2'),
-																						$elm$html$Html$Attributes$value(af.aO),
+																						$elm$html$Html$Attributes$value(af.aC),
 																						$elm$html$Html$Events$onInput($author$project$Main$UpdateArmPortName),
 																						$elm$html$Html$Attributes$required(true)
 																					]),
@@ -12284,7 +13150,7 @@ var $author$project$Main$viewApprovedWiresSection = F2(
 																						$elm$html$Html$Attributes$type_('number'),
 																						$elm$html$Html$Attributes$class('compact-input narrow'),
 																						$elm$html$Html$Attributes$placeholder('60'),
-																						$elm$html$Html$Attributes$value(af.a4),
+																						$elm$html$Html$Attributes$value(af.bn),
 																						$elm$html$Html$Events$onInput($author$project$Main$UpdateArmPortDuration)
 																					]),
 																				_List_Nil),
@@ -12328,13 +13194,13 @@ var $author$project$Main$viewApprovedWiresSection = F2(
 													]);
 											}
 										},
-										fab.bw))
+										fab.bQ))
 								]))
 						]))
 				]));
 	});
 var $author$project$Main$ToggleMeshing = function (a) {
-	return {$: 85, a: a};
+	return {$: 114, a: a};
 };
 var $elm$core$List$takeReverse = F3(
 	function (n, list, kept) {
@@ -12549,7 +13415,7 @@ var $author$project$Main$viewBackhaulSection = function (model) {
 							]))
 					])),
 				function () {
-				var _v0 = model.S;
+				var _v0 = model.ag;
 				switch (_v0.$) {
 					case 0:
 						return A2(
@@ -12587,7 +13453,7 @@ var $author$project$Main$viewBackhaulSection = function (model) {
 								]));
 					default:
 						var bh = _v0.a;
-						var wireEntries = $elm$core$Dict$toList(bh.ac);
+						var wireEntries = $elm$core$Dict$toList(bh.A);
 						return A2(
 							$elm$html$Html$div,
 							_List_Nil,
@@ -12621,9 +13487,9 @@ var $author$project$Main$viewBackhaulSection = function (model) {
 												[
 													A4(
 													$author$project$Main$viewToggle,
-													bh.bo,
-													bh.bo ? 'Enabled site-wide' : 'Disabled site-wide',
-													$author$project$Main$ToggleMeshing(!bh.bo),
+													bh.bK,
+													bh.bK ? 'Enabled site-wide' : 'Disabled site-wide',
+													$author$project$Main$ToggleMeshing(!bh.bK),
 													isBusy)
 												]))
 										])),
@@ -12650,12 +13516,12 @@ var $author$project$Main$viewBackhaulSection = function (model) {
 											_List_fromArray(
 												[
 													$elm$html$Html$Attributes$class('detail-val mono muted'),
-													$elm$html$Html$Attributes$title(bh.bA)
+													$elm$html$Html$Attributes$title(bh.bT)
 												]),
 											_List_fromArray(
 												[
 													$elm$html$Html$text(
-													A2($author$project$Main$truncateStr, 32, bh.bA))
+													A2($author$project$Main$truncateStr, 32, bh.bT))
 												]))
 										])),
 									A2(
@@ -12778,7 +13644,7 @@ var $author$project$Main$viewBackhaulSection = function (model) {
 																		_List_fromArray(
 																			[
 																				$elm$html$Html$text(
-																				A2($elm$core$Maybe$withDefault, '—', info.cO))
+																				A2($elm$core$Maybe$withDefault, '—', info.c8))
 																			])),
 																		A2(
 																		$elm$html$Html$td,
@@ -12797,7 +13663,7 @@ var $author$project$Main$viewBackhaulSection = function (model) {
 																						function (r) {
 																							return $elm$core$String$fromInt(r) + ' Mbps';
 																						},
-																						info.cR)))
+																						info.db)))
 																			])),
 																		A2(
 																		$elm$html$Html$td,
@@ -12809,7 +13675,7 @@ var $author$project$Main$viewBackhaulSection = function (model) {
 																			[
 																				$elm$html$Html$text(
 																				function () {
-																					var _v2 = _Utils_Tuple2(info.aJ, info.bk);
+																					var _v2 = _Utils_Tuple2(info.a$, info.bH);
 																					if (!_v2.a.$) {
 																						var ch = _v2.a.a;
 																						return 'ch ' + $elm$core$String$fromInt(ch);
@@ -12836,7 +13702,7 @@ var $author$project$Main$viewBackhaulSection = function (model) {
 																				A2(
 																					$elm$core$Maybe$withDefault,
 																					'—',
-																					A2($elm$core$Maybe$map, $elm$core$String$fromInt, info.cQ)))
+																					A2($elm$core$Maybe$map, $elm$core$String$fromInt, info.da)))
 																			]))
 																	]));
 														},
@@ -12859,7 +13725,7 @@ var $author$project$Main$viewBackhaulSection = function (model) {
 													$elm$html$Html$text('Recent DPP Relay Events')
 												]))
 										])),
-									$elm$core$List$isEmpty(bh.bB) ? A2(
+									$elm$core$List$isEmpty(bh.bU) ? A2(
 									$elm$html$Html$div,
 									_List_fromArray(
 										[
@@ -12958,7 +13824,7 @@ var $author$project$Main$viewBackhaulSection = function (model) {
 																		_List_fromArray(
 																			[
 																				$elm$html$Html$text(
-																				$author$project$Main$shortTimestamp(ev.aH))
+																				$author$project$Main$shortTimestamp(ev.aZ))
 																			])),
 																		A2(
 																		$elm$html$Html$td,
@@ -12978,7 +13844,7 @@ var $author$project$Main$viewBackhaulSection = function (model) {
 																			]),
 																		_List_fromArray(
 																			[
-																				$elm$html$Html$text(ev.a5.cl)
+																				$elm$html$Html$text(ev.bp.cK)
 																			])),
 																		A2(
 																		$elm$html$Html$td,
@@ -12989,7 +13855,7 @@ var $author$project$Main$viewBackhaulSection = function (model) {
 																		_List_fromArray(
 																			[
 																				$elm$html$Html$text(
-																				$elm$core$String$fromInt(ev.a5.bk) + ' MHz')
+																				$elm$core$String$fromInt(ev.bp.bH) + ' MHz')
 																			])),
 																		A2(
 																		$elm$html$Html$td,
@@ -13000,7 +13866,7 @@ var $author$project$Main$viewBackhaulSection = function (model) {
 																		_List_fromArray(
 																			[
 																				$elm$html$Html$text(
-																				$elm$core$String$fromInt(ev.a5.cq))
+																				$elm$core$String$fromInt(ev.bp.cP))
 																			])),
 																		A2(
 																		$elm$html$Html$td,
@@ -13011,11 +13877,11 @@ var $author$project$Main$viewBackhaulSection = function (model) {
 																		_List_fromArray(
 																			[
 																				$elm$html$Html$text(
-																				$author$project$Main$nonEmptyOrDash(ev.a5.b8))
+																				$author$project$Main$nonEmptyOrDash(ev.bp.cx))
 																			]))
 																	]));
 														},
-														A2($elm$core$List$take, 25, bh.bB)))
+														A2($elm$core$List$take, 25, bh.bU)))
 												]))
 										]))
 								]));
@@ -13082,7 +13948,7 @@ var $author$project$Main$viewFabricAlertsSection = function (alerts) {
 												]),
 											_List_fromArray(
 												[
-													$elm$html$Html$text(a.aN)
+													$elm$html$Html$text(a.a4)
 												])),
 											A2(
 											$elm$html$Html$div,
@@ -13104,7 +13970,7 @@ var $author$project$Main$viewFabricAlertsSection = function (alerts) {
 									_List_fromArray(
 										[
 											$elm$html$Html$text(
-											$author$project$Main$shortTimestamp(a.aH))
+											$author$project$Main$shortTimestamp(a.aZ))
 										]))
 								]));
 					},
@@ -13160,7 +14026,7 @@ var $author$project$Main$viewFabricTab = function (model) {
 									]))
 							])),
 						function () {
-						var _v0 = model.p;
+						var _v0 = model.m;
 						switch (_v0.$) {
 							case 0:
 								return A2(
@@ -13198,7 +14064,7 @@ var $author$project$Main$viewFabricTab = function (model) {
 										]));
 							default:
 								var fab = _v0.a;
-								return $elm$core$List$isEmpty(fab.bp) ? A2(
+								return $elm$core$List$isEmpty(fab.a5) ? A2(
 									$elm$html$Html$div,
 									_List_fromArray(
 										[
@@ -13299,7 +14165,7 @@ var $author$project$Main$viewFabricTab = function (model) {
 																				_List_fromArray(
 																					[
 																						$elm$html$Html$text(
-																						$author$project$Main$shortTimestamp(p.cD))
+																						$author$project$Main$shortTimestamp(p.bZ))
 																					]))
 																			])),
 																		A2(
@@ -13307,12 +14173,12 @@ var $author$project$Main$viewFabricTab = function (model) {
 																		_List_fromArray(
 																			[
 																				$elm$html$Html$Attributes$class('mono muted'),
-																				$elm$html$Html$Attributes$title(p.bD)
+																				$elm$html$Html$Attributes$title(p.bo)
 																			]),
 																		_List_fromArray(
 																			[
 																				$elm$html$Html$text(
-																				A2($author$project$Main$truncateStr, 18, p.bD))
+																				A2($author$project$Main$truncateStr, 18, p.bo))
 																			])),
 																		A2(
 																		$elm$html$Html$td,
@@ -13323,7 +14189,7 @@ var $author$project$Main$viewFabricTab = function (model) {
 																		_List_fromArray(
 																			[
 																				$elm$html$Html$text(
-																				$author$project$Main$nonEmptyOrDash(p.cL))
+																				$author$project$Main$nonEmptyOrDash(p.b2))
 																			])),
 																		A2(
 																		$elm$html$Html$td,
@@ -13334,7 +14200,7 @@ var $author$project$Main$viewFabricTab = function (model) {
 																		_List_fromArray(
 																			[
 																				$elm$html$Html$text(
-																				$author$project$Main$nonEmptyOrDash(p.c0))
+																				$author$project$Main$nonEmptyOrDash(p.b9))
 																			])),
 																		A2(
 																		$elm$html$Html$td,
@@ -13361,14 +14227,14 @@ var $author$project$Main$viewFabricTab = function (model) {
 																			]))
 																	]));
 														},
-														fab.bp))
+														fab.a5))
 												]))
 										]));
 						}
 					}()
 					])),
 				function () {
-				var _v1 = model.p;
+				var _v1 = model.m;
 				if (_v1.$ === 2) {
 					var fab = _v1.a;
 					return A2(
@@ -13377,7 +14243,7 @@ var $author$project$Main$viewFabricTab = function (model) {
 						_List_fromArray(
 							[
 								A2($author$project$Main$viewApprovedWiresSection, fab, model),
-								$elm$core$List$isEmpty(fab.l) ? $elm$html$Html$text('') : $author$project$Main$viewFabricAlertsSection(fab.l)
+								$elm$core$List$isEmpty(fab.s) ? $elm$html$Html$text('') : $author$project$Main$viewFabricAlertsSection(fab.s)
 							]));
 				} else {
 					return $elm$html$Html$text('');
@@ -13387,12 +14253,12 @@ var $author$project$Main$viewFabricTab = function (model) {
 			]));
 };
 var $author$project$Main$AckAlert = function (a) {
-	return {$: 101, a: a};
+	return {$: 130, a: a};
 };
-var $author$project$Main$AckAllAlerts = {$: 102};
-var $author$project$Main$CollectTelemetry = {$: 104};
-var $author$project$Main$RefreshHealth = {$: 99};
-var $author$project$Main$ToggleShowAckedAlerts = {$: 100};
+var $author$project$Main$AckAllAlerts = {$: 131};
+var $author$project$Main$CollectTelemetry = {$: 133};
+var $author$project$Main$RefreshHealth = {$: 128};
+var $author$project$Main$ToggleShowAckedAlerts = {$: 129};
 var $elm$html$Html$a = _VirtualDom_node('a');
 var $elm$html$Html$Attributes$href = function (url) {
 	return A2(
@@ -13402,7 +14268,6 @@ var $elm$html$Html$Attributes$href = function (url) {
 };
 var $elm$html$Html$Attributes$rel = _VirtualDom_attribute('rel');
 var $elm$html$Html$Attributes$target = $elm$html$Html$Attributes$stringProperty('target');
-var $elm$core$Basics$ge = _Utils_ge;
 var $elm$core$Basics$modBy = _Basics_modBy;
 var $elm$core$Basics$round = _Basics_round;
 var $author$project$Main$formatMemKb = function (kb) {
@@ -13421,23 +14286,23 @@ var $author$project$Main$viewTelemetryRow = function (s) {
 		$elm$core$Basics$identity,
 		_List_fromArray(
 			[
-				s.bu,
+				s.bC,
 				A2(
 				$elm$core$Maybe$map,
 				function (h) {
 					return $elm$core$String$fromInt(h) + 'h';
 				},
-				s.bl),
+				s.bq),
 				A2(
 				$elm$core$Maybe$map,
 				function (r) {
 					return $elm$core$String$fromInt(r) + ' Mbps';
 				},
-				s.b7)
+				s.cw)
 			]));
 	var uplinkText = $elm$core$List$isEmpty(uplinkParts) ? '—' : A2($elm$core$String$join, ' · ', uplinkParts);
 	var memText = function () {
-		var _v2 = _Utils_Tuple2(s.cH, s.cI);
+		var _v2 = _Utils_Tuple2(s.c2, s.c3);
 		if (!_v2.a.$) {
 			if (!_v2.b.$) {
 				var avail = _v2.a.a;
@@ -13453,7 +14318,7 @@ var $author$project$Main$viewTelemetryRow = function (s) {
 		}
 	}();
 	var driftCell = function () {
-		if (s.ce) {
+		if (s.cD) {
 			return A2(
 				$elm$html$Html$div,
 				_List_Nil,
@@ -13469,7 +14334,7 @@ var $author$project$Main$viewTelemetryRow = function (s) {
 							[
 								$elm$html$Html$text('drifted')
 							])),
-						$elm$core$List$isEmpty(s.bC) ? $elm$html$Html$text('') : A2(
+						$elm$core$List$isEmpty(s.bV) ? $elm$html$Html$text('') : A2(
 						$elm$html$Html$div,
 						_List_fromArray(
 							[
@@ -13478,11 +14343,11 @@ var $author$project$Main$viewTelemetryRow = function (s) {
 						_List_fromArray(
 							[
 								$elm$html$Html$text(
-								A2($elm$core$String$join, ', ', s.bC))
+								A2($elm$core$String$join, ', ', s.bV))
 							]))
 					]));
 		} else {
-			var _v1 = _Utils_Tuple2(s.cf, s.cn);
+			var _v1 = _Utils_Tuple2(s.cE, s.cM);
 			if ((!_v1.a.$) && (!_v1.b.$)) {
 				var actual = _v1.a.a;
 				var expected = _v1.b.a;
@@ -13534,7 +14399,7 @@ var $author$project$Main$viewTelemetryRow = function (s) {
 						_List_fromArray(
 							[
 								$elm$html$Html$text(
-								s.a2 ? 'online' : 'offline')
+								s.aI ? 'online' : 'offline')
 							]))
 					])),
 				A2(
@@ -13555,7 +14420,7 @@ var $author$project$Main$viewTelemetryRow = function (s) {
 					]),
 				_List_fromArray(
 					[
-						(s.bL > 0) ? A2(
+						(s.b4 > 0) ? A2(
 						$elm$html$Html$span,
 						_List_fromArray(
 							[
@@ -13564,7 +14429,7 @@ var $author$project$Main$viewTelemetryRow = function (s) {
 						_List_fromArray(
 							[
 								$elm$html$Html$text(
-								$elm$core$String$fromInt(s.bL))
+								$elm$core$String$fromInt(s.b4))
 							])) : $elm$html$Html$text('0')
 					])),
 				A2(
@@ -13586,7 +14451,7 @@ var $author$project$Main$viewTelemetryRow = function (s) {
 				_List_fromArray(
 					[
 						$elm$html$Html$text(
-						$elm$core$String$fromInt(s.c7))
+						$elm$core$String$fromInt(s.ds))
 					])),
 				A2(
 				$elm$html$Html$td,
@@ -13602,9 +14467,9 @@ var $author$project$Main$viewTelemetryRow = function (s) {
 				_List_fromArray(
 					[
 						$elm$html$Html$text(
-						$elm$core$String$fromInt(s.c5)),
+						$elm$core$String$fromInt(s.dq)),
 						function () {
-						var _v0 = s.cC;
+						var _v0 = s.c_;
 						if (!_v0.$) {
 							var r = _v0.a;
 							return A2(
@@ -13631,14 +14496,14 @@ var $author$project$Main$viewTelemetryRow = function (s) {
 				_List_fromArray(
 					[
 						$elm$html$Html$text(
-						A2($elm$core$Maybe$withDefault, '—', s.co))
+						A2($elm$core$Maybe$withDefault, '—', s.cN))
 					]))
 			]));
 };
 var $author$project$Main$viewHealthTab = function (model) {
 	var isBusy = model.a > 0;
 	var hasUnacked = function () {
-		var _v3 = model.l;
+		var _v3 = model.s;
 		if (_v3.$ === 2) {
 			var items = _v3.a;
 			return A2(
@@ -13647,7 +14512,7 @@ var $author$project$Main$viewHealthTab = function (model) {
 					$elm$core$Basics$composeL,
 					$elm$core$Basics$not,
 					function ($) {
-						return $.aX;
+						return $.be;
 					}),
 				items);
 		} else {
@@ -13694,7 +14559,7 @@ var $author$project$Main$viewHealthTab = function (model) {
 									]),
 								_List_fromArray(
 									[
-										A4($author$project$Main$viewToggle, model.A, 'Show acknowledged', $author$project$Main$ToggleShowAckedAlerts, isBusy),
+										A4($author$project$Main$viewToggle, model.I, 'Show acknowledged', $author$project$Main$ToggleShowAckedAlerts, isBusy),
 										hasUnacked ? A2(
 										$elm$html$Html$button,
 										_List_fromArray(
@@ -13724,7 +14589,7 @@ var $author$project$Main$viewHealthTab = function (model) {
 									]))
 							])),
 						function () {
-						var _v0 = model.l;
+						var _v0 = model.s;
 						switch (_v0.$) {
 							case 0:
 								return A2(
@@ -13771,7 +14636,7 @@ var $author$project$Main$viewHealthTab = function (model) {
 										_List_fromArray(
 											[
 												$elm$html$Html$text(
-												model.A ? 'No alerts recorded.' : 'No active alerts.')
+												model.I ? 'No alerts recorded.' : 'No active alerts.')
 											]));
 								} else {
 									var items = _v0.a;
@@ -13852,7 +14717,7 @@ var $author$project$Main$viewHealthTab = function (model) {
 															$elm$core$List$map,
 															function (a) {
 																var sevClass = function () {
-																	var _v1 = $elm$core$String$toLower(a.bQ);
+																	var _v1 = $elm$core$String$toLower(a.cb);
 																	switch (_v1) {
 																		case 'critical':
 																			return 'pill pill-err';
@@ -13882,7 +14747,7 @@ var $author$project$Main$viewHealthTab = function (model) {
 																						]),
 																					_List_fromArray(
 																						[
-																							$elm$html$Html$text(a.bQ)
+																							$elm$html$Html$text(a.cb)
 																						]))
 																				])),
 																			A2(
@@ -13903,14 +14768,14 @@ var $author$project$Main$viewHealthTab = function (model) {
 																				]),
 																			_List_fromArray(
 																				[
-																					$elm$html$Html$text(a.bm)
+																					$elm$html$Html$text(a.bI)
 																				])),
 																			A2(
 																			$elm$html$Html$td,
 																			_List_Nil,
 																			_List_fromArray(
 																				[
-																					$elm$html$Html$text(a.aN)
+																					$elm$html$Html$text(a.a4)
 																				])),
 																			A2(
 																			$elm$html$Html$td,
@@ -13921,7 +14786,7 @@ var $author$project$Main$viewHealthTab = function (model) {
 																			_List_fromArray(
 																				[
 																					$elm$html$Html$text(
-																					$author$project$Main$shortTimestamp(a.aH))
+																					$author$project$Main$shortTimestamp(a.aZ))
 																				])),
 																			A2(
 																			$elm$html$Html$td,
@@ -13931,7 +14796,7 @@ var $author$project$Main$viewHealthTab = function (model) {
 																				]),
 																			_List_fromArray(
 																				[
-																					a.aX ? A2(
+																					a.be ? A2(
 																					$elm$html$Html$span,
 																					_List_fromArray(
 																						[
@@ -13948,7 +14813,7 @@ var $author$project$Main$viewHealthTab = function (model) {
 																							$elm$html$Html$Attributes$class('text-link'),
 																							$elm$html$Html$Attributes$disabled(isBusy),
 																							$elm$html$Html$Events$onClick(
-																							$author$project$Main$AckAlert(a.cy))
+																							$author$project$Main$AckAlert(a.cX))
 																						]),
 																					_List_fromArray(
 																						[
@@ -14028,7 +14893,7 @@ var $author$project$Main$viewHealthTab = function (model) {
 									]))
 							])),
 						function () {
-						var _v2 = model.B;
+						var _v2 = model.J;
 						switch (_v2.$) {
 							case 0:
 								return A2(
@@ -14066,7 +14931,7 @@ var $author$project$Main$viewHealthTab = function (model) {
 										]));
 							default:
 								var payload = _v2.a;
-								return $elm$core$List$isEmpty(payload.bS) ? A2(
+								return $elm$core$List$isEmpty(payload.cd) ? A2(
 									$elm$html$Html$div,
 									_List_fromArray(
 										[
@@ -14162,7 +15027,7 @@ var $author$project$Main$viewHealthTab = function (model) {
 													A2(
 													$elm$html$Html$tbody,
 													_List_Nil,
-													A2($elm$core$List$map, $author$project$Main$viewTelemetryRow, payload.bS))
+													A2($elm$core$List$map, $author$project$Main$viewTelemetryRow, payload.cd))
 												]))
 										]));
 						}
@@ -14170,23 +15035,223 @@ var $author$project$Main$viewHealthTab = function (model) {
 					]))
 			]));
 };
-var $author$project$Main$SubmitCellular = {$: 70};
-var $author$project$Main$ToggleCellEnabled = {$: 65};
+var $author$project$Main$deviceUplinkSummary = function (maybeLive) {
+	if (maybeLive.$ === 1) {
+		return '—';
+	} else {
+		var live = maybeLive.a;
+		var parts = A2(
+			$elm$core$List$filterMap,
+			$elm$core$Basics$identity,
+			_List_fromArray(
+				[
+					_Utils_eq(
+					live.bY,
+					$elm$core$Maybe$Just(true)) ? $elm$core$Maybe$Just('root') : $elm$core$Maybe$Nothing,
+					live.bC,
+					A2(
+					$elm$core$Maybe$map,
+					function (h) {
+						return $elm$core$String$fromInt(h) + (' hop' + $author$project$Main$plural(h));
+					},
+					live.bq)
+				]));
+		return $elm$core$List$isEmpty(parts) ? '—' : A2($elm$core$String$join, ' · ', parts);
+	}
+};
+var $elm$html$Html$strong = _VirtualDom_node('strong');
+var $elm$virtual_dom$VirtualDom$style = _VirtualDom_style;
+var $elm$html$Html$Attributes$style = $elm$virtual_dom$VirtualDom$style;
+var $author$project$Main$wireDisplayName = F2(
+	function (name, wireId) {
+		return $elm$core$String$isEmpty(
+			$elm$core$String$trim(name)) ? wireId : name;
+	});
+var $author$project$Main$viewActiveDevicesSection = F2(
+	function (wires, model) {
+		var fabricWires = function () {
+			var _v0 = model.m;
+			if (_v0.$ === 2) {
+				var fab = _v0.a;
+				return fab.A;
+			} else {
+				return $elm$core$Dict$empty;
+			}
+		}();
+		return A2(
+			$elm$html$Html$section,
+			_List_fromArray(
+				[
+					$elm$html$Html$Attributes$class('section'),
+					A2($elm$html$Html$Attributes$attribute, 'aria-label', 'Active devices')
+				]),
+			_List_fromArray(
+				[
+					A2(
+					$elm$html$Html$div,
+					_List_fromArray(
+						[
+							$elm$html$Html$Attributes$class('section-head')
+						]),
+					_List_fromArray(
+						[
+							A2(
+							$elm$html$Html$h2,
+							_List_fromArray(
+								[
+									$elm$html$Html$Attributes$class('section-title')
+								]),
+							_List_fromArray(
+								[
+									$elm$html$Html$text('Active Devices')
+								]))
+						])),
+					$elm$core$List$isEmpty(wires) ? A2(
+					$elm$html$Html$div,
+					_List_fromArray(
+						[
+							$elm$html$Html$Attributes$class('empty-line')
+						]),
+					_List_fromArray(
+						[
+							$elm$html$Html$text('No active devices yet.')
+						])) : A2(
+					$elm$html$Html$div,
+					_List_Nil,
+					A2(
+						$elm$core$List$map,
+						function (w) {
+							var metaParts = A2(
+								$elm$core$List$filterMap,
+								$elm$core$Basics$identity,
+								_List_fromArray(
+									[
+										w.bi,
+										A2(
+										$elm$core$Maybe$map,
+										function (p) {
+											return 'WAN: ' + p;
+										},
+										w.ac)
+									]));
+							var live = A2($elm$core$Dict$get, w.c, fabricWires);
+							var uplinkText = $author$project$Main$deviceUplinkSummary(live);
+							return A2(
+								$elm$html$Html$div,
+								_List_fromArray(
+									[
+										$elm$html$Html$Attributes$class('row')
+									]),
+								_List_fromArray(
+									[
+										A2(
+										$elm$html$Html$div,
+										_List_fromArray(
+											[
+												$elm$html$Html$Attributes$class('row-main')
+											]),
+										_List_fromArray(
+											[
+												A2(
+												$elm$html$Html$div,
+												_List_fromArray(
+													[
+														$elm$html$Html$Attributes$class('row-title')
+													]),
+												_List_fromArray(
+													[
+														A2(
+														$elm$html$Html$strong,
+														_List_fromArray(
+															[
+																$elm$html$Html$Attributes$class('mono')
+															]),
+														_List_fromArray(
+															[
+																$elm$html$Html$text(
+																A2($author$project$Main$wireDisplayName, w.d, w.c))
+															])),
+														((!$elm$core$String$isEmpty(w.d)) && (!_Utils_eq(w.d, w.c))) ? A2(
+														$elm$html$Html$span,
+														_List_fromArray(
+															[
+																$elm$html$Html$Attributes$class('row-sub mono'),
+																A2($elm$html$Html$Attributes$style, 'margin-left', '0.5rem')
+															]),
+														_List_fromArray(
+															[
+																$elm$html$Html$text(w.c)
+															])) : $elm$html$Html$text('')
+													])),
+												$elm$core$List$isEmpty(metaParts) ? $elm$html$Html$text('') : A2(
+												$elm$html$Html$div,
+												_List_fromArray(
+													[
+														$elm$html$Html$Attributes$class('row-sub mono')
+													]),
+												_List_fromArray(
+													[
+														$elm$html$Html$text(
+														A2($elm$core$String$join, ' · ', metaParts))
+													]))
+											])),
+										A2(
+										$elm$html$Html$div,
+										_List_fromArray(
+											[
+												$elm$html$Html$Attributes$class('row-meta mono')
+											]),
+										_List_fromArray(
+											[
+												(uplinkText === '—') ? $elm$html$Html$text('') : A2(
+												$elm$html$Html$span,
+												_List_Nil,
+												_List_fromArray(
+													[
+														$elm$html$Html$text(uplinkText)
+													])),
+												w.aI ? A2(
+												$elm$html$Html$span,
+												_List_fromArray(
+													[
+														$elm$html$Html$Attributes$class('pill pill-ok')
+													]),
+												_List_fromArray(
+													[
+														$elm$html$Html$text('online')
+													])) : A2(
+												$elm$html$Html$span,
+												_List_fromArray(
+													[
+														$elm$html$Html$Attributes$class('pill pill-info')
+													]),
+												_List_fromArray(
+													[
+														$elm$html$Html$text('offline')
+													]))
+											]))
+									]));
+						},
+						wires))
+				]));
+	});
+var $author$project$Main$SubmitCellular = {$: 73};
+var $author$project$Main$ToggleCellEnabled = {$: 68};
 var $author$project$Main$UpdateCellApn = function (a) {
-	return {$: 67, a: a};
+	return {$: 70, a: a};
 };
 var $author$project$Main$UpdateCellDevice = function (a) {
-	return {$: 66, a: a};
-};
-var $author$project$Main$UpdateCellMetric = function (a) {
 	return {$: 69, a: a};
 };
+var $author$project$Main$UpdateCellMetric = function (a) {
+	return {$: 72, a: a};
+};
 var $author$project$Main$UpdateCellMtu = function (a) {
-	return {$: 68, a: a};
+	return {$: 71, a: a};
 };
 var $author$project$Main$viewCellularSection = function (model) {
 	var isBusy = model.a > 0;
-	var cf = model.U;
+	var cf = model.ai;
 	return A2(
 		$elm$html$Html$section,
 		_List_fromArray(
@@ -14251,18 +15316,18 @@ var $author$project$Main$viewCellularSection = function (model) {
 									]),
 								_List_fromArray(
 									[
-										A4($author$project$Main$viewToggle, cf.d, 'Enable cellular uplink', $author$project$Main$ToggleCellEnabled, false)
+										A4($author$project$Main$viewToggle, cf.e, 'Enable cellular uplink', $author$project$Main$ToggleCellEnabled, false)
 									]))
 							])),
-						cf.d ? A2(
+						cf.e ? A2(
 						$elm$html$Html$div,
 						_List_Nil,
 						_List_fromArray(
 							[
-								A9($author$project$Main$detailInputMono, 'cell-device', 'Device Path', cf.K, '/sys/devices/...', $author$project$Main$UpdateCellDevice, true, $elm$core$Maybe$Nothing, $elm$core$Maybe$Nothing, 'text'),
-								A9($author$project$Main$detailInputMono, 'cell-apn', 'APN', cf.ae, 'Optional (e.g. internet)', $author$project$Main$UpdateCellApn, false, $elm$core$Maybe$Nothing, $elm$core$Maybe$Nothing, 'text'),
-								A9($author$project$Main$detailInputMono, 'cell-mtu', 'MTU', cf.ai, '1280', $author$project$Main$UpdateCellMtu, false, $elm$core$Maybe$Nothing, $elm$core$Maybe$Nothing, 'number'),
-								A9($author$project$Main$detailInputMono, 'cell-metric', 'Metric', cf.W, '30', $author$project$Main$UpdateCellMetric, false, $elm$core$Maybe$Nothing, $elm$core$Maybe$Nothing, 'number')
+								A9($author$project$Main$detailInputMono, 'cell-device', 'Device Path', cf.W, '/sys/devices/...', $author$project$Main$UpdateCellDevice, true, $elm$core$Maybe$Nothing, $elm$core$Maybe$Nothing, 'text'),
+								A9($author$project$Main$detailInputMono, 'cell-apn', 'APN', cf.au, 'Optional (e.g. internet)', $author$project$Main$UpdateCellApn, false, $elm$core$Maybe$Nothing, $elm$core$Maybe$Nothing, 'text'),
+								A9($author$project$Main$detailInputMono, 'cell-mtu', 'MTU', cf.aA, '1280', $author$project$Main$UpdateCellMtu, false, $elm$core$Maybe$Nothing, $elm$core$Maybe$Nothing, 'number'),
+								A9($author$project$Main$detailInputMono, 'cell-metric', 'Metric', cf.al, '30', $author$project$Main$UpdateCellMetric, false, $elm$core$Maybe$Nothing, $elm$core$Maybe$Nothing, 'number')
 							])) : $elm$html$Html$text(''),
 						A2(
 						$elm$html$Html$div,
@@ -14281,7 +15346,7 @@ var $author$project$Main$viewCellularSection = function (model) {
 								_List_fromArray(
 									[
 										$elm$html$Html$text(
-										cf.d ? 'Sysfs USB/modem path under /sys/devices/.' : '')
+										cf.e ? 'Sysfs USB/modem path under /sys/devices/.' : '')
 									])),
 								A2(
 								$elm$html$Html$button,
@@ -14300,15 +15365,13 @@ var $author$project$Main$viewCellularSection = function (model) {
 			]));
 };
 var $author$project$Main$AskRollback = function (a) {
-	return {$: 36, a: a};
+	return {$: 39, a: a};
 };
-var $author$project$Main$CancelRollback = {$: 37};
+var $author$project$Main$CancelRollback = {$: 40};
 var $author$project$Main$ConfirmRollback = function (a) {
-	return {$: 38, a: a};
+	return {$: 41, a: a};
 };
-var $author$project$Main$RefreshIntentHistory = {$: 35};
-var $elm$virtual_dom$VirtualDom$style = _VirtualDom_style;
-var $elm$html$Html$Attributes$style = $elm$virtual_dom$VirtualDom$style;
+var $author$project$Main$RefreshIntentHistory = {$: 38};
 var $author$project$Main$viewIntentHistorySection = F2(
 	function (currentGen, model) {
 		return A2(
@@ -14353,7 +15416,7 @@ var $author$project$Main$viewIntentHistorySection = F2(
 								]))
 						])),
 					function () {
-					var _v0 = model.V;
+					var _v0 = model.ak;
 					switch (_v0.$) {
 						case 0:
 							return A2(
@@ -14462,10 +15525,10 @@ var $author$project$Main$viewIntentHistorySection = F2(
 												A2(
 													$elm$core$List$map,
 													function (g) {
-														var isCurrent = _Utils_eq(g.n, currentGen);
+														var isCurrent = _Utils_eq(g.q, currentGen);
 														var confirming = _Utils_eq(
-															model.ap,
-															$elm$core$Maybe$Just(g.n));
+															model.aj,
+															$elm$core$Maybe$Just(g.q));
 														return A2(
 															$elm$html$Html$tr,
 															_List_Nil,
@@ -14480,7 +15543,7 @@ var $author$project$Main$viewIntentHistorySection = F2(
 																	_List_fromArray(
 																		[
 																			$elm$html$Html$text(
-																			'gen ' + $elm$core$String$fromInt(g.n)),
+																			'gen ' + $elm$core$String$fromInt(g.q)),
 																			isCurrent ? A2(
 																			$elm$html$Html$span,
 																			_List_fromArray(
@@ -14502,7 +15565,7 @@ var $author$project$Main$viewIntentHistorySection = F2(
 																	_List_fromArray(
 																		[
 																			$elm$html$Html$text(
-																			$author$project$Main$shortTimestamp(g.cg))
+																			$author$project$Main$shortTimestamp(g.cF))
 																		])),
 																	A2(
 																	$elm$html$Html$td,
@@ -14510,8 +15573,8 @@ var $author$project$Main$viewIntentHistorySection = F2(
 																	_List_fromArray(
 																		[
 																			$elm$html$Html$text(
-																			$elm$core$String$isEmpty(g.bJ) ? '—' : g.bJ),
-																			$elm$core$String$isEmpty(g.bx) ? $elm$html$Html$text('') : A2(
+																			$elm$core$String$isEmpty(g.b1) ? '—' : g.b1),
+																			$elm$core$String$isEmpty(g.bR) ? $elm$html$Html$text('') : A2(
 																			$elm$html$Html$div,
 																			_List_fromArray(
 																				[
@@ -14519,7 +15582,7 @@ var $author$project$Main$viewIntentHistorySection = F2(
 																				]),
 																			_List_fromArray(
 																				[
-																					$elm$html$Html$text('by ' + g.bx)
+																					$elm$html$Html$text('by ' + g.bR)
 																				]))
 																		])),
 																	A2(
@@ -14556,7 +15619,7 @@ var $author$project$Main$viewIntentHistorySection = F2(
 																							$elm$html$Html$Attributes$class('danger-btn'),
 																							$elm$html$Html$Attributes$disabled(model.a > 0),
 																							$elm$html$Html$Events$onClick(
-																							$author$project$Main$ConfirmRollback(g.n))
+																							$author$project$Main$ConfirmRollback(g.q))
 																						]),
 																					_List_fromArray(
 																						[
@@ -14582,7 +15645,7 @@ var $author$project$Main$viewIntentHistorySection = F2(
 																					$elm$html$Html$Attributes$class('text-link danger'),
 																					$elm$html$Html$Attributes$disabled(model.a > 0),
 																					$elm$html$Html$Events$onClick(
-																					$author$project$Main$AskRollback(g.n))
+																					$author$project$Main$AskRollback(g.q))
 																				]),
 																			_List_fromArray(
 																				[
@@ -14598,15 +15661,553 @@ var $author$project$Main$viewIntentHistorySection = F2(
 				}()
 				]));
 	});
-var $author$project$Main$RefreshOverview = {$: 34};
+var $author$project$Main$RefreshOverview = {$: 37};
+var $author$project$Main$viewPendingDevicesSection = function (model) {
+	var isBusy = model.a > 0;
+	return A2(
+		$elm$html$Html$section,
+		_List_fromArray(
+			[
+				$elm$html$Html$Attributes$class('section'),
+				A2($elm$html$Html$Attributes$attribute, 'aria-label', 'Pending devices')
+			]),
+		_List_fromArray(
+			[
+				A2(
+				$elm$html$Html$div,
+				_List_fromArray(
+					[
+						$elm$html$Html$Attributes$class('section-head')
+					]),
+				_List_fromArray(
+					[
+						A2(
+						$elm$html$Html$h2,
+						_List_fromArray(
+							[
+								$elm$html$Html$Attributes$class('section-title')
+							]),
+						_List_fromArray(
+							[
+								$elm$html$Html$text('Pending Devices')
+							])),
+						A2(
+						$elm$html$Html$button,
+						_List_fromArray(
+							[
+								$elm$html$Html$Attributes$type_('button'),
+								$elm$html$Html$Attributes$class('text-link'),
+								$elm$html$Html$Events$onClick($author$project$Main$RefreshOverview),
+								$elm$html$Html$Attributes$disabled(isBusy)
+							]),
+						_List_fromArray(
+							[
+								$elm$html$Html$text('Refresh')
+							]))
+					])),
+				function () {
+				var _v0 = model.m;
+				switch (_v0.$) {
+					case 0:
+						return A2(
+							$elm$html$Html$div,
+							_List_fromArray(
+								[
+									$elm$html$Html$Attributes$class('empty-line')
+								]),
+							_List_fromArray(
+								[
+									$elm$html$Html$text('Loading pending devices…')
+								]));
+					case 1:
+						return A2(
+							$elm$html$Html$div,
+							_List_fromArray(
+								[
+									$elm$html$Html$Attributes$class('empty-line')
+								]),
+							_List_fromArray(
+								[
+									$elm$html$Html$text('Loading pending devices…')
+								]));
+					case 3:
+						var err = _v0.a;
+						return A2(
+							$elm$html$Html$div,
+							_List_fromArray(
+								[
+									$elm$html$Html$Attributes$class('empty-line')
+								]),
+							_List_fromArray(
+								[
+									$elm$html$Html$text(err)
+								]));
+					default:
+						var fab = _v0.a;
+						return $elm$core$List$isEmpty(fab.a5) ? A2(
+							$elm$html$Html$div,
+							_List_fromArray(
+								[
+									$elm$html$Html$Attributes$class('empty-line')
+								]),
+							_List_fromArray(
+								[
+									$elm$html$Html$text('No devices waiting for approval.')
+								])) : A2(
+							$elm$html$Html$div,
+							_List_fromArray(
+								[
+									$elm$html$Html$Attributes$class('table-wrap')
+								]),
+							_List_fromArray(
+								[
+									A2(
+									$elm$html$Html$table,
+									_List_fromArray(
+										[
+											$elm$html$Html$Attributes$class('data-table')
+										]),
+									_List_fromArray(
+										[
+											A2(
+											$elm$html$Html$thead,
+											_List_Nil,
+											_List_fromArray(
+												[
+													A2(
+													$elm$html$Html$tr,
+													_List_Nil,
+													_List_fromArray(
+														[
+															A2(
+															$elm$html$Html$th,
+															_List_Nil,
+															_List_fromArray(
+																[
+																	$elm$html$Html$text('WIRE')
+																])),
+															A2(
+															$elm$html$Html$th,
+															_List_Nil,
+															_List_fromArray(
+																[
+																	$elm$html$Html$text('Fingerprint')
+																])),
+															A2(
+															$elm$html$Html$th,
+															_List_Nil,
+															_List_fromArray(
+																[
+																	$elm$html$Html$text('Port')
+																])),
+															A2(
+															$elm$html$Html$th,
+															_List_Nil,
+															_List_fromArray(
+																[
+																	$elm$html$Html$text('Reported By')
+																])),
+															A2(
+															$elm$html$Html$th,
+															_List_Nil,
+															_List_fromArray(
+																[
+																	$elm$html$Html$text('')
+																]))
+														]))
+												])),
+											A2(
+											$elm$html$Html$tbody,
+											_List_Nil,
+											A2(
+												$elm$core$List$map,
+												function (p) {
+													return A2(
+														$elm$html$Html$tr,
+														_List_Nil,
+														_List_fromArray(
+															[
+																A2(
+																$elm$html$Html$td,
+																_List_fromArray(
+																	[
+																		$elm$html$Html$Attributes$class('mono')
+																	]),
+																_List_fromArray(
+																	[
+																		$elm$html$Html$text(p.c),
+																		A2(
+																		$elm$html$Html$div,
+																		_List_fromArray(
+																			[
+																				$elm$html$Html$Attributes$class('cell-note')
+																			]),
+																		_List_fromArray(
+																			[
+																				$elm$html$Html$text(
+																				$author$project$Main$shortTimestamp(p.bZ))
+																			]))
+																	])),
+																A2(
+																$elm$html$Html$td,
+																_List_fromArray(
+																	[
+																		$elm$html$Html$Attributes$class('mono muted'),
+																		$elm$html$Html$Attributes$title(p.bo)
+																	]),
+																_List_fromArray(
+																	[
+																		$elm$html$Html$text(
+																		A2($author$project$Main$truncateStr, 18, p.bo))
+																	])),
+																A2(
+																$elm$html$Html$td,
+																_List_fromArray(
+																	[
+																		$elm$html$Html$Attributes$class('mono')
+																	]),
+																_List_fromArray(
+																	[
+																		$elm$html$Html$text(
+																		$author$project$Main$nonEmptyOrDash(p.b2))
+																	])),
+																A2(
+																$elm$html$Html$td,
+																_List_fromArray(
+																	[
+																		$elm$html$Html$Attributes$class('mono muted')
+																	]),
+																_List_fromArray(
+																	[
+																		$elm$html$Html$text(
+																		$author$project$Main$nonEmptyOrDash(p.b9))
+																	])),
+																A2(
+																$elm$html$Html$td,
+																_List_fromArray(
+																	[
+																		$elm$html$Html$Attributes$class('actions-cell')
+																	]),
+																_List_fromArray(
+																	[
+																		A2(
+																		$elm$html$Html$button,
+																		_List_fromArray(
+																			[
+																				$elm$html$Html$Attributes$type_('button'),
+																				$elm$html$Html$Attributes$class('action-btn'),
+																				$elm$html$Html$Attributes$disabled(isBusy),
+																				$elm$html$Html$Events$onClick(
+																				$author$project$Main$ApproveWire(p.c))
+																			]),
+																		_List_fromArray(
+																			[
+																				$elm$html$Html$text('Approve')
+																			]))
+																	]))
+															]));
+												},
+												fab.a5))
+										]))
+								]));
+				}
+			}()
+			]));
+};
 var $author$project$Main$SelectWire = function (a) {
-	return {$: 4, a: a};
+	return {$: 6, a: a};
 };
 var $elm$html$Html$option = _VirtualDom_node('option');
 var $elm$html$Html$select = _VirtualDom_node('select');
 var $elm$html$Html$Attributes$selected = $elm$html$Html$Attributes$boolProperty('selected');
-var $elm$html$Html$strong = _VirtualDom_node('strong');
-var $author$project$Main$viewStatusSection = F6(
+var $author$project$Main$ClusterTab = 6;
+var $author$project$Main$FabricTab = 2;
+var $author$project$Main$SelectTab = function (a) {
+	return {$: 2, a: a};
+};
+var $author$project$Main$WifiTab = 1;
+var $author$project$Main$pendingWireCount = function (state) {
+	if (state.$ === 2) {
+		var fab = state.a;
+		return $elm$core$List$length(fab.a5);
+	} else {
+		return 0;
+	}
+};
+var $author$project$Main$viewSummaryStrip = F2(
+	function (snap, model) {
+		var wires = $author$project$Main$allWires(snap);
+		var wifiCountText = function () {
+			var _v2 = model.i;
+			switch (_v2.$) {
+				case 2:
+					var ns = _v2.a;
+					return $elm$core$String$fromInt(
+						$elm$core$List$length(ns.i));
+				case 3:
+					return '—';
+				default:
+					return '…';
+			}
+		}();
+		var wifiCell = A2(
+			$elm$html$Html$button,
+			_List_fromArray(
+				[
+					$elm$html$Html$Attributes$type_('button'),
+					$elm$html$Html$Attributes$class('summary-cell'),
+					$elm$html$Html$Events$onClick(
+					$author$project$Main$SelectTab(1))
+				]),
+			_List_fromArray(
+				[
+					A2(
+					$elm$html$Html$span,
+					_List_fromArray(
+						[
+							$elm$html$Html$Attributes$class('summary-label')
+						]),
+					_List_fromArray(
+						[
+							$elm$html$Html$text('Wi-Fi Networks')
+						])),
+					A2(
+					$elm$html$Html$span,
+					_List_fromArray(
+						[
+							$elm$html$Html$Attributes$class('summary-value')
+						]),
+					_List_fromArray(
+						[
+							$elm$html$Html$text(wifiCountText)
+						])),
+					A2(
+					$elm$html$Html$span,
+					_List_fromArray(
+						[
+							$elm$html$Html$Attributes$class('summary-sub')
+						]),
+					_List_fromArray(
+						[
+							$elm$html$Html$text('configured')
+						]))
+				]));
+		var pendingCount = $author$project$Main$pendingWireCount(model.m);
+		var pendingCell = A2(
+			$elm$html$Html$button,
+			_List_fromArray(
+				[
+					$elm$html$Html$Attributes$type_('button'),
+					$elm$html$Html$Attributes$class('summary-cell'),
+					$elm$html$Html$Events$onClick(
+					$author$project$Main$SelectTab(
+						model.k ? 2 : 0))
+				]),
+			_List_fromArray(
+				[
+					A2(
+					$elm$html$Html$span,
+					_List_fromArray(
+						[
+							$elm$html$Html$Attributes$class('summary-label')
+						]),
+					_List_fromArray(
+						[
+							$elm$html$Html$text('Pending Devices')
+						])),
+					A2(
+					$elm$html$Html$span,
+					_List_fromArray(
+						[
+							$elm$html$Html$Attributes$class(
+							(pendingCount > 0) ? 'summary-value warn' : 'summary-value')
+						]),
+					_List_fromArray(
+						[
+							$elm$html$Html$text(
+							$elm$core$String$fromInt(pendingCount))
+						])),
+					A2(
+					$elm$html$Html$span,
+					_List_fromArray(
+						[
+							$elm$html$Html$Attributes$class('summary-sub')
+						]),
+					_List_fromArray(
+						[
+							$elm$html$Html$text('awaiting approval')
+						]))
+				]));
+		var connCount = $elm$core$List$length(snap.a0);
+		var alertsCell = A2(
+			$elm$html$Html$button,
+			_List_fromArray(
+				[
+					$elm$html$Html$Attributes$type_('button'),
+					$elm$html$Html$Attributes$class('summary-cell'),
+					$elm$html$Html$Events$onClick(
+					$author$project$Main$SelectTab(5))
+				]),
+			_List_fromArray(
+				[
+					A2(
+					$elm$html$Html$span,
+					_List_fromArray(
+						[
+							$elm$html$Html$Attributes$class('summary-label')
+						]),
+					_List_fromArray(
+						[
+							$elm$html$Html$text('Alerts')
+						])),
+					A2(
+					$elm$html$Html$span,
+					_List_fromArray(
+						[
+							$elm$html$Html$Attributes$class(
+							(model.M > 0) ? 'summary-value err' : 'summary-value ok')
+						]),
+					_List_fromArray(
+						[
+							$elm$html$Html$text(
+							$elm$core$String$fromInt(model.M))
+						])),
+					A2(
+					$elm$html$Html$span,
+					_List_fromArray(
+						[
+							$elm$html$Html$Attributes$class('summary-sub')
+						]),
+					_List_fromArray(
+						[
+							$elm$html$Html$text('active')
+						]))
+				]));
+		var activeCell = A2(
+			$elm$html$Html$button,
+			_List_fromArray(
+				[
+					$elm$html$Html$Attributes$type_('button'),
+					$elm$html$Html$Attributes$class('summary-cell'),
+					$elm$html$Html$Events$onClick(
+					$author$project$Main$SelectTab(
+						model.k ? 2 : 0))
+				]),
+			_List_fromArray(
+				[
+					A2(
+					$elm$html$Html$span,
+					_List_fromArray(
+						[
+							$elm$html$Html$Attributes$class('summary-label')
+						]),
+					_List_fromArray(
+						[
+							$elm$html$Html$text('Active Devices')
+						])),
+					A2(
+					$elm$html$Html$span,
+					_List_fromArray(
+						[
+							$elm$html$Html$Attributes$class('summary-value')
+						]),
+					_List_fromArray(
+						[
+							$elm$html$Html$text(
+							$elm$core$String$fromInt(connCount) + ('/' + $elm$core$String$fromInt(
+								$elm$core$List$length(wires))))
+						])),
+					A2(
+					$elm$html$Html$span,
+					_List_fromArray(
+						[
+							$elm$html$Html$Attributes$class('summary-sub')
+						]),
+					_List_fromArray(
+						[
+							$elm$html$Html$text('online')
+						]))
+				]));
+		var _v0 = function () {
+			var _v1 = model.t;
+			switch (_v1.$) {
+				case 2:
+					var c = _v1.a;
+					return c.bl ? _Utils_Tuple3(
+						$elm$core$String$fromInt(
+							$elm$core$List$length(c.bd)) + ('/' + $elm$core$String$fromInt(c.a_.ci)),
+						c.bL,
+						c.bX ? 'summary-value ok' : 'summary-value accent') : _Utils_Tuple3('standalone', 'single-node', 'summary-value');
+				case 3:
+					return _Utils_Tuple3('—', 'unavailable', 'summary-value');
+				default:
+					return _Utils_Tuple3('…', 'loading', 'summary-value');
+			}
+		}();
+		var votersValue = _v0.a;
+		var votersSub = _v0.b;
+		var votersClass = _v0.c;
+		var votersCell = A2(
+			$elm$html$Html$button,
+			_List_fromArray(
+				[
+					$elm$html$Html$Attributes$type_('button'),
+					$elm$html$Html$Attributes$class('summary-cell'),
+					$elm$html$Html$Events$onClick(
+					$author$project$Main$SelectTab(6))
+				]),
+			_List_fromArray(
+				[
+					A2(
+					$elm$html$Html$span,
+					_List_fromArray(
+						[
+							$elm$html$Html$Attributes$class('summary-label')
+						]),
+					_List_fromArray(
+						[
+							$elm$html$Html$text('Cluster Voters')
+						])),
+					A2(
+					$elm$html$Html$span,
+					_List_fromArray(
+						[
+							$elm$html$Html$Attributes$class(votersClass)
+						]),
+					_List_fromArray(
+						[
+							$elm$html$Html$text(votersValue)
+						])),
+					A2(
+					$elm$html$Html$span,
+					_List_fromArray(
+						[
+							$elm$html$Html$Attributes$class('summary-sub')
+						]),
+					_List_fromArray(
+						[
+							$elm$html$Html$text(votersSub)
+						]))
+				]));
+		return model.k ? A2(
+			$elm$html$Html$div,
+			_List_fromArray(
+				[
+					$elm$html$Html$Attributes$class('summary-strip summary-strip-5'),
+					A2($elm$html$Html$Attributes$attribute, 'aria-label', 'Quick summary')
+				]),
+			_List_fromArray(
+				[activeCell, pendingCell, wifiCell, alertsCell, votersCell])) : A2(
+			$elm$html$Html$div,
+			_List_fromArray(
+				[
+					$elm$html$Html$Attributes$class('summary-strip summary-strip-3'),
+					A2($elm$html$Html$Attributes$attribute, 'aria-label', 'Quick summary')
+				]),
+			_List_fromArray(
+				[activeCell, pendingCell, wifiCell]));
+	});
+var $author$project$Main$viewSiteSummarySection = F6(
 	function (gen, snap, maybeSite, wires, maybeWire, model) {
 		var summaryParts = A2(
 			$elm$core$List$filterMap,
@@ -14621,7 +16222,7 @@ var $author$project$Main$viewStatusSection = F6(
 					A2(
 						$elm$core$Maybe$andThen,
 						function ($) {
-							return $.aE;
+							return $.ac;
 						},
 						maybeWire)),
 					A2(
@@ -14632,7 +16233,7 @@ var $author$project$Main$viewStatusSection = F6(
 					A2(
 						$elm$core$Maybe$andThen,
 						function ($) {
-							return $.au;
+							return $.aN;
 						},
 						maybeSite)),
 					A2(
@@ -14643,7 +16244,7 @@ var $author$project$Main$viewStatusSection = F6(
 					A2(
 						$elm$core$Maybe$andThen,
 						function ($) {
-							return $.ao;
+							return $.aH;
 						},
 						maybeSite))
 				]));
@@ -14651,19 +16252,19 @@ var $author$project$Main$viewStatusSection = F6(
 		var siteDisplay = function () {
 			if (!maybeSite.$) {
 				var s = maybeSite.a;
-				return $elm$core$String$isEmpty(s.y) ? s.ba : (s.y + (' (' + (s.ba + ')')));
+				return $elm$core$String$isEmpty(s.d) ? s.bv : (model.k ? (s.d + (' (' + (s.bv + ')'))) : s.d);
 			} else {
-				return snap.ba;
+				return snap.bv;
 			}
 		}();
-		var showSelector = ($elm$core$List$length(wires) > 1) || ($elm$core$List$length(snap.aK) > 1);
+		var showSelector = ($elm$core$List$length(wires) > 1) || ($elm$core$List$length(snap.a0) > 1);
 		var boardText = A2(
 			$elm$core$Maybe$withDefault,
 			'—',
 			A2(
 				$elm$core$Maybe$andThen,
 				function ($) {
-					return $.by;
+					return $.bi;
 				},
 				maybeWire));
 		return A2(
@@ -14671,7 +16272,7 @@ var $author$project$Main$viewStatusSection = F6(
 			_List_fromArray(
 				[
 					$elm$html$Html$Attributes$class('section'),
-					A2($elm$html$Html$Attributes$attribute, 'aria-label', 'Status')
+					A2($elm$html$Html$Attributes$attribute, 'aria-label', 'Site summary')
 				]),
 			_List_fromArray(
 				[
@@ -14691,7 +16292,7 @@ var $author$project$Main$viewStatusSection = F6(
 								]),
 							_List_fromArray(
 								[
-									$elm$html$Html$text('Status')
+									$elm$html$Html$text('Site Summary')
 								])),
 							A2(
 							$elm$html$Html$div,
@@ -14726,21 +16327,21 @@ var $author$project$Main$viewStatusSection = F6(
 												[
 													$elm$html$Html$Attributes$id('wire-select'),
 													$elm$html$Html$Attributes$class('wire-select mono'),
-													$elm$html$Html$Attributes$value(model.h),
+													$elm$html$Html$Attributes$value(model.o),
 													$elm$html$Html$Events$onInput($author$project$Main$SelectWire)
 												]),
 											A2(
 												$elm$core$List$map,
 												function (w) {
-													var suffix = w.a2 ? '' : ' [offline]';
-													var baseName = $elm$core$String$isEmpty(w.y) ? w.c : (w.y + (' (' + (w.c + ')')));
+													var suffix = w.aI ? '' : ' [offline]';
+													var baseName = $elm$core$String$isEmpty(w.d) ? w.c : (w.d + (' (' + (w.c + ')')));
 													return A2(
 														$elm$html$Html$option,
 														_List_fromArray(
 															[
 																$elm$html$Html$Attributes$value(w.c),
 																$elm$html$Html$Attributes$selected(
-																_Utils_eq(w.c, model.h))
+																_Utils_eq(w.c, model.o))
 															]),
 														_List_fromArray(
 															[
@@ -14771,339 +16372,37 @@ var $author$project$Main$viewStatusSection = F6(
 					'Generation',
 					'gen ' + $elm$core$String$fromInt(gen),
 					'mono'),
-					A3(
-					$author$project$Main$detailStatic,
-					'Board',
-					boardText,
-					(boardText === '—') ? 'mono muted' : 'mono'),
-					A3(
-					$author$project$Main$detailStatic,
-					'Config',
-					summaryText,
-					(summaryText === '—') ? 'mono muted' : 'mono'),
-					$elm$core$List$isEmpty(wires) ? A2(
-					$elm$html$Html$div,
-					_List_fromArray(
-						[
-							$elm$html$Html$Attributes$class('empty-line')
-						]),
-					_List_fromArray(
-						[
-							$elm$html$Html$text('No WIREs enrolled yet.')
-						])) : A2(
+					model.k ? A2(
 					$elm$html$Html$div,
 					_List_Nil,
-					A2(
-						$elm$core$List$map,
-						function (w) {
-							return A2(
-								$elm$html$Html$div,
-								_List_fromArray(
-									[
-										$elm$html$Html$Attributes$class('row')
-									]),
-								_List_fromArray(
-									[
-										A2(
-										$elm$html$Html$div,
-										_List_fromArray(
-											[
-												$elm$html$Html$Attributes$class('row-main')
-											]),
-										_List_fromArray(
-											[
-												A2(
-												$elm$html$Html$div,
-												_List_fromArray(
-													[
-														$elm$html$Html$Attributes$class('row-title mono')
-													]),
-												_List_fromArray(
-													[
-														$elm$html$Html$text(
-														$elm$core$String$isEmpty(w.y) ? w.c : (w.y + (' · ' + w.c)))
-													])),
-												function () {
-												var _v0 = w.by;
-												if (!_v0.$) {
-													var b = _v0.a;
-													return A2(
-														$elm$html$Html$div,
-														_List_fromArray(
-															[
-																$elm$html$Html$Attributes$class('row-sub mono')
-															]),
-														_List_fromArray(
-															[
-																$elm$html$Html$text(b)
-															]));
-												} else {
-													return $elm$html$Html$text('');
-												}
-											}()
-											])),
-										A2(
-										$elm$html$Html$div,
-										_List_fromArray(
-											[
-												$elm$html$Html$Attributes$class('row-meta mono')
-											]),
-										_List_fromArray(
-											[
-												w.a2 ? A2(
-												$elm$html$Html$strong,
-												_List_Nil,
-												_List_fromArray(
-													[
-														$elm$html$Html$text('connected')
-													])) : A2(
-												$elm$html$Html$span,
-												_List_Nil,
-												_List_fromArray(
-													[
-														$elm$html$Html$text('offline')
-													]))
-											]))
-									]));
-						},
-						wires))
+					_List_fromArray(
+						[
+							A3(
+							$author$project$Main$detailStatic,
+							'Board',
+							boardText,
+							(boardText === '—') ? 'mono muted' : 'mono'),
+							A3(
+							$author$project$Main$detailStatic,
+							'Config',
+							summaryText,
+							(summaryText === '—') ? 'mono muted' : 'mono')
+						])) : $elm$html$Html$text(''),
+					A2($author$project$Main$viewSummaryStrip, snap, model)
 				]));
 	});
-var $author$project$Main$ClusterTab = 5;
-var $author$project$Main$FabricTab = 1;
-var $author$project$Main$HealthTab = 4;
-var $author$project$Main$SelectTab = function (a) {
-	return {$: 2, a: a};
-};
-var $author$project$Main$pendingWireCount = function (state) {
-	if (state.$ === 2) {
-		var fab = state.a;
-		return $elm$core$List$length(fab.bp);
-	} else {
-		return 0;
-	}
-};
-var $author$project$Main$viewSummaryStrip = F2(
-	function (snap, model) {
-		var wires = $author$project$Main$allWires(snap);
-		var pendingCount = $author$project$Main$pendingWireCount(model.p);
-		var connCount = $elm$core$List$length(snap.aK);
-		var _v0 = function () {
-			var _v1 = model.m;
-			switch (_v1.$) {
-				case 2:
-					var c = _v1.a;
-					return c.a1 ? _Utils_Tuple3(
-						$elm$core$String$fromInt(
-							$elm$core$List$length(c.aW)) + ('/' + $elm$core$String$fromInt(c.aI.bX)),
-						c.bq,
-						c.bF ? 'summary-value ok' : 'summary-value accent') : _Utils_Tuple3('standalone', 'single-node', 'summary-value');
-				case 3:
-					return _Utils_Tuple3('—', 'unavailable', 'summary-value');
-				default:
-					return _Utils_Tuple3('…', 'loading', 'summary-value');
-			}
-		}();
-		var votersValue = _v0.a;
-		var votersSub = _v0.b;
-		var votersClass = _v0.c;
-		return A2(
-			$elm$html$Html$div,
-			_List_fromArray(
-				[
-					$elm$html$Html$Attributes$class('summary-strip'),
-					A2($elm$html$Html$Attributes$attribute, 'aria-label', 'Quick summary')
-				]),
-			_List_fromArray(
-				[
-					A2(
-					$elm$html$Html$button,
-					_List_fromArray(
-						[
-							$elm$html$Html$Attributes$type_('button'),
-							$elm$html$Html$Attributes$class('summary-cell'),
-							$elm$html$Html$Events$onClick(
-							$author$project$Main$SelectTab(1))
-						]),
-					_List_fromArray(
-						[
-							A2(
-							$elm$html$Html$span,
-							_List_fromArray(
-								[
-									$elm$html$Html$Attributes$class('summary-label')
-								]),
-							_List_fromArray(
-								[
-									$elm$html$Html$text('WIREs')
-								])),
-							A2(
-							$elm$html$Html$span,
-							_List_fromArray(
-								[
-									$elm$html$Html$Attributes$class('summary-value')
-								]),
-							_List_fromArray(
-								[
-									$elm$html$Html$text(
-									$elm$core$String$fromInt(connCount) + ('/' + $elm$core$String$fromInt(
-										$elm$core$List$length(wires))))
-								])),
-							A2(
-							$elm$html$Html$span,
-							_List_fromArray(
-								[
-									$elm$html$Html$Attributes$class('summary-sub')
-								]),
-							_List_fromArray(
-								[
-									$elm$html$Html$text('connected')
-								]))
-						])),
-					A2(
-					$elm$html$Html$button,
-					_List_fromArray(
-						[
-							$elm$html$Html$Attributes$type_('button'),
-							$elm$html$Html$Attributes$class('summary-cell'),
-							$elm$html$Html$Events$onClick(
-							$author$project$Main$SelectTab(4))
-						]),
-					_List_fromArray(
-						[
-							A2(
-							$elm$html$Html$span,
-							_List_fromArray(
-								[
-									$elm$html$Html$Attributes$class('summary-label')
-								]),
-							_List_fromArray(
-								[
-									$elm$html$Html$text('Alerts')
-								])),
-							A2(
-							$elm$html$Html$span,
-							_List_fromArray(
-								[
-									$elm$html$Html$Attributes$class(
-									(model.D > 0) ? 'summary-value err' : 'summary-value ok')
-								]),
-							_List_fromArray(
-								[
-									$elm$html$Html$text(
-									$elm$core$String$fromInt(model.D))
-								])),
-							A2(
-							$elm$html$Html$span,
-							_List_fromArray(
-								[
-									$elm$html$Html$Attributes$class('summary-sub')
-								]),
-							_List_fromArray(
-								[
-									$elm$html$Html$text('active')
-								]))
-						])),
-					A2(
-					$elm$html$Html$button,
-					_List_fromArray(
-						[
-							$elm$html$Html$Attributes$type_('button'),
-							$elm$html$Html$Attributes$class('summary-cell'),
-							$elm$html$Html$Events$onClick(
-							$author$project$Main$SelectTab(1))
-						]),
-					_List_fromArray(
-						[
-							A2(
-							$elm$html$Html$span,
-							_List_fromArray(
-								[
-									$elm$html$Html$Attributes$class('summary-label')
-								]),
-							_List_fromArray(
-								[
-									$elm$html$Html$text('Pending Adoptions')
-								])),
-							A2(
-							$elm$html$Html$span,
-							_List_fromArray(
-								[
-									$elm$html$Html$Attributes$class(
-									(pendingCount > 0) ? 'summary-value warn' : 'summary-value')
-								]),
-							_List_fromArray(
-								[
-									$elm$html$Html$text(
-									$elm$core$String$fromInt(pendingCount))
-								])),
-							A2(
-							$elm$html$Html$span,
-							_List_fromArray(
-								[
-									$elm$html$Html$Attributes$class('summary-sub')
-								]),
-							_List_fromArray(
-								[
-									$elm$html$Html$text('awaiting approval')
-								]))
-						])),
-					A2(
-					$elm$html$Html$button,
-					_List_fromArray(
-						[
-							$elm$html$Html$Attributes$type_('button'),
-							$elm$html$Html$Attributes$class('summary-cell'),
-							$elm$html$Html$Events$onClick(
-							$author$project$Main$SelectTab(5))
-						]),
-					_List_fromArray(
-						[
-							A2(
-							$elm$html$Html$span,
-							_List_fromArray(
-								[
-									$elm$html$Html$Attributes$class('summary-label')
-								]),
-							_List_fromArray(
-								[
-									$elm$html$Html$text('Cluster Voters')
-								])),
-							A2(
-							$elm$html$Html$span,
-							_List_fromArray(
-								[
-									$elm$html$Html$Attributes$class(votersClass)
-								]),
-							_List_fromArray(
-								[
-									$elm$html$Html$text(votersValue)
-								])),
-							A2(
-							$elm$html$Html$span,
-							_List_fromArray(
-								[
-									$elm$html$Html$Attributes$class('summary-sub')
-								]),
-							_List_fromArray(
-								[
-									$elm$html$Html$text(votersSub)
-								]))
-						]))
-				]));
-	});
-var $author$project$Main$RefreshTailscale = {$: 55};
-var $author$project$Main$SubmitTailscale = {$: 63};
-var $author$project$Main$ToggleTsClearKey = {$: 62};
-var $author$project$Main$ToggleTsEnabled = {$: 56};
-var $author$project$Main$ToggleTsExit = {$: 59};
-var $author$project$Main$ToggleTsRoutes = {$: 60};
-var $author$project$Main$ToggleTsSsh = {$: 61};
+var $author$project$Main$RefreshTailscale = {$: 58};
+var $author$project$Main$SubmitTailscale = {$: 66};
+var $author$project$Main$ToggleTsClearKey = {$: 65};
+var $author$project$Main$ToggleTsEnabled = {$: 59};
+var $author$project$Main$ToggleTsExit = {$: 62};
+var $author$project$Main$ToggleTsRoutes = {$: 63};
+var $author$project$Main$ToggleTsSsh = {$: 64};
 var $author$project$Main$UpdateTsAuthKey = function (a) {
-	return {$: 57, a: a};
+	return {$: 60, a: a};
 };
 var $author$project$Main$UpdateTsDomain = function (a) {
-	return {$: 58, a: a};
+	return {$: 61, a: a};
 };
 var $author$project$Main$isSafeHttpUrl = function (raw) {
 	var lower = $elm$core$String$toLower(
@@ -15112,12 +16411,12 @@ var $author$project$Main$isSafeHttpUrl = function (raw) {
 };
 var $author$project$Main$viewTailscaleSection = F2(
 	function (maybeSite, model) {
-		var tf = model.G;
+		var tf = model.S;
 		var isBusy = model.a > 0;
 		var cfg = A2(
 			$elm$core$Maybe$andThen,
 			function ($) {
-				return $.bW;
+				return $.ch;
 			},
 			maybeSite);
 		var hasKey = A2(
@@ -15126,7 +16425,7 @@ var $author$project$Main$viewTailscaleSection = F2(
 			A2(
 				$elm$core$Maybe$map,
 				function ($) {
-					return $.cs;
+					return $.cR;
 				},
 				cfg));
 		var routes = A2(
@@ -15135,42 +16434,42 @@ var $author$project$Main$viewTailscaleSection = F2(
 			A2(
 				$elm$core$Maybe$map,
 				function ($) {
-					return $.b0;
+					return $.co;
 				},
 				cfg));
 		var tsView = function () {
-			var _v1 = _Utils_Tuple2(cfg, model.aa);
+			var _v1 = _Utils_Tuple2(cfg, model.ar);
 			switch (_v1.b.$) {
 				case 0:
 					if (_v1.a.$ === 1) {
 						var _v2 = _v1.a;
 						var _v3 = _v1.b;
-						return {R: $elm$core$Maybe$Nothing, ah: _List_Nil, aB: 'detail-val mono muted', aC: 'Disabled'};
+						return {af: $elm$core$Maybe$Nothing, ay: _List_Nil, aV: 'detail-val mono muted', aW: 'Disabled'};
 					} else {
 						var _v5 = _v1.b;
-						return {R: $elm$core$Maybe$Nothing, ah: _List_Nil, aB: 'detail-val mono muted', aC: 'Checking…'};
+						return {af: $elm$core$Maybe$Nothing, ay: _List_Nil, aV: 'detail-val mono muted', aW: 'Checking…'};
 					}
 				case 1:
 					var _v6 = _v1.b;
-					return {R: $elm$core$Maybe$Nothing, ah: _List_Nil, aB: 'detail-val mono muted', aC: 'Checking…'};
+					return {af: $elm$core$Maybe$Nothing, ay: _List_Nil, aV: 'detail-val mono muted', aW: 'Checking…'};
 				case 3:
 					if (_v1.a.$ === 1) {
 						var _v4 = _v1.a;
-						return {R: $elm$core$Maybe$Nothing, ah: _List_Nil, aB: 'detail-val mono muted', aC: 'Disabled'};
+						return {af: $elm$core$Maybe$Nothing, ay: _List_Nil, aV: 'detail-val mono muted', aW: 'Disabled'};
 					} else {
 						var err = _v1.b.a;
-						return {R: $elm$core$Maybe$Nothing, ah: _List_Nil, aB: 'detail-val mono err', aC: err};
+						return {af: $elm$core$Maybe$Nothing, ay: _List_Nil, aV: 'detail-val mono err', aW: err};
 					}
 				default:
 					var live = _v1.b.a;
-					var loginLink = (live.bh === 'NeedsLogin') ? A2(
+					var loginLink = (live.bE === 'NeedsLogin') ? A2(
 						$elm$core$Maybe$andThen,
 						function (u) {
 							return $author$project$Main$isSafeHttpUrl(u) ? $elm$core$Maybe$Just(u) : $elm$core$Maybe$Nothing;
 						},
-						live.R) : $elm$core$Maybe$Nothing;
+						live.af) : $elm$core$Maybe$Nothing;
 					var hostPart = function () {
-						var _v7 = live.cw;
+						var _v7 = live.cV;
 						if (!_v7.$) {
 							var h = _v7.a;
 							return ' · ' + h;
@@ -15178,12 +16477,12 @@ var $author$project$Main$viewTailscaleSection = F2(
 							return '';
 						}
 					}();
-					var cls = (live.bh === 'Running') ? 'detail-val mono' : 'detail-val mono muted';
+					var cls = (live.bE === 'Running') ? 'detail-val mono' : 'detail-val mono muted';
 					return {
-						R: loginLink,
-						ah: live.de,
-						aB: cls,
-						aC: _Utils_ap(live.bh, hostPart)
+						af: loginLink,
+						ay: live.dz,
+						aV: cls,
+						aW: _Utils_ap(live.bE, hostPart)
 					};
 			}
 		}();
@@ -15250,20 +16549,20 @@ var $author$project$Main$viewTailscaleSection = F2(
 							$elm$html$Html$span,
 							_List_fromArray(
 								[
-									$elm$html$Html$Attributes$class(tsView.aB)
+									$elm$html$Html$Attributes$class(tsView.aV)
 								]),
 							_List_fromArray(
 								[
-									$elm$html$Html$text(tsView.aC)
+									$elm$html$Html$text(tsView.aW)
 								]))
 						])),
-					$elm$core$List$isEmpty(tsView.ah) ? $elm$html$Html$text('') : A3(
+					$elm$core$List$isEmpty(tsView.ay) ? $elm$html$Html$text('') : A3(
 					$author$project$Main$detailStatic,
 					'Addresses',
-					A2($elm$core$String$join, ', ', tsView.ah),
+					A2($elm$core$String$join, ', ', tsView.ay),
 					'mono'),
 					function () {
-					var _v0 = tsView.R;
+					var _v0 = tsView.af;
 					if (!_v0.$) {
 						var url = _v0.a;
 						return A2(
@@ -15352,10 +16651,10 @@ var $author$project$Main$viewTailscaleSection = F2(
 										]),
 									_List_fromArray(
 										[
-											A4($author$project$Main$viewToggle, tf.d, 'Enable Tailscale', $author$project$Main$ToggleTsEnabled, false)
+											A4($author$project$Main$viewToggle, tf.e, 'Enable Tailscale', $author$project$Main$ToggleTsEnabled, false)
 										]))
 								])),
-							tf.d ? A2(
+							tf.e ? A2(
 							$elm$html$Html$div,
 							_List_Nil,
 							_List_fromArray(
@@ -15364,14 +16663,14 @@ var $author$project$Main$viewTailscaleSection = F2(
 									$author$project$Main$detailInputMono,
 									'ts-auth-key',
 									'Auth Key',
-									tf.Q,
+									tf.ae,
 									hasKey ? 'Key saved — leave blank to keep' : 'Optional (tskey-auth-...)',
 									$author$project$Main$UpdateTsAuthKey,
 									false,
 									$elm$core$Maybe$Nothing,
 									$elm$core$Maybe$Nothing,
 									'password'),
-									A9($author$project$Main$detailInputMono, 'ts-domain', 'Tailnet Domain', tf.aL, 'Optional (example.ts.net)', $author$project$Main$UpdateTsDomain, false, $elm$core$Maybe$Nothing, $elm$core$Maybe$Nothing, 'text'),
+									A9($author$project$Main$detailInputMono, 'ts-domain', 'Tailnet Domain', tf.a1, 'Optional (example.ts.net)', $author$project$Main$UpdateTsDomain, false, $elm$core$Maybe$Nothing, $elm$core$Maybe$Nothing, 'text'),
 									A2(
 									$elm$html$Html$div,
 									_List_fromArray(
@@ -15398,10 +16697,10 @@ var $author$project$Main$viewTailscaleSection = F2(
 												]),
 											_List_fromArray(
 												[
-													A4($author$project$Main$viewToggle, tf.aq, 'Advertise exit node', $author$project$Main$ToggleTsExit, false),
-													A4($author$project$Main$viewToggle, tf.P, 'Accept routes', $author$project$Main$ToggleTsRoutes, false),
-													A4($author$project$Main$viewToggle, tf.Z, 'Tailscale SSH', $author$project$Main$ToggleTsSsh, false),
-													hasKey ? A4($author$project$Main$viewToggle, tf.I, 'Clear saved key', $author$project$Main$ToggleTsClearKey, false) : $elm$html$Html$text('')
+													A4($author$project$Main$viewToggle, tf.aJ, 'Advertise exit node', $author$project$Main$ToggleTsExit, false),
+													A4($author$project$Main$viewToggle, tf.ad, 'Accept routes', $author$project$Main$ToggleTsRoutes, false),
+													A4($author$project$Main$viewToggle, tf.ap, 'Tailscale SSH', $author$project$Main$ToggleTsSsh, false),
+													hasKey ? A4($author$project$Main$viewToggle, tf.U, 'Clear saved key', $author$project$Main$ToggleTsClearKey, false) : $elm$html$Html$text('')
 												]))
 										]))
 								])) : $elm$html$Html$text(''),
@@ -15422,7 +16721,7 @@ var $author$project$Main$viewTailscaleSection = F2(
 									_List_fromArray(
 										[
 											$elm$html$Html$text(
-											(hasKey && (tf.d && (!tf.I))) ? 'Auth key is stored and redacted.' : '')
+											(hasKey && (tf.e && (!tf.U))) ? 'Auth key is stored and redacted.' : '')
 										])),
 									A2(
 									$elm$html$Html$button,
@@ -15440,32 +16739,32 @@ var $author$project$Main$viewTailscaleSection = F2(
 						]))
 				]));
 	});
-var $author$project$Main$ClearJoinForm = {$: 50};
+var $author$project$Main$ClearJoinForm = {$: 53};
 var $author$project$Main$PickWifiNetwork = function (a) {
-	return {$: 42, a: a};
-};
-var $author$project$Main$ScanWifi = {$: 40};
-var $author$project$Main$SubmitJoinWifi = {$: 51};
-var $author$project$Main$ToggleCaptivePortal = F3(
-	function (a, b, c) {
-		return {$: 53, a: a, b: b, c: c};
-	});
-var $author$project$Main$ToggleJoinPortal = {$: 49};
-var $author$project$Main$ToggleJoinUntrusted = {$: 48};
-var $author$project$Main$UpdateJoinBand = function (a) {
-	return {$: 44, a: a};
-};
-var $author$project$Main$UpdateJoinBssid = function (a) {
-	return {$: 47, a: a};
-};
-var $author$project$Main$UpdateJoinPassphrase = function (a) {
-	return {$: 46, a: a};
-};
-var $author$project$Main$UpdateJoinSecurity = function (a) {
 	return {$: 45, a: a};
 };
+var $author$project$Main$ScanWifi = {$: 43};
+var $author$project$Main$SubmitJoinWifi = {$: 54};
+var $author$project$Main$ToggleCaptivePortal = F3(
+	function (a, b, c) {
+		return {$: 56, a: a, b: b, c: c};
+	});
+var $author$project$Main$ToggleJoinPortal = {$: 52};
+var $author$project$Main$ToggleJoinUntrusted = {$: 51};
+var $author$project$Main$UpdateJoinBand = function (a) {
+	return {$: 47, a: a};
+};
+var $author$project$Main$UpdateJoinBssid = function (a) {
+	return {$: 50, a: a};
+};
+var $author$project$Main$UpdateJoinPassphrase = function (a) {
+	return {$: 49, a: a};
+};
+var $author$project$Main$UpdateJoinSecurity = function (a) {
+	return {$: 48, a: a};
+};
 var $author$project$Main$UpdateJoinSsid = function (a) {
-	return {$: 43, a: a};
+	return {$: 46, a: a};
 };
 var $author$project$Main$detailInput = F9(
 	function (inputId, labelText, val, placeholderText, onChange, isReq, maybeMinLen, maybeMaxLen, inputType) {
@@ -15530,20 +16829,20 @@ var $author$project$Main$viewUpstreamWifiSection = F2(
 			A2(
 				$elm$core$Maybe$map,
 				function ($) {
-					return $.dl;
+					return $.dF;
 				},
 				maybeWire));
 		var targetWireId = A2(
 			$elm$core$Maybe$withDefault,
-			model.h,
+			model.o,
 			A2(
 				$elm$core$Maybe$map,
 				function ($) {
 					return $.c;
 				},
 				maybeWire));
-		var jf = model.x;
-		var isOpen = jf.r === 'none';
+		var jf = model.F;
+		var isOpen = jf.g === 'none';
 		var isBusy = model.a > 0;
 		return A2(
 			$elm$html$Html$section,
@@ -15603,10 +16902,10 @@ var $author$project$Main$viewUpstreamWifiSection = F2(
 						function (u) {
 							var parts = _Utils_ap(
 								_List_fromArray(
-									[u.y, u.K, u.r]),
+									[u.d, u.W, u.g]),
 								_Utils_ap(
 									function () {
-										var _v0 = u.E;
+										var _v0 = u.O;
 										if (!_v0.$) {
 											var b = _v0.a;
 											return _List_fromArray(
@@ -15615,7 +16914,7 @@ var $author$project$Main$viewUpstreamWifiSection = F2(
 											return _List_Nil;
 										}
 									}(),
-									u.al ? _List_fromArray(
+									u.aE ? _List_fromArray(
 										['untrusted']) : _List_Nil));
 							return A2(
 								$elm$html$Html$div,
@@ -15641,7 +16940,7 @@ var $author$project$Main$viewUpstreamWifiSection = F2(
 													]),
 												_List_fromArray(
 													[
-														$elm$html$Html$text(u.s)
+														$elm$html$Html$text(u.x)
 													])),
 												A2(
 												$elm$html$Html$div,
@@ -15665,9 +16964,9 @@ var $author$project$Main$viewUpstreamWifiSection = F2(
 											[
 												A4(
 												$author$project$Main$viewToggle,
-												u.T,
+												u.ah,
 												'Captive portal mode',
-												A3($author$project$Main$ToggleCaptivePortal, targetWireId, u.y, !u.T),
+												A3($author$project$Main$ToggleCaptivePortal, targetWireId, u.d, !u.ah),
 												isBusy)
 											]))
 									]));
@@ -15690,7 +16989,7 @@ var $author$project$Main$viewUpstreamWifiSection = F2(
 								]))
 						])),
 					function () {
-					var _v1 = model.br;
+					var _v1 = model.bM;
 					if (_v1.$ === 1) {
 						return A2(
 							$elm$html$Html$div,
@@ -15723,7 +17022,7 @@ var $author$project$Main$viewUpstreamWifiSection = F2(
 									$elm$core$List$map,
 									function (net) {
 										var selectedNet = _Utils_eq(
-											jf.bs,
+											jf.bN,
 											$author$project$Main$networkKey(net));
 										return A2(
 											$elm$html$Html$button,
@@ -15758,7 +17057,7 @@ var $author$project$Main$viewUpstreamWifiSection = F2(
 																]),
 															_List_fromArray(
 																[
-																	$elm$html$Html$text(net.s)
+																	$elm$html$Html$text(net.x)
 																])),
 															A2(
 															$elm$html$Html$div,
@@ -15769,7 +17068,7 @@ var $author$project$Main$viewUpstreamWifiSection = F2(
 															_List_fromArray(
 																[
 																	$elm$html$Html$text(
-																	A2($elm$core$Maybe$withDefault, 'unknown', net.E) + (' · ch ' + $elm$core$String$fromInt(net.aJ)))
+																	A2($elm$core$Maybe$withDefault, 'unknown', net.O) + (' · ch ' + $elm$core$String$fromInt(net.a$)))
 																]))
 														])),
 													A2(
@@ -15785,14 +17084,14 @@ var $author$project$Main$viewUpstreamWifiSection = F2(
 															_List_Nil,
 															_List_fromArray(
 																[
-																	$elm$html$Html$text(net.H)
+																	$elm$html$Html$text(net.T)
 																])),
 															A2(
 															$elm$html$Html$span,
 															_List_Nil,
 															_List_fromArray(
 																[
-																	$elm$html$Html$text(net.r)
+																	$elm$html$Html$text(net.g)
 																])),
 															A2(
 															$elm$html$Html$strong,
@@ -15800,7 +17099,7 @@ var $author$project$Main$viewUpstreamWifiSection = F2(
 															_List_fromArray(
 																[
 																	$elm$html$Html$text(
-																	$elm$core$String$fromInt(net.c9) + ' dBm')
+																	$elm$core$String$fromInt(net.du) + ' dBm')
 																]))
 														]))
 												]));
@@ -15851,7 +17150,7 @@ var $author$project$Main$viewUpstreamWifiSection = F2(
 							$author$project$Main$detailInput,
 							'join-ssid',
 							'SSID',
-							jf.s,
+							jf.x,
 							'Network name',
 							$author$project$Main$UpdateJoinSsid,
 							true,
@@ -15862,7 +17161,7 @@ var $author$project$Main$viewUpstreamWifiSection = F2(
 							$author$project$Main$detailSelect,
 							'join-band',
 							'Band',
-							jf.H,
+							jf.T,
 							$author$project$Main$UpdateJoinBand,
 							_List_fromArray(
 								[
@@ -15874,7 +17173,7 @@ var $author$project$Main$viewUpstreamWifiSection = F2(
 							$author$project$Main$detailSelect,
 							'join-sec',
 							'Security',
-							jf.r,
+							jf.g,
 							$author$project$Main$UpdateJoinSecurity,
 							_List_fromArray(
 								[
@@ -15887,14 +17186,14 @@ var $author$project$Main$viewUpstreamWifiSection = F2(
 							$author$project$Main$detailInputMono,
 							'join-pass',
 							'Passphrase',
-							jf.Y,
+							jf.n,
 							'8–63 characters',
 							$author$project$Main$UpdateJoinPassphrase,
 							true,
 							$elm$core$Maybe$Just(8),
 							$elm$core$Maybe$Just(63),
 							'password'),
-							A9($author$project$Main$detailInputMono, 'join-bssid', 'BSSID', jf.E, 'Optional (AA:BB:CC:DD:EE:FF)', $author$project$Main$UpdateJoinBssid, false, $elm$core$Maybe$Nothing, $elm$core$Maybe$Nothing, 'text'),
+							A9($author$project$Main$detailInputMono, 'join-bssid', 'BSSID', jf.O, 'Optional (AA:BB:CC:DD:EE:FF)', $author$project$Main$UpdateJoinBssid, false, $elm$core$Maybe$Nothing, $elm$core$Maybe$Nothing, 'text'),
 							A2(
 							$elm$html$Html$div,
 							_List_fromArray(
@@ -15921,8 +17220,8 @@ var $author$project$Main$viewUpstreamWifiSection = F2(
 										]),
 									_List_fromArray(
 										[
-											A4($author$project$Main$viewToggle, jf.al, 'Untrusted upstream', $author$project$Main$ToggleJoinUntrusted, false),
-											A4($author$project$Main$viewToggle, jf.T, 'Captive portal mode', $author$project$Main$ToggleJoinPortal, false)
+											A4($author$project$Main$viewToggle, jf.aE, 'Untrusted upstream', $author$project$Main$ToggleJoinUntrusted, false),
+											A4($author$project$Main$viewToggle, jf.ah, 'Captive portal mode', $author$project$Main$ToggleJoinPortal, false)
 										]))
 								])),
 							A2(
@@ -15963,24 +17262,29 @@ var $author$project$Main$viewUpstreamWifiSection = F2(
 var $author$project$Main$viewOverviewTab = F3(
 	function (gen, snap, model) {
 		var wires = $author$project$Main$allWires(snap);
-		var targetWire = A2($author$project$Main$findWire, model.h, wires);
+		var targetWire = A2($author$project$Main$findWire, model.o, wires);
 		var site = $author$project$Main$activeSite(snap);
 		return A2(
 			$elm$html$Html$div,
 			_List_Nil,
-			_List_fromArray(
-				[
-					A6($author$project$Main$viewStatusSection, gen, snap, site, wires, targetWire, model),
-					A2($author$project$Main$viewSummaryStrip, snap, model),
-					A2($author$project$Main$viewIntentHistorySection, gen, model),
-					A2($author$project$Main$viewUpstreamWifiSection, targetWire, model),
-					A2($author$project$Main$viewTailscaleSection, site, model),
-					$author$project$Main$viewCellularSection(model)
-				]));
+			_Utils_ap(
+				_List_fromArray(
+					[
+						$author$project$Main$viewPendingDevicesSection(model),
+						A2($author$project$Main$viewActiveDevicesSection, wires, model),
+						A6($author$project$Main$viewSiteSummarySection, gen, snap, site, wires, targetWire, model)
+					]),
+				model.k ? _List_fromArray(
+					[
+						A2($author$project$Main$viewIntentHistorySection, gen, model),
+						A2($author$project$Main$viewUpstreamWifiSection, targetWire, model),
+						A2($author$project$Main$viewTailscaleSection, site, model),
+						$author$project$Main$viewCellularSection(model)
+					]) : _List_Nil));
 	});
-var $author$project$Main$RefreshRf = {$: 87};
+var $author$project$Main$RefreshRf = {$: 116};
 var $author$project$Main$ReplanRf = function (a) {
-	return {$: 88, a: a};
+	return {$: 117, a: a};
 };
 var $author$project$Main$viewRoamingSummarySection = function (roamingMap) {
 	var entries = $elm$core$Dict$toList(roamingMap);
@@ -16043,7 +17347,7 @@ var $author$project$Main$viewRoamingSummarySection = function (roamingMap) {
 									},
 									$elm$core$Dict$toList(ssidMap));
 							},
-							$elm$core$Dict$toList(ws.b9));
+							$elm$core$Dict$toList(ws.cy));
 						return A2(
 							$elm$html$Html$div,
 							_List_fromArray(
@@ -16083,18 +17387,18 @@ var $author$project$Main$viewRoamingSummarySection = function (roamingMap) {
 													_List_fromArray(
 														[
 															$elm$html$Html$Attributes$class(
-															ws.bY ? 'pill pill-ok' : 'pill pill-info')
+															ws.cj ? 'pill pill-ok' : 'pill pill-info')
 														]),
 													_List_fromArray(
 														[
 															$elm$html$Html$text(
-															ws.bY ? ('usteer on · ' + ($elm$core$String$fromInt(
-																$elm$core$List$length(ws.aU)) + (' peer' + $author$project$Main$plural(
-																$elm$core$List$length(ws.aU))))) : 'usteer off')
+															ws.cj ? ('usteer on · ' + ($elm$core$String$fromInt(
+																$elm$core$List$length(ws.bb)) + (' peer' + $author$project$Main$plural(
+																$elm$core$List$length(ws.bb))))) : 'usteer off')
 														]))
 												]))
 										])),
-									((!$elm$core$List$isEmpty(ws.bv)) || (!$elm$core$List$isEmpty(ws.aU))) ? A2(
+									((!$elm$core$List$isEmpty(ws.bP)) || (!$elm$core$List$isEmpty(ws.bb))) ? A2(
 									$elm$html$Html$div,
 									_List_fromArray(
 										[
@@ -16112,8 +17416,8 @@ var $author$project$Main$viewRoamingSummarySection = function (roamingMap) {
 													A2($elm$core$Basics$composeL, $elm$core$Basics$not, $elm$core$String$isEmpty),
 													_List_fromArray(
 														[
-															$elm$core$List$isEmpty(ws.bv) ? '' : ('SSIDs: ' + A2($elm$core$String$join, ', ', ws.bv)),
-															$elm$core$List$isEmpty(ws.aU) ? '' : ('Peers: ' + A2($elm$core$String$join, ', ', ws.aU))
+															$elm$core$List$isEmpty(ws.bP) ? '' : ('SSIDs: ' + A2($elm$core$String$join, ', ', ws.bP)),
+															$elm$core$List$isEmpty(ws.bb) ? '' : ('Peers: ' + A2($elm$core$String$join, ', ', ws.bb))
 														]))))
 										])) : $elm$html$Html$text(''),
 									$elm$core$List$isEmpty(bssRows) ? A2(
@@ -16240,7 +17544,7 @@ var $author$project$Main$viewRoamingSummarySection = function (roamingMap) {
 																					]),
 																				_List_fromArray(
 																					[
-																						$elm$html$Html$text(bss.cF)
+																						$elm$html$Html$text(bss.c0)
 																					]))
 																			])),
 																		A2(
@@ -16251,7 +17555,7 @@ var $author$project$Main$viewRoamingSummarySection = function (roamingMap) {
 																			]),
 																		_List_fromArray(
 																			[
-																				$elm$html$Html$text(bss.cJ)
+																				$elm$html$Html$text(bss.c4)
 																			])),
 																		A2(
 																		$elm$html$Html$td,
@@ -16261,7 +17565,7 @@ var $author$project$Main$viewRoamingSummarySection = function (roamingMap) {
 																			]),
 																		_List_fromArray(
 																			[
-																				$elm$html$Html$text(bss.dn)
+																				$elm$html$Html$text(bss.dH)
 																			])),
 																		A2(
 																		$elm$html$Html$td,
@@ -16272,7 +17576,7 @@ var $author$project$Main$viewRoamingSummarySection = function (roamingMap) {
 																		_List_fromArray(
 																			[
 																				$elm$html$Html$text(
-																				$elm$core$String$fromInt(bss.cZ))
+																				$elm$core$String$fromInt(bss.dj))
 																			])),
 																		A2(
 																		$elm$html$Html$td,
@@ -16283,7 +17587,7 @@ var $author$project$Main$viewRoamingSummarySection = function (roamingMap) {
 																		_List_fromArray(
 																			[
 																				$elm$html$Html$text(
-																				$elm$core$String$fromInt(bss.c_))
+																				$elm$core$String$fromInt(bss.dk))
 																			])),
 																		A2(
 																		$elm$html$Html$td,
@@ -16294,7 +17598,7 @@ var $author$project$Main$viewRoamingSummarySection = function (roamingMap) {
 																		_List_fromArray(
 																			[
 																				$elm$html$Html$text(
-																				$elm$core$String$fromInt(bss.c6))
+																				$elm$core$String$fromInt(bss.dr))
 																			]))
 																	]));
 														},
@@ -16392,7 +17696,7 @@ var $author$project$Main$viewRfTab = function (model) {
 									]))
 							])),
 						function () {
-						var _v0 = model.N;
+						var _v0 = model._;
 						switch (_v0.$) {
 							case 0:
 								return A2(
@@ -16436,7 +17740,7 @@ var $author$project$Main$viewRfTab = function (model) {
 									_List_fromArray(
 										[
 											function () {
-											var _v1 = rf.cT;
+											var _v1 = rf.dd;
 											if (_v1.$ === 1) {
 												return A2(
 													$elm$html$Html$div,
@@ -16464,9 +17768,9 @@ var $author$project$Main$viewRfTab = function (model) {
 															},
 															$elm$core$Dict$toList(radios));
 													},
-													$elm$core$Dict$toList(plan.b4));
+													$elm$core$Dict$toList(plan.ct));
 												var bhText = function () {
-													var _v3 = _Utils_Tuple2(plan.b6, plan.b5);
+													var _v3 = _Utils_Tuple2(plan.cv, plan.cu);
 													if (!_v3.a.$) {
 														if (!_v3.b.$) {
 															var ch = _v3.a.a;
@@ -16495,20 +17799,20 @@ var $author$project$Main$viewRfTab = function (model) {
 															A3(
 															$author$project$Main$detailStatic,
 															'Plan Version',
-															'v' + $elm$core$String$fromInt(plan.bZ),
+															'v' + $elm$core$String$fromInt(plan.ck),
 															'mono'),
 															A3(
 															$author$project$Main$detailStatic,
 															'Computed At',
-															$author$project$Main$shortTimestamp(plan.cd),
+															$author$project$Main$shortTimestamp(plan.cC),
 															'mono muted'),
 															A3($author$project$Main$detailStatic, 'Backhaul', bhText, 'mono'),
 															A3(
 															$author$project$Main$detailStatic,
 															'Survey Reports',
 															$elm$core$String$fromInt(
-																$elm$core$List$length(rf.B)) + (' WIRE' + $author$project$Main$plural(
-																$elm$core$List$length(rf.B))),
+																$elm$core$List$length(rf.J)) + (' WIRE' + $author$project$Main$plural(
+																$elm$core$List$length(rf.J))),
 															'mono muted'),
 															$elm$core$List$isEmpty(rows) ? A2(
 															$elm$html$Html$div,
@@ -16625,7 +17929,7 @@ var $author$project$Main$viewRfTab = function (model) {
 																								_List_fromArray(
 																									[
 																										$elm$html$Html$text(
-																										$elm$core$String$fromInt(a.aJ))
+																										$elm$core$String$fromInt(a.a$))
 																									])),
 																								A2(
 																								$elm$html$Html$td,
@@ -16635,7 +17939,7 @@ var $author$project$Main$viewRfTab = function (model) {
 																									]),
 																								_List_fromArray(
 																									[
-																										$elm$html$Html$text(a.cx)
+																										$elm$html$Html$text(a.cW)
 																									])),
 																								A2(
 																								$elm$html$Html$td,
@@ -16646,7 +17950,7 @@ var $author$project$Main$viewRfTab = function (model) {
 																								_List_fromArray(
 																									[
 																										$elm$html$Html$text(
-																										$elm$core$String$fromInt(a.dh) + ' dBm')
+																										$elm$core$String$fromInt(a.y) + ' dBm')
 																									]))
 																							]));
 																				},
@@ -16661,63 +17965,63 @@ var $author$project$Main$viewRfTab = function (model) {
 					}()
 					])),
 				function () {
-				var _v8 = model.N;
+				var _v8 = model._;
 				if (_v8.$ === 2) {
 					var rf = _v8.a;
-					return $author$project$Main$viewRoamingSummarySection(rf.c4);
+					return $author$project$Main$viewRoamingSummarySection(rf.dp);
 				} else {
 					return $elm$html$Html$text('');
 				}
 			}()
 			]));
 };
-var $author$project$Main$SubmitSetup = {$: 32};
-var $author$project$Main$ToggleSetupTsEnabled = {$: 26};
-var $author$project$Main$ToggleSetupTsExit = {$: 29};
-var $author$project$Main$ToggleSetupTsRoutes = {$: 30};
-var $author$project$Main$ToggleSetupTsSsh = {$: 31};
+var $author$project$Main$SubmitSetup = {$: 35};
+var $author$project$Main$ToggleSetupTsEnabled = {$: 29};
+var $author$project$Main$ToggleSetupTsExit = {$: 32};
+var $author$project$Main$ToggleSetupTsRoutes = {$: 33};
+var $author$project$Main$ToggleSetupTsSsh = {$: 34};
 var $author$project$Main$UpdateSetupApPassphrase = function (a) {
-	return {$: 22, a: a};
-};
-var $author$project$Main$UpdateSetupApSecurity = function (a) {
-	return {$: 23, a: a};
-};
-var $author$project$Main$UpdateSetupApSsid = function (a) {
-	return {$: 21, a: a};
-};
-var $author$project$Main$UpdateSetupCellApn = function (a) {
 	return {$: 25, a: a};
 };
-var $author$project$Main$UpdateSetupCellDevice = function (a) {
+var $author$project$Main$UpdateSetupApSecurity = function (a) {
+	return {$: 26, a: a};
+};
+var $author$project$Main$UpdateSetupApSsid = function (a) {
 	return {$: 24, a: a};
 };
-var $author$project$Main$UpdateSetupCountry = function (a) {
-	return {$: 18, a: a};
-};
-var $author$project$Main$UpdateSetupLanCidr = function (a) {
-	return {$: 19, a: a};
-};
-var $author$project$Main$UpdateSetupRouterName = function (a) {
-	return {$: 16, a: a};
-};
-var $author$project$Main$UpdateSetupSiteName = function (a) {
-	return {$: 17, a: a};
-};
-var $author$project$Main$UpdateSetupTsDomain = function (a) {
+var $author$project$Main$UpdateSetupCellApn = function (a) {
 	return {$: 28, a: a};
 };
-var $author$project$Main$UpdateSetupTsKey = function (a) {
+var $author$project$Main$UpdateSetupCellDevice = function (a) {
 	return {$: 27, a: a};
 };
-var $author$project$Main$UpdateSetupWanPort = function (a) {
+var $author$project$Main$UpdateSetupCountry = function (a) {
+	return {$: 21, a: a};
+};
+var $author$project$Main$UpdateSetupLanCidr = function (a) {
+	return {$: 22, a: a};
+};
+var $author$project$Main$UpdateSetupRouterName = function (a) {
+	return {$: 19, a: a};
+};
+var $author$project$Main$UpdateSetupSiteName = function (a) {
 	return {$: 20, a: a};
+};
+var $author$project$Main$UpdateSetupTsDomain = function (a) {
+	return {$: 31, a: a};
+};
+var $author$project$Main$UpdateSetupTsKey = function (a) {
+	return {$: 30, a: a};
+};
+var $author$project$Main$UpdateSetupWanPort = function (a) {
+	return {$: 23, a: a};
 };
 var $author$project$Main$viewSetupView = F2(
 	function (snap, model) {
-		var sf = model.ak;
+		var sf = model.aD;
 		var isBusy = model.a > 0;
 		var hintText = function () {
-			var _v0 = snap.aK;
+			var _v0 = snap.a0;
 			if (!_v0.b) {
 				return 'Waiting for local router agent to connect…';
 			} else {
@@ -16772,7 +18076,7 @@ var $author$project$Main$viewSetupView = F2(
 									$author$project$Main$detailInput,
 									'setup-router-name',
 									'Router Name',
-									sf.a8,
+									sf.bt,
 									'router',
 									$author$project$Main$UpdateSetupRouterName,
 									false,
@@ -16783,7 +18087,7 @@ var $author$project$Main$viewSetupView = F2(
 									$author$project$Main$detailInput,
 									'setup-site-name',
 									'Site Name',
-									sf.bb,
+									sf.bw,
 									'travel',
 									$author$project$Main$UpdateSetupSiteName,
 									false,
@@ -16794,19 +18098,19 @@ var $author$project$Main$viewSetupView = F2(
 									$author$project$Main$detailInputMono,
 									'setup-country',
 									'Country',
-									sf.a3,
+									sf.bm,
 									'US',
 									$author$project$Main$UpdateSetupCountry,
 									false,
 									$elm$core$Maybe$Nothing,
 									$elm$core$Maybe$Just(2),
 									'text'),
-									A9($author$project$Main$detailInputMono, 'setup-lan-cidr', 'LAN CIDR', sf.au, 'Optional — derived 10.x.y.0/24 (default VLAN 1)', $author$project$Main$UpdateSetupLanCidr, false, $elm$core$Maybe$Nothing, $elm$core$Maybe$Nothing, 'text'),
+									A9($author$project$Main$detailInputMono, 'setup-lan-cidr', 'LAN CIDR', sf.aN, 'Optional — derived 10.x.y.0/24 (default VLAN 1)', $author$project$Main$UpdateSetupLanCidr, false, $elm$core$Maybe$Nothing, $elm$core$Maybe$Nothing, 'text'),
 									A9(
 									$author$project$Main$detailInputMono,
 									'setup-wan-port',
 									'WAN Port',
-									sf.aE,
+									sf.ac,
 									'Auto-detect (e.g. eth0)',
 									$author$project$Main$UpdateSetupWanPort,
 									false,
@@ -16817,7 +18121,7 @@ var $author$project$Main$viewSetupView = F2(
 									$author$project$Main$detailInput,
 									'setup-ap-ssid',
 									'Wi-Fi SSID',
-									sf.ao,
+									sf.aH,
 									'Local network name',
 									$author$project$Main$UpdateSetupApSsid,
 									true,
@@ -16828,7 +18132,7 @@ var $author$project$Main$viewSetupView = F2(
 									$author$project$Main$detailInputMono,
 									'setup-ap-pass',
 									'Passphrase',
-									sf.aG,
+									sf.aY,
 									'8–63 characters',
 									$author$project$Main$UpdateSetupApPassphrase,
 									true,
@@ -16839,7 +18143,7 @@ var $author$project$Main$viewSetupView = F2(
 									$author$project$Main$detailSelect,
 									'setup-ap-sec',
 									'Security',
-									sf.aZ,
+									sf.bg,
 									$author$project$Main$UpdateSetupApSecurity,
 									_List_fromArray(
 										[
@@ -16847,8 +18151,8 @@ var $author$project$Main$viewSetupView = F2(
 											_Utils_Tuple2('psk2', 'psk2'),
 											_Utils_Tuple2('sae', 'sae')
 										])),
-									A9($author$project$Main$detailInputMono, 'setup-cell-dev', 'Cellular Path', sf.a0, 'Optional (/sys/devices/...)', $author$project$Main$UpdateSetupCellDevice, false, $elm$core$Maybe$Nothing, $elm$core$Maybe$Nothing, 'text'),
-									A9($author$project$Main$detailInputMono, 'setup-cell-apn', 'Cellular APN', sf.a$, 'Optional (e.g. internet)', $author$project$Main$UpdateSetupCellApn, false, $elm$core$Maybe$Nothing, $elm$core$Maybe$Nothing, 'text'),
+									A9($author$project$Main$detailInputMono, 'setup-cell-dev', 'Cellular Path', sf.bk, 'Optional (/sys/devices/...)', $author$project$Main$UpdateSetupCellDevice, false, $elm$core$Maybe$Nothing, $elm$core$Maybe$Nothing, 'text'),
+									A9($author$project$Main$detailInputMono, 'setup-cell-apn', 'Cellular APN', sf.bj, 'Optional (e.g. internet)', $author$project$Main$UpdateSetupCellApn, false, $elm$core$Maybe$Nothing, $elm$core$Maybe$Nothing, 'text'),
 									A2(
 									$elm$html$Html$div,
 									_List_fromArray(
@@ -16875,16 +18179,16 @@ var $author$project$Main$viewSetupView = F2(
 												]),
 											_List_fromArray(
 												[
-													A4($author$project$Main$viewToggle, sf.C, 'Enable Tailscale', $author$project$Main$ToggleSetupTsEnabled, false)
+													A4($author$project$Main$viewToggle, sf.K, 'Enable Tailscale', $author$project$Main$ToggleSetupTsEnabled, false)
 												]))
 										])),
-									sf.C ? A2(
+									sf.K ? A2(
 									$elm$html$Html$div,
 									_List_Nil,
 									_List_fromArray(
 										[
-											A9($author$project$Main$detailInputMono, 'setup-ts-key', 'Auth Key', sf.aR, 'Optional (tskey-auth-...)', $author$project$Main$UpdateSetupTsKey, false, $elm$core$Maybe$Nothing, $elm$core$Maybe$Nothing, 'password'),
-											A9($author$project$Main$detailInputMono, 'setup-ts-domain', 'Tailnet Domain', sf.be, 'Optional (example.ts.net)', $author$project$Main$UpdateSetupTsDomain, false, $elm$core$Maybe$Nothing, $elm$core$Maybe$Nothing, 'text'),
+											A9($author$project$Main$detailInputMono, 'setup-ts-key', 'Auth Key', sf.a8, 'Optional (tskey-auth-...)', $author$project$Main$UpdateSetupTsKey, false, $elm$core$Maybe$Nothing, $elm$core$Maybe$Nothing, 'password'),
+											A9($author$project$Main$detailInputMono, 'setup-ts-domain', 'Tailnet Domain', sf.bz, 'Optional (example.ts.net)', $author$project$Main$UpdateSetupTsDomain, false, $elm$core$Maybe$Nothing, $elm$core$Maybe$Nothing, 'text'),
 											A2(
 											$elm$html$Html$div,
 											_List_fromArray(
@@ -16911,9 +18215,9 @@ var $author$project$Main$viewSetupView = F2(
 														]),
 													_List_fromArray(
 														[
-															A4($author$project$Main$viewToggle, sf.aS, 'Advertise exit node', $author$project$Main$ToggleSetupTsExit, false),
-															A4($author$project$Main$viewToggle, sf.aQ, 'Accept routes', $author$project$Main$ToggleSetupTsRoutes, false),
-															A4($author$project$Main$viewToggle, sf.aT, 'Tailscale SSH', $author$project$Main$ToggleSetupTsSsh, false)
+															A4($author$project$Main$viewToggle, sf.a9, 'Advertise exit node', $author$project$Main$ToggleSetupTsExit, false),
+															A4($author$project$Main$viewToggle, sf.a7, 'Accept routes', $author$project$Main$ToggleSetupTsRoutes, false),
+															A4($author$project$Main$viewToggle, sf.ba, 'Tailscale SSH', $author$project$Main$ToggleSetupTsSsh, false)
 														]))
 												]))
 										])) : $elm$html$Html$text(''),
@@ -16952,8 +18256,8 @@ var $author$project$Main$viewSetupView = F2(
 						]))
 				]));
 	});
-var $author$project$Main$RfTab = 2;
-var $author$project$Main$UpgradesTab = 3;
+var $author$project$Main$RfTab = 3;
+var $author$project$Main$UpgradesTab = 4;
 var $elm$html$Html$nav = _VirtualDom_node('nav');
 var $author$project$Main$viewTabBar = function (model) {
 	var tabBtn = F3(
@@ -16969,13 +18273,13 @@ var $author$project$Main$viewTabBar = function (model) {
 								_Utils_Tuple2('tab', true),
 								_Utils_Tuple2(
 								'active',
-								_Utils_eq(model.aF, tab))
+								_Utils_eq(model.N, tab))
 							])),
 						A2($elm$html$Html$Attributes$attribute, 'role', 'tab'),
 						A2(
 						$elm$html$Html$Attributes$attribute,
 						'aria-selected',
-						_Utils_eq(model.aF, tab) ? 'true' : 'false'),
+						_Utils_eq(model.N, tab) ? 'true' : 'false'),
 						$elm$html$Html$Events$onClick(
 						$author$project$Main$SelectTab(tab))
 					]),
@@ -17009,7 +18313,7 @@ var $author$project$Main$viewTabBar = function (model) {
 					}()
 					]));
 		});
-	var pendingCount = $author$project$Main$pendingWireCount(model.p);
+	var pendingCount = $author$project$Main$pendingWireCount(model.m);
 	return A2(
 		$elm$html$Html$nav,
 		_List_fromArray(
@@ -17018,39 +18322,49 @@ var $author$project$Main$viewTabBar = function (model) {
 				A2($elm$html$Html$Attributes$attribute, 'role', 'tablist'),
 				A2($elm$html$Html$Attributes$attribute, 'aria-label', 'HEAD sections')
 			]),
-		_List_fromArray(
+		model.k ? _List_fromArray(
 			[
 				A3(tabBtn, 0, 'Overview', $elm$core$Maybe$Nothing),
+				A3(tabBtn, 1, 'Wi-Fi', $elm$core$Maybe$Nothing),
 				A3(
 				tabBtn,
-				1,
-				'Fabric & Wi-Fi',
+				2,
+				'Fabric & Backhaul',
 				$elm$core$Maybe$Just(
 					_Utils_Tuple2(pendingCount, false))),
-				A3(tabBtn, 2, 'RF & Roaming', $elm$core$Maybe$Nothing),
-				A3(tabBtn, 3, 'Upgrades', $elm$core$Maybe$Nothing),
+				A3(tabBtn, 3, 'RF & Roaming', $elm$core$Maybe$Nothing),
+				A3(tabBtn, 4, 'Upgrades', $elm$core$Maybe$Nothing),
 				A3(
 				tabBtn,
-				4,
+				5,
 				'Health & Alerts',
 				$elm$core$Maybe$Just(
-					_Utils_Tuple2(model.D, true))),
-				A3(tabBtn, 5, 'Cluster', $elm$core$Maybe$Nothing)
+					_Utils_Tuple2(model.M, true))),
+				A3(tabBtn, 6, 'Cluster', $elm$core$Maybe$Nothing)
+			]) : _List_fromArray(
+			[
+				A3(
+				tabBtn,
+				0,
+				'Overview',
+				$elm$core$Maybe$Just(
+					_Utils_Tuple2(pendingCount, false))),
+				A3(tabBtn, 1, 'Wi-Fi', $elm$core$Maybe$Nothing)
 			]));
 };
-var $author$project$Main$RefreshUpgrades = {$: 90};
-var $author$project$Main$SubmitStartUpgrade = {$: 95};
+var $author$project$Main$RefreshUpgrades = {$: 119};
+var $author$project$Main$SubmitStartUpgrade = {$: 124};
 var $author$project$Main$UpdateUpgradeAsuUrl = function (a) {
-	return {$: 93, a: a};
+	return {$: 122, a: a};
 };
 var $author$project$Main$UpdateUpgradePackages = function (a) {
-	return {$: 94, a: a};
+	return {$: 123, a: a};
 };
 var $author$project$Main$UpdateUpgradeRelease = function (a) {
-	return {$: 92, a: a};
+	return {$: 121, a: a};
 };
 var $author$project$Main$AbortUpgrade = function (a) {
-	return {$: 97, a: a};
+	return {$: 126, a: a};
 };
 var $elm$core$Basics$clamp = F3(
 	function (low, high, number) {
@@ -17058,7 +18372,7 @@ var $elm$core$Basics$clamp = F3(
 	});
 var $author$project$Main$viewUpgradeRun = F2(
 	function (isBusy, run) {
-		var stateLower = $elm$core$String$toLower(run.aA);
+		var stateLower = $elm$core$String$toLower(run.aU);
 		var pillClass = function () {
 			switch (stateLower) {
 				case 'completed':
@@ -17075,11 +18389,11 @@ var $author$project$Main$viewUpgradeRun = F2(
 					return 'pill pill-info';
 			}
 		}();
-		var pct = (run.bt <= 0) ? (((stateLower === 'completed') || (stateLower === 'succeeded')) ? 100 : 0) : A3(
+		var pct = (run.bO <= 0) ? (((stateLower === 'completed') || (stateLower === 'succeeded')) ? 100 : 0) : A3(
 			$elm$core$Basics$clamp,
 			0,
 			100,
-			$elm$core$Basics$round((100.0 * run.bz) / run.bt));
+			$elm$core$Basics$round((100.0 * run.bS) / run.bO));
 		var fillClass = ((stateLower === 'completed') || (stateLower === 'succeeded')) ? 'progress-fill done' : (((stateLower === 'failed') || (stateLower === 'aborted')) ? 'progress-fill failed' : 'progress-fill');
 		var active = $author$project$Main$isRunActive(run);
 		return A2(
@@ -17114,7 +18428,7 @@ var $author$project$Main$viewUpgradeRun = F2(
 										]),
 									_List_fromArray(
 										[
-											$elm$html$Html$text(run._)
+											$elm$html$Html$text(run.aq)
 										])),
 									A2(
 									$elm$html$Html$span,
@@ -17124,7 +18438,7 @@ var $author$project$Main$viewUpgradeRun = F2(
 										]),
 									_List_fromArray(
 										[
-											$elm$html$Html$text(run.a9)
+											$elm$html$Html$text(run.bu)
 										])),
 									A2(
 									$elm$html$Html$span,
@@ -17134,7 +18448,7 @@ var $author$project$Main$viewUpgradeRun = F2(
 										]),
 									_List_fromArray(
 										[
-											$elm$html$Html$text(run.aA)
+											$elm$html$Html$text(run.aU)
 										]))
 								])),
 							active ? A2(
@@ -17145,7 +18459,7 @@ var $author$project$Main$viewUpgradeRun = F2(
 									$elm$html$Html$Attributes$class('danger-btn'),
 									$elm$html$Html$Attributes$disabled(isBusy),
 									$elm$html$Html$Events$onClick(
-									$author$project$Main$AbortUpgrade(run.a9))
+									$author$project$Main$AbortUpgrade(run.bu))
 								]),
 							_List_fromArray(
 								[
@@ -17161,8 +18475,8 @@ var $author$project$Main$viewUpgradeRun = F2(
 					_List_fromArray(
 						[
 							$elm$html$Html$text(
-							'started ' + ($author$project$Main$shortTimestamp(run.bU) + function () {
-								var _v0 = run.bE;
+							'started ' + ($author$project$Main$shortTimestamp(run.cf) + function () {
+								var _v0 = run.bW;
 								if (!_v0.$) {
 									var f = _v0.a;
 									return ' · finished ' + $author$project$Main$shortTimestamp(f);
@@ -17172,7 +18486,7 @@ var $author$project$Main$viewUpgradeRun = F2(
 							}()))
 						])),
 					function () {
-					var _v1 = run.bi;
+					var _v1 = run.bF;
 					if (!_v1.$) {
 						var errText = _v1.a;
 						return $elm$core$String$isEmpty(errText) ? $elm$html$Html$text('') : A2(
@@ -17226,10 +18540,10 @@ var $author$project$Main$viewUpgradeRun = F2(
 							_List_fromArray(
 								[
 									$elm$html$Html$text(
-									'wave ' + ($elm$core$String$fromInt(run.bz) + (' / ' + $elm$core$String$fromInt(run.bt))))
+									'wave ' + ($elm$core$String$fromInt(run.bS) + (' / ' + $elm$core$String$fromInt(run.bO))))
 								]))
 						])),
-					$elm$core$List$isEmpty(run.ac) ? $elm$html$Html$text('') : A2(
+					$elm$core$List$isEmpty(run.A) ? $elm$html$Html$text('') : A2(
 					$elm$html$Html$div,
 					_List_fromArray(
 						[
@@ -17298,7 +18612,7 @@ var $author$project$Main$viewUpgradeRun = F2(
 									A2(
 										$elm$core$List$map,
 										function (w) {
-											var wState = $elm$core$String$toLower(w.aA);
+											var wState = $elm$core$String$toLower(w.aU);
 											var wPill = function () {
 												switch (wState) {
 													case 'completed':
@@ -17316,7 +18630,7 @@ var $author$project$Main$viewUpgradeRun = F2(
 												}
 											}();
 											var versionText = function () {
-												var _v3 = _Utils_Tuple2(w.cr, w.df);
+												var _v3 = _Utils_Tuple2(w.cQ, w.dA);
 												if (!_v3.a.$) {
 													if (!_v3.b.$) {
 														var f = _v3.a.a;
@@ -17361,7 +18675,7 @@ var $author$project$Main$viewUpgradeRun = F2(
 														_List_fromArray(
 															[
 																$elm$html$Html$text(
-																$elm$core$String$fromInt(w.dj))
+																$elm$core$String$fromInt(w.dD))
 															])),
 														A2(
 														$elm$html$Html$td,
@@ -17376,7 +18690,7 @@ var $author$project$Main$viewUpgradeRun = F2(
 																	]),
 																_List_fromArray(
 																	[
-																		$elm$html$Html$text(w.aA)
+																		$elm$html$Html$text(w.aU)
 																	]))
 															])),
 														A2(
@@ -17398,7 +18712,7 @@ var $author$project$Main$viewUpgradeRun = F2(
 														_List_fromArray(
 															[
 																function () {
-																var _v2 = w.bi;
+																var _v2 = w.bF;
 																if (!_v2.$) {
 																	var e = _v2.a;
 																	return A2(
@@ -17427,13 +18741,13 @@ var $author$project$Main$viewUpgradeRun = F2(
 															]))
 													]));
 										},
-										run.ac))
+										run.A))
 								]))
 						]))
 				]));
 	});
 var $author$project$Main$viewUpgradesTab = function (model) {
-	var uf = model.an;
+	var uf = model.aG;
 	var isBusy = model.a > 0;
 	return A2(
 		$elm$html$Html$div,
@@ -17488,9 +18802,9 @@ var $author$project$Main$viewUpgradesTab = function (model) {
 							]),
 						_List_fromArray(
 							[
-								A9($author$project$Main$detailInputMono, 'upg-release', 'Target Release', uf._, 'e.g. 24.10.2', $author$project$Main$UpdateUpgradeRelease, true, $elm$core$Maybe$Nothing, $elm$core$Maybe$Nothing, 'text'),
-								A9($author$project$Main$detailInputMono, 'upg-asu', 'ASU URL', uf.a_, 'Optional (default configured ASU server)', $author$project$Main$UpdateUpgradeAsuUrl, false, $elm$core$Maybe$Nothing, $elm$core$Maybe$Nothing, 'text'),
-								A9($author$project$Main$detailInputMono, 'upg-pkgs', 'Packages', uf.a7, 'Optional, comma-separated', $author$project$Main$UpdateUpgradePackages, false, $elm$core$Maybe$Nothing, $elm$core$Maybe$Nothing, 'text'),
+								A9($author$project$Main$detailInputMono, 'upg-release', 'Target Release', uf.aq, 'e.g. 24.10.2', $author$project$Main$UpdateUpgradeRelease, true, $elm$core$Maybe$Nothing, $elm$core$Maybe$Nothing, 'text'),
+								A9($author$project$Main$detailInputMono, 'upg-asu', 'ASU URL', uf.bh, 'Optional (default configured ASU server)', $author$project$Main$UpdateUpgradeAsuUrl, false, $elm$core$Maybe$Nothing, $elm$core$Maybe$Nothing, 'text'),
+								A9($author$project$Main$detailInputMono, 'upg-pkgs', 'Packages', uf.bs, 'Optional, comma-separated', $author$project$Main$UpdateUpgradePackages, false, $elm$core$Maybe$Nothing, $elm$core$Maybe$Nothing, 'text'),
 								A2(
 								$elm$html$Html$div,
 								_List_fromArray(
@@ -17508,7 +18822,7 @@ var $author$project$Main$viewUpgradesTab = function (model) {
 										_List_fromArray(
 											[
 												$elm$html$Html$text(
-												$author$project$Main$hasActiveUpgrade(model.t) ? 'Polling active upgrade every 3s…' : '')
+												$author$project$Main$hasActiveUpgrade(model.z) ? 'Polling active upgrade every 3s…' : '')
 											])),
 										A2(
 										$elm$html$Html$button,
@@ -17567,7 +18881,7 @@ var $author$project$Main$viewUpgradesTab = function (model) {
 									]))
 							])),
 						function () {
-						var _v0 = model.t;
+						var _v0 = model.z;
 						switch (_v0.$) {
 							case 0:
 								return A2(
@@ -17630,12 +18944,1164 @@ var $author$project$Main$viewUpgradesTab = function (model) {
 					]))
 			]));
 };
+var $author$project$Main$OpenNewNetworkForm = {$: 76};
+var $author$project$Main$RefreshNetworks = {$: 75};
+var $author$project$Main$AskDeleteNetwork = function (a) {
+	return {$: 92, a: a};
+};
+var $author$project$Main$CancelDeleteNetwork = {$: 93};
+var $author$project$Main$ConfirmDeleteNetwork = function (a) {
+	return {$: 94, a: a};
+};
+var $author$project$Main$OpenEditNetworkForm = function (a) {
+	return {$: 77, a: a};
+};
+var $author$project$Main$formatBands = function (bands) {
+	return $elm$core$List$isEmpty(bands) ? 'All bands' : A2(
+		$elm$core$String$join,
+		' / ',
+		A2(
+			$elm$core$List$map,
+			function (b) {
+				switch (b) {
+					case '2g':
+						return '2.4 GHz';
+					case '5g':
+						return '5 GHz';
+					case '6g':
+						return '6 GHz';
+					default:
+						var other = b;
+						return other;
+				}
+			},
+			bands));
+};
+var $author$project$Main$powerDisplay = function (net) {
+	var _v0 = net.y;
+	if (!_v0.$) {
+		var dbm = _v0.a;
+		return 'Power: ' + ($elm$core$String$fromInt(dbm) + ' dBm');
+	} else {
+		var preset = function () {
+			var _v1 = $elm$core$String$toLower(net.ab);
+			switch (_v1) {
+				case 'low':
+					return 'Low';
+				case 'medium':
+					return 'Medium';
+				case 'high':
+					return 'High';
+				default:
+					return 'Auto';
+			}
+		}();
+		return 'Power: ' + preset;
+	}
+};
+var $author$project$Main$securityLabel = function (sec) {
+	switch (sec) {
+		case 'sae-mixed':
+			return 'WPA2 / WPA3';
+		case 'sae':
+			return 'WPA3 Personal';
+		case 'psk2':
+			return 'WPA2 Personal';
+		case 'wpa3-mixed':
+			return 'WPA2/WPA3 Enterprise';
+		case 'wpa3':
+			return 'WPA3 Enterprise';
+		case 'wpa2':
+			return 'WPA2 Enterprise';
+		case 'none':
+			return 'Open';
+		default:
+			var other = sec;
+			return other;
+	}
+};
+var $author$project$Main$viewNetworkCard = F5(
+	function (expertMode, isBusy, isOnlyNetwork, confirmDelete, net) {
+		var vlanBadgeText = (net.L > 0) ? ('VLAN ' + $elm$core$String$fromInt(net.L)) : 'Default VLAN';
+		var portChips = A2(
+			$elm$core$List$map,
+			function (ap) {
+				var labelWire = $elm$core$String$isEmpty(ap.cl) ? ap.c : ap.cl;
+				return A2(
+					$elm$html$Html$span,
+					_List_fromArray(
+						[
+							$elm$html$Html$Attributes$class('chip')
+						]),
+					_List_fromArray(
+						[
+							$elm$html$Html$text(labelWire + (': ' + ap.aC))
+						]));
+			},
+			net.cs);
+		var isConfirming = _Utils_eq(
+			confirmDelete,
+			$elm$core$Maybe$Just(net.d));
+		return A2(
+			$elm$html$Html$div,
+			_List_fromArray(
+				[
+					$elm$html$Html$Attributes$class('wifi-card')
+				]),
+			_List_fromArray(
+				[
+					A2(
+					$elm$html$Html$div,
+					_List_fromArray(
+						[
+							$elm$html$Html$Attributes$class('wifi-card-head')
+						]),
+					_List_fromArray(
+						[
+							A2(
+							$elm$html$Html$div,
+							_List_fromArray(
+								[
+									$elm$html$Html$Attributes$class('wifi-card-main')
+								]),
+							_List_fromArray(
+								[
+									A2(
+									$elm$html$Html$div,
+									_List_fromArray(
+										[
+											$elm$html$Html$Attributes$class('wifi-card-title')
+										]),
+									_List_fromArray(
+										[
+											A2(
+											$elm$html$Html$strong,
+											_List_Nil,
+											_List_fromArray(
+												[
+													$elm$html$Html$text(net.d)
+												]))
+										])),
+									A2(
+									$elm$html$Html$div,
+									_List_fromArray(
+										[
+											$elm$html$Html$Attributes$class('wifi-card-meta')
+										]),
+									_List_fromArray(
+										[
+											A2(
+											$elm$html$Html$span,
+											_List_Nil,
+											_List_fromArray(
+												[
+													$elm$html$Html$text(
+													$author$project$Main$securityLabel(net.g))
+												])),
+											A2(
+											$elm$html$Html$span,
+											_List_fromArray(
+												[
+													$elm$html$Html$Attributes$class('mono')
+												]),
+											_List_fromArray(
+												[
+													$elm$html$Html$text(
+													$author$project$Main$powerDisplay(net))
+												]))
+										])),
+									expertMode ? A2(
+									$elm$html$Html$div,
+									_List_fromArray(
+										[
+											$elm$html$Html$Attributes$class('wifi-card-badges')
+										]),
+									_List_fromArray(
+										[
+											A2(
+											$elm$html$Html$span,
+											_List_fromArray(
+												[
+													$elm$html$Html$Attributes$class('pill pill-info')
+												]),
+											_List_fromArray(
+												[
+													$elm$html$Html$text(vlanBadgeText)
+												])),
+											A2(
+											$elm$html$Html$span,
+											_List_fromArray(
+												[
+													$elm$html$Html$Attributes$class('pill pill-info')
+												]),
+											_List_fromArray(
+												[
+													$elm$html$Html$text(
+													$author$project$Main$formatBands(net.v))
+												])),
+											net.X ? A2(
+											$elm$html$Html$span,
+											_List_fromArray(
+												[
+													$elm$html$Html$Attributes$class('pill pill-warn')
+												]),
+											_List_fromArray(
+												[
+													$elm$html$Html$text('Isolated')
+												])) : $elm$html$Html$text('')
+										])) : $elm$html$Html$text(''),
+									$elm$core$List$isEmpty(portChips) ? $elm$html$Html$text('') : A2(
+									$elm$html$Html$div,
+									_List_fromArray(
+										[
+											$elm$html$Html$Attributes$class('wifi-chips')
+										]),
+									portChips)
+								])),
+							A2(
+							$elm$html$Html$div,
+							_List_fromArray(
+								[
+									$elm$html$Html$Attributes$class('wifi-card-actions')
+								]),
+							_List_fromArray(
+								[
+									isConfirming ? A2(
+									$elm$html$Html$div,
+									_List_fromArray(
+										[
+											$elm$html$Html$Attributes$class('confirm-group')
+										]),
+									_List_fromArray(
+										[
+											A2(
+											$elm$html$Html$span,
+											_List_fromArray(
+												[
+													$elm$html$Html$Attributes$class('confirm-label')
+												]),
+											_List_fromArray(
+												[
+													$elm$html$Html$text('Delete network?')
+												])),
+											A2(
+											$elm$html$Html$button,
+											_List_fromArray(
+												[
+													$elm$html$Html$Attributes$type_('button'),
+													$elm$html$Html$Attributes$class('danger-btn'),
+													$elm$html$Html$Attributes$disabled(isBusy),
+													$elm$html$Html$Events$onClick(
+													$author$project$Main$ConfirmDeleteNetwork(net.d))
+												]),
+											_List_fromArray(
+												[
+													$elm$html$Html$text('Delete')
+												])),
+											A2(
+											$elm$html$Html$button,
+											_List_fromArray(
+												[
+													$elm$html$Html$Attributes$type_('button'),
+													$elm$html$Html$Attributes$class('text-link'),
+													$elm$html$Html$Events$onClick($author$project$Main$CancelDeleteNetwork)
+												]),
+											_List_fromArray(
+												[
+													$elm$html$Html$text('Cancel')
+												]))
+										])) : A2(
+									$elm$html$Html$div,
+									_List_fromArray(
+										[
+											$elm$html$Html$Attributes$class('inline-actions')
+										]),
+									_List_fromArray(
+										[
+											A2(
+											$elm$html$Html$button,
+											_List_fromArray(
+												[
+													$elm$html$Html$Attributes$type_('button'),
+													$elm$html$Html$Attributes$class('text-link'),
+													$elm$html$Html$Attributes$disabled(isBusy),
+													$elm$html$Html$Events$onClick(
+													$author$project$Main$OpenEditNetworkForm(net))
+												]),
+											_List_fromArray(
+												[
+													$elm$html$Html$text('Edit')
+												])),
+											A2(
+											$elm$html$Html$button,
+											_List_fromArray(
+												[
+													$elm$html$Html$Attributes$type_('button'),
+													$elm$html$Html$Attributes$class('text-link danger'),
+													$elm$html$Html$Attributes$disabled(isBusy || isOnlyNetwork),
+													$elm$html$Html$Attributes$title(
+													isOnlyNetwork ? 'At least one Wi-Fi network must remain configured.' : 'Delete this Wi-Fi network'),
+													$elm$html$Html$Events$onClick(
+													$author$project$Main$AskDeleteNetwork(net.d))
+												]),
+											_List_fromArray(
+												[
+													$elm$html$Html$text('Delete')
+												]))
+										]))
+								]))
+						]))
+				]));
+	});
+var $author$project$Main$CancelNetworkForm = {$: 78};
+var $author$project$Main$SubmitNetworkForm = {$: 90};
+var $author$project$Main$ToggleNetworkBand = function (a) {
+	return {$: 87, a: a};
+};
+var $author$project$Main$ToggleNetworkIsolate = {$: 89};
+var $author$project$Main$UpdateNetworkName = function (a) {
+	return {$: 79, a: a};
+};
+var $author$project$Main$UpdateNetworkPassphrase = function (a) {
+	return {$: 81, a: a};
+};
+var $author$project$Main$UpdateNetworkRadiusPort = function (a) {
+	return {$: 83, a: a};
+};
+var $author$project$Main$UpdateNetworkRadiusSecret = function (a) {
+	return {$: 84, a: a};
+};
+var $author$project$Main$UpdateNetworkRadiusServer = function (a) {
+	return {$: 82, a: a};
+};
+var $author$project$Main$UpdateNetworkSecurity = function (a) {
+	return {$: 80, a: a};
+};
+var $author$project$Main$UpdateNetworkTxpower = function (a) {
+	return {$: 85, a: a};
+};
+var $author$project$Main$UpdateNetworkTxpowerDbm = function (a) {
+	return {$: 86, a: a};
+};
+var $author$project$Main$UpdateNetworkVlan = function (a) {
+	return {$: 88, a: a};
+};
+var $author$project$Main$viewNetworkForm = F3(
+	function (expertMode, isBusy, f) {
+		var isEditing = !_Utils_eq(f.aP, $elm$core$Maybe$Nothing);
+		var passPlaceholder = (isEditing && f.aw) ? 'Leave blank to keep current' : '8–63 characters';
+		var passRequired = !(isEditing && f.aw);
+		var secretPlaceholder = (isEditing && f.ax) ? 'Leave blank to keep current' : 'RADIUS shared secret';
+		var secretRequired = !(isEditing && f.ax);
+		var headingText = function () {
+			var _v0 = f.aP;
+			if (!_v0.$) {
+				var orig = _v0.a;
+				return 'Edit Wi-Fi Network — ' + orig;
+			} else {
+				return 'Add Wi-Fi Network';
+			}
+		}();
+		return A2(
+			$elm$html$Html$div,
+			_List_fromArray(
+				[
+					$elm$html$Html$Attributes$class('network-form-panel')
+				]),
+			_List_fromArray(
+				[
+					A2(
+					$elm$html$Html$div,
+					_List_fromArray(
+						[
+							$elm$html$Html$Attributes$class('network-form-head')
+						]),
+					_List_fromArray(
+						[
+							A2(
+							$elm$html$Html$h3,
+							_List_fromArray(
+								[
+									$elm$html$Html$Attributes$class('section-title')
+								]),
+							_List_fromArray(
+								[
+									$elm$html$Html$text(headingText)
+								])),
+							A2(
+							$elm$html$Html$button,
+							_List_fromArray(
+								[
+									$elm$html$Html$Attributes$type_('button'),
+									$elm$html$Html$Attributes$class('text-link'),
+									$elm$html$Html$Events$onClick($author$project$Main$CancelNetworkForm)
+								]),
+							_List_fromArray(
+								[
+									$elm$html$Html$text('Cancel')
+								]))
+						])),
+					A2(
+					$elm$html$Html$form,
+					_List_fromArray(
+						[
+							$elm$html$Html$Attributes$class('form-grid'),
+							$elm$html$Html$Events$onSubmit($author$project$Main$SubmitNetworkForm),
+							A2($elm$html$Html$Attributes$attribute, 'autocomplete', 'off')
+						]),
+					_List_fromArray(
+						[
+							A9(
+							$author$project$Main$detailInput,
+							'net-name',
+							'Network Name (SSID)',
+							f.d,
+							'e.g. Home Wi-Fi',
+							$author$project$Main$UpdateNetworkName,
+							true,
+							$elm$core$Maybe$Nothing,
+							$elm$core$Maybe$Just(32),
+							'text'),
+							A5(
+							$author$project$Main$detailSelect,
+							'net-sec',
+							'Security',
+							f.g,
+							$author$project$Main$UpdateNetworkSecurity,
+							_List_fromArray(
+								[
+									_Utils_Tuple2('sae-mixed', 'WPA2 / WPA3 (Recommended)'),
+									_Utils_Tuple2('sae', 'WPA3 Personal'),
+									_Utils_Tuple2('psk2', 'WPA2 Personal'),
+									_Utils_Tuple2('wpa3-mixed', 'WPA2 / WPA3 Enterprise (802.1X)'),
+									_Utils_Tuple2('wpa3', 'WPA3 Enterprise (802.1X)'),
+									_Utils_Tuple2('wpa2', 'WPA2 Enterprise (802.1X)'),
+									_Utils_Tuple2('none', 'Open (No password)')
+								])),
+							$author$project$Main$isPskSecurity(f.g) ? A9(
+							$author$project$Main$detailInputMono,
+							'net-pass',
+							'Password',
+							f.n,
+							passPlaceholder,
+							$author$project$Main$UpdateNetworkPassphrase,
+							passRequired,
+							$elm$core$Maybe$Nothing,
+							$elm$core$Maybe$Just(63),
+							'password') : ($author$project$Main$isEnterpriseSecurity(f.g) ? A2(
+							$elm$html$Html$div,
+							_List_Nil,
+							_List_fromArray(
+								[
+									A9($author$project$Main$detailInputMono, 'net-radius-server', 'RADIUS Server', f.ao, '192.0.2.10 or radius.example.com', $author$project$Main$UpdateNetworkRadiusServer, true, $elm$core$Maybe$Nothing, $elm$core$Maybe$Nothing, 'text'),
+									A9($author$project$Main$detailInputMono, 'net-radius-port', 'RADIUS Port', f.H, '1812', $author$project$Main$UpdateNetworkRadiusPort, false, $elm$core$Maybe$Nothing, $elm$core$Maybe$Nothing, 'number'),
+									A9(
+									$author$project$Main$detailInputMono,
+									'net-radius-secret',
+									'RADIUS Secret',
+									f.an,
+									secretPlaceholder,
+									$author$project$Main$UpdateNetworkRadiusSecret,
+									secretRequired,
+									$elm$core$Maybe$Nothing,
+									$elm$core$Maybe$Just(128),
+									'password')
+								])) : $elm$html$Html$text('')),
+							A5(
+							$author$project$Main$detailSelect,
+							'net-txpower',
+							'Transmit Power',
+							f.ab,
+							$author$project$Main$UpdateNetworkTxpower,
+							_List_fromArray(
+								[
+									_Utils_Tuple2('auto', 'Auto'),
+									_Utils_Tuple2('low', 'Low'),
+									_Utils_Tuple2('medium', 'Medium'),
+									_Utils_Tuple2('high', 'High')
+								])),
+							expertMode ? A2(
+							$elm$html$Html$div,
+							_List_fromArray(
+								[
+									$elm$html$Html$Attributes$class('network-form-expert')
+								]),
+							_List_fromArray(
+								[
+									A9($author$project$Main$detailInputMono, 'net-txpower-dbm', 'Exact Power (dBm)', f.y, 'Optional (1–30, overrides preset)', $author$project$Main$UpdateNetworkTxpowerDbm, false, $elm$core$Maybe$Nothing, $elm$core$Maybe$Nothing, 'number'),
+									A2(
+									$elm$html$Html$div,
+									_List_fromArray(
+										[
+											$elm$html$Html$Attributes$class('detail-row')
+										]),
+									_List_fromArray(
+										[
+											A2(
+											$elm$html$Html$span,
+											_List_fromArray(
+												[
+													$elm$html$Html$Attributes$class('detail-key')
+												]),
+											_List_fromArray(
+												[
+													$elm$html$Html$text('Bands')
+												])),
+											A2(
+											$elm$html$Html$div,
+											_List_fromArray(
+												[
+													$elm$html$Html$Attributes$class('option-group')
+												]),
+											_List_fromArray(
+												[
+													A4(
+													$author$project$Main$viewToggle,
+													A2($elm$core$List$member, '2g', f.v),
+													'2.4 GHz (2g)',
+													$author$project$Main$ToggleNetworkBand('2g'),
+													false),
+													A4(
+													$author$project$Main$viewToggle,
+													A2($elm$core$List$member, '5g', f.v),
+													'5 GHz (5g)',
+													$author$project$Main$ToggleNetworkBand('5g'),
+													false),
+													A4(
+													$author$project$Main$viewToggle,
+													A2($elm$core$List$member, '6g', f.v),
+													'6 GHz (6g)',
+													$author$project$Main$ToggleNetworkBand('6g'),
+													false)
+												]))
+										])),
+									A9($author$project$Main$detailInputMono, 'net-vlan', 'VLAN ID', f.L, 'Optional (2–4094, auto-assigned if blank)', $author$project$Main$UpdateNetworkVlan, false, $elm$core$Maybe$Nothing, $elm$core$Maybe$Nothing, 'number'),
+									A2(
+									$elm$html$Html$div,
+									_List_fromArray(
+										[
+											$elm$html$Html$Attributes$class('detail-row')
+										]),
+									_List_fromArray(
+										[
+											A2(
+											$elm$html$Html$span,
+											_List_fromArray(
+												[
+													$elm$html$Html$Attributes$class('detail-key')
+												]),
+											_List_fromArray(
+												[
+													$elm$html$Html$text('Client Isolation')
+												])),
+											A2(
+											$elm$html$Html$div,
+											_List_fromArray(
+												[
+													$elm$html$Html$Attributes$class('option-group')
+												]),
+											_List_fromArray(
+												[
+													A4($author$project$Main$viewToggle, f.X, 'Isolate clients from each other', $author$project$Main$ToggleNetworkIsolate, false)
+												]))
+										]))
+								])) : $elm$html$Html$text(''),
+							A2(
+							$elm$html$Html$div,
+							_List_fromArray(
+								[
+									$elm$html$Html$Attributes$class('form-actions')
+								]),
+							_List_fromArray(
+								[
+									A2(
+									$elm$html$Html$button,
+									_List_fromArray(
+										[
+											$elm$html$Html$Attributes$type_('button'),
+											$elm$html$Html$Attributes$class('subtle-btn'),
+											$elm$html$Html$Events$onClick($author$project$Main$CancelNetworkForm),
+											$elm$html$Html$Attributes$disabled(isBusy)
+										]),
+									_List_fromArray(
+										[
+											$elm$html$Html$text('Cancel')
+										])),
+									A2(
+									$elm$html$Html$button,
+									_List_fromArray(
+										[
+											$elm$html$Html$Attributes$type_('submit'),
+											$elm$html$Html$Attributes$class('action-btn'),
+											$elm$html$Html$Attributes$disabled(isBusy)
+										]),
+									_List_fromArray(
+										[
+											$elm$html$Html$text('Save')
+										]))
+								]))
+						]))
+				]));
+	});
+var $author$project$Main$AssignNetworkPort = F3(
+	function (a, b, c) {
+		return {$: 96, a: a, b: b, c: c};
+	});
+var $author$project$Main$SubmitManualPort = function (a) {
+	return {$: 99, a: a};
+};
+var $author$project$Main$UpdateManualPortName = F2(
+	function (a, b) {
+		return {$: 97, a: a, b: b};
+	});
+var $author$project$Main$UpdateManualPortNetwork = F2(
+	function (a, b) {
+		return {$: 98, a: a, b: b};
+	});
+var $author$project$Main$portsForWire = function (wire) {
+	var assignedKeys = $elm$core$Dict$keys(wire.b6);
+	var extras = A2(
+		$elm$core$List$filter,
+		function (p) {
+			return !A2($elm$core$List$member, p, wire.bD);
+		},
+		assignedKeys);
+	return _Utils_ap(wire.bD, extras);
+};
+var $author$project$Main$viewWirePortsCard = F5(
+	function (isBusy, networks, manualInputs, manualNetworks, wire) {
+		var ports = $author$project$Main$portsForWire(wire);
+		var networkOptions = function (currentVal) {
+			return A2(
+				$elm$core$List$cons,
+				A2(
+					$elm$html$Html$option,
+					_List_fromArray(
+						[
+							$elm$html$Html$Attributes$value(''),
+							$elm$html$Html$Attributes$selected(currentVal === '')
+						]),
+					_List_fromArray(
+						[
+							$elm$html$Html$text('Default / Unassigned')
+						])),
+				A2(
+					$elm$core$List$map,
+					function (net) {
+						return A2(
+							$elm$html$Html$option,
+							_List_fromArray(
+								[
+									$elm$html$Html$Attributes$value(net.d),
+									$elm$html$Html$Attributes$selected(
+									_Utils_eq(currentVal, net.d))
+								]),
+							_List_fromArray(
+								[
+									$elm$html$Html$text(net.d)
+								]));
+					},
+					networks));
+		};
+		var manualPort = A2(
+			$elm$core$Maybe$withDefault,
+			'',
+			A2($elm$core$Dict$get, wire.c, manualInputs));
+		var manualNet = A2(
+			$elm$core$Maybe$withDefault,
+			'',
+			A2($elm$core$Dict$get, wire.c, manualNetworks));
+		return A2(
+			$elm$html$Html$div,
+			_List_fromArray(
+				[
+					$elm$html$Html$Attributes$class('port-wire-card')
+				]),
+			_List_fromArray(
+				[
+					A2(
+					$elm$html$Html$div,
+					_List_fromArray(
+						[
+							$elm$html$Html$Attributes$class('port-wire-head')
+						]),
+					_List_fromArray(
+						[
+							A2(
+							$elm$html$Html$div,
+							_List_fromArray(
+								[
+									$elm$html$Html$Attributes$class('port-wire-title')
+								]),
+							_List_fromArray(
+								[
+									A2(
+									$elm$html$Html$strong,
+									_List_fromArray(
+										[
+											$elm$html$Html$Attributes$class('mono')
+										]),
+									_List_fromArray(
+										[
+											$elm$html$Html$text(
+											A2($author$project$Main$wireDisplayName, wire.d, wire.c))
+										])),
+									((!$elm$core$String$isEmpty(wire.d)) && (!_Utils_eq(wire.d, wire.c))) ? A2(
+									$elm$html$Html$span,
+									_List_fromArray(
+										[
+											$elm$html$Html$Attributes$class('row-sub mono')
+										]),
+									_List_fromArray(
+										[
+											$elm$html$Html$text(wire.c)
+										])) : $elm$html$Html$text(''),
+									wire.aI ? A2(
+									$elm$html$Html$span,
+									_List_fromArray(
+										[
+											$elm$html$Html$Attributes$class('pill pill-ok')
+										]),
+									_List_fromArray(
+										[
+											$elm$html$Html$text('online')
+										])) : A2(
+									$elm$html$Html$span,
+									_List_fromArray(
+										[
+											$elm$html$Html$Attributes$class('pill pill-info')
+										]),
+									_List_fromArray(
+										[
+											$elm$html$Html$text('offline')
+										]))
+								])),
+							A2(
+							$elm$html$Html$div,
+							_List_fromArray(
+								[
+									$elm$html$Html$Attributes$class('port-wire-meta mono')
+								]),
+							_List_fromArray(
+								[
+									function () {
+									var _v0 = wire.bi;
+									if (!_v0.$) {
+										var b = _v0.a;
+										return A2(
+											$elm$html$Html$span,
+											_List_Nil,
+											_List_fromArray(
+												[
+													$elm$html$Html$text(b)
+												]));
+									} else {
+										return $elm$html$Html$text('');
+									}
+								}(),
+									function () {
+									var _v1 = wire.ac;
+									if (!_v1.$) {
+										var wp = _v1.a;
+										return A2(
+											$elm$html$Html$span,
+											_List_Nil,
+											_List_fromArray(
+												[
+													$elm$html$Html$text('WAN: ' + wp)
+												]));
+									} else {
+										return $elm$html$Html$text('');
+									}
+								}()
+								]))
+						])),
+					$elm$core$List$isEmpty(ports) ? A2(
+					$elm$html$Html$div,
+					_List_fromArray(
+						[
+							$elm$html$Html$Attributes$class('row-sub')
+						]),
+					_List_fromArray(
+						[
+							$elm$html$Html$text('No Ethernet ports discovered yet.')
+						])) : A2(
+					$elm$html$Html$div,
+					_List_fromArray(
+						[
+							$elm$html$Html$Attributes$class('port-grid')
+						]),
+					A2(
+						$elm$core$List$map,
+						function (p) {
+							var selectId = 'port-' + (wire.c + ('-' + p));
+							var currentNet = A2(
+								$elm$core$Maybe$withDefault,
+								'',
+								A2($elm$core$Dict$get, p, wire.b6));
+							return A2(
+								$elm$html$Html$div,
+								_List_fromArray(
+									[
+										$elm$html$Html$Attributes$class('port-cell')
+									]),
+								_List_fromArray(
+									[
+										A2(
+										$elm$html$Html$label,
+										_List_fromArray(
+											[
+												$elm$html$Html$Attributes$class('port-label'),
+												$elm$html$Html$Attributes$for(selectId)
+											]),
+										_List_fromArray(
+											[
+												$elm$html$Html$text(p)
+											])),
+										A2(
+										$elm$html$Html$select,
+										_List_fromArray(
+											[
+												$elm$html$Html$Attributes$id(selectId),
+												$elm$html$Html$Attributes$class('port-select'),
+												$elm$html$Html$Attributes$value(currentNet),
+												$elm$html$Html$Attributes$disabled(isBusy),
+												$elm$html$Html$Events$onInput(
+												A2($author$project$Main$AssignNetworkPort, wire.c, p))
+											]),
+										networkOptions(currentNet))
+									]));
+						},
+						ports)),
+					$elm$core$List$isEmpty(wire.bD) ? A2(
+					$elm$html$Html$form,
+					_List_fromArray(
+						[
+							$elm$html$Html$Attributes$class('manual-port-form'),
+							$elm$html$Html$Events$onSubmit(
+							$author$project$Main$SubmitManualPort(wire.c)),
+							A2($elm$html$Html$Attributes$attribute, 'autocomplete', 'off')
+						]),
+					_List_fromArray(
+						[
+							A2(
+							$elm$html$Html$div,
+							_List_fromArray(
+								[
+									$elm$html$Html$Attributes$class('manual-port-field')
+								]),
+							_List_fromArray(
+								[
+									A2(
+									$elm$html$Html$label,
+									_List_fromArray(
+										[
+											$elm$html$Html$Attributes$class('port-label'),
+											$elm$html$Html$Attributes$for('manual-port-' + wire.c)
+										]),
+									_List_fromArray(
+										[
+											$elm$html$Html$text('Assign port by name')
+										])),
+									A2(
+									$elm$html$Html$input,
+									_List_fromArray(
+										[
+											$elm$html$Html$Attributes$id('manual-port-' + wire.c),
+											$elm$html$Html$Attributes$type_('text'),
+											$elm$html$Html$Attributes$class('compact-input'),
+											$elm$html$Html$Attributes$placeholder('e.g. lan1'),
+											$elm$html$Html$Attributes$value(manualPort),
+											$elm$html$Html$Events$onInput(
+											$author$project$Main$UpdateManualPortName(wire.c)),
+											$elm$html$Html$Attributes$required(true)
+										]),
+									_List_Nil)
+								])),
+							A2(
+							$elm$html$Html$div,
+							_List_fromArray(
+								[
+									$elm$html$Html$Attributes$class('manual-port-field')
+								]),
+							_List_fromArray(
+								[
+									A2(
+									$elm$html$Html$label,
+									_List_fromArray(
+										[
+											$elm$html$Html$Attributes$class('port-label'),
+											$elm$html$Html$Attributes$for('manual-net-' + wire.c)
+										]),
+									_List_fromArray(
+										[
+											$elm$html$Html$text('Network')
+										])),
+									A2(
+									$elm$html$Html$select,
+									_List_fromArray(
+										[
+											$elm$html$Html$Attributes$id('manual-net-' + wire.c),
+											$elm$html$Html$Attributes$class('port-select'),
+											$elm$html$Html$Attributes$value(manualNet),
+											$elm$html$Html$Events$onInput(
+											$author$project$Main$UpdateManualPortNetwork(wire.c))
+										]),
+									networkOptions(manualNet))
+								])),
+							A2(
+							$elm$html$Html$button,
+							_List_fromArray(
+								[
+									$elm$html$Html$Attributes$type_('submit'),
+									$elm$html$Html$Attributes$class('subtle-btn'),
+									$elm$html$Html$Attributes$disabled(isBusy)
+								]),
+							_List_fromArray(
+								[
+									$elm$html$Html$text('Assign')
+								]))
+						])) : $elm$html$Html$text('')
+				]));
+	});
+var $author$project$Main$viewWifiTab = function (model) {
+	var loadedSnap = function () {
+		var _v4 = model.i;
+		if (_v4.$ === 2) {
+			var s = _v4.a;
+			return $elm$core$Maybe$Just(s);
+		} else {
+			return $elm$core$Maybe$Nothing;
+		}
+	}();
+	var isBusy = model.a > 0;
+	return A2(
+		$elm$html$Html$div,
+		_List_Nil,
+		_List_fromArray(
+			[
+				A2(
+				$elm$html$Html$section,
+				_List_fromArray(
+					[
+						$elm$html$Html$Attributes$class('section'),
+						A2($elm$html$Html$Attributes$attribute, 'aria-label', 'Wi-Fi networks')
+					]),
+				_List_fromArray(
+					[
+						A2(
+						$elm$html$Html$div,
+						_List_fromArray(
+							[
+								$elm$html$Html$Attributes$class('section-head')
+							]),
+						_List_fromArray(
+							[
+								A2(
+								$elm$html$Html$h2,
+								_List_fromArray(
+									[
+										$elm$html$Html$Attributes$class('section-title')
+									]),
+								_List_fromArray(
+									[
+										$elm$html$Html$text('Wi-Fi Networks')
+									])),
+								A2(
+								$elm$html$Html$div,
+								_List_fromArray(
+									[
+										$elm$html$Html$Attributes$class('head-actions')
+									]),
+								_List_fromArray(
+									[
+										A2(
+										$elm$html$Html$button,
+										_List_fromArray(
+											[
+												$elm$html$Html$Attributes$type_('button'),
+												$elm$html$Html$Attributes$class('text-link'),
+												$elm$html$Html$Events$onClick($author$project$Main$RefreshNetworks),
+												$elm$html$Html$Attributes$disabled(isBusy)
+											]),
+										_List_fromArray(
+											[
+												$elm$html$Html$text('Refresh')
+											])),
+										_Utils_eq(model.R, $elm$core$Maybe$Nothing) ? A2(
+										$elm$html$Html$button,
+										_List_fromArray(
+											[
+												$elm$html$Html$Attributes$type_('button'),
+												$elm$html$Html$Attributes$class('subtle-btn'),
+												$elm$html$Html$Events$onClick($author$project$Main$OpenNewNetworkForm),
+												$elm$html$Html$Attributes$disabled(isBusy)
+											]),
+										_List_fromArray(
+											[
+												$elm$html$Html$text('+ Add Wi-Fi Network')
+											])) : $elm$html$Html$text('')
+									]))
+							])),
+						function () {
+						var _v0 = model.R;
+						if (!_v0.$) {
+							var form = _v0.a;
+							return A3($author$project$Main$viewNetworkForm, model.k, isBusy, form);
+						} else {
+							return $elm$html$Html$text('');
+						}
+					}(),
+						function () {
+						var _v1 = model.i;
+						switch (_v1.$) {
+							case 0:
+								return A2(
+									$elm$html$Html$div,
+									_List_fromArray(
+										[
+											$elm$html$Html$Attributes$class('empty-line')
+										]),
+									_List_fromArray(
+										[
+											$elm$html$Html$text('Loading Wi-Fi networks…')
+										]));
+							case 1:
+								return A2(
+									$elm$html$Html$div,
+									_List_fromArray(
+										[
+											$elm$html$Html$Attributes$class('empty-line')
+										]),
+									_List_fromArray(
+										[
+											$elm$html$Html$text('Loading Wi-Fi networks…')
+										]));
+							case 3:
+								var err = _v1.a;
+								return A2(
+									$elm$html$Html$div,
+									_List_fromArray(
+										[
+											$elm$html$Html$Attributes$class('empty-line')
+										]),
+									_List_fromArray(
+										[
+											$elm$html$Html$text(err)
+										]));
+							default:
+								var snap = _v1.a;
+								if ($elm$core$List$isEmpty(snap.i)) {
+									return A2(
+										$elm$html$Html$div,
+										_List_fromArray(
+											[
+												$elm$html$Html$Attributes$class('empty-line')
+											]),
+										_List_fromArray(
+											[
+												$elm$html$Html$text('No Wi-Fi networks configured yet.')
+											]));
+								} else {
+									var isOnlyNetwork = $elm$core$List$length(snap.i) <= 1;
+									return A2(
+										$elm$html$Html$div,
+										_List_fromArray(
+											[
+												$elm$html$Html$Attributes$class('wifi-card-list')
+											]),
+										A2(
+											$elm$core$List$map,
+											A4($author$project$Main$viewNetworkCard, model.k, isBusy, isOnlyNetwork, model.P),
+											snap.i));
+								}
+						}
+					}()
+					])),
+				A2(
+				$elm$html$Html$section,
+				_List_fromArray(
+					[
+						$elm$html$Html$Attributes$class('section'),
+						A2($elm$html$Html$Attributes$attribute, 'aria-label', 'Ethernet port assignment')
+					]),
+				_List_fromArray(
+					[
+						A2(
+						$elm$html$Html$div,
+						_List_fromArray(
+							[
+								$elm$html$Html$Attributes$class('section-head')
+							]),
+						_List_fromArray(
+							[
+								A2(
+								$elm$html$Html$h2,
+								_List_fromArray(
+									[
+										$elm$html$Html$Attributes$class('section-title')
+									]),
+								_List_fromArray(
+									[
+										$elm$html$Html$text('Ethernet Port Assignment')
+									]))
+							])),
+						function () {
+						if (loadedSnap.$ === 1) {
+							var _v3 = model.i;
+							if (_v3.$ === 3) {
+								var err = _v3.a;
+								return A2(
+									$elm$html$Html$div,
+									_List_fromArray(
+										[
+											$elm$html$Html$Attributes$class('empty-line')
+										]),
+									_List_fromArray(
+										[
+											$elm$html$Html$text(err)
+										]));
+							} else {
+								return A2(
+									$elm$html$Html$div,
+									_List_fromArray(
+										[
+											$elm$html$Html$Attributes$class('empty-line')
+										]),
+									_List_fromArray(
+										[
+											$elm$html$Html$text('Loading Ethernet ports…')
+										]));
+							}
+						} else {
+							var snap = loadedSnap.a;
+							return $elm$core$List$isEmpty(snap.A) ? A2(
+								$elm$html$Html$div,
+								_List_fromArray(
+									[
+										$elm$html$Html$Attributes$class('empty-line')
+									]),
+								_List_fromArray(
+									[
+										$elm$html$Html$text('No WIREs enrolled yet.')
+									])) : A2(
+								$elm$html$Html$div,
+								_List_Nil,
+								A2(
+									$elm$core$List$map,
+									A4($author$project$Main$viewWirePortsCard, isBusy, snap.i, model.az, model.a3),
+									snap.A));
+						}
+					}()
+					]))
+			]));
+};
 var $author$project$Main$viewBody = function (model) {
-	var _v0 = model.O;
+	var _v0 = model.aa;
 	switch (_v0.$) {
 		case 2:
 			var snap = _v0.a;
-			var _v1 = snap.n;
+			var _v1 = snap.q;
 			if (_v1.$ === 1) {
 				return A2($author$project$Main$viewSetupView, snap, model);
 			} else {
@@ -17652,20 +20118,26 @@ var $author$project$Main$viewBody = function (model) {
 							_List_fromArray(
 								[
 									function () {
-									var _v2 = model.aF;
-									switch (_v2) {
-										case 0:
-											return A3($author$project$Main$viewOverviewTab, gen, snap, model);
-										case 1:
-											return $author$project$Main$viewFabricTab(model);
-										case 2:
-											return $author$project$Main$viewRfTab(model);
-										case 3:
-											return $author$project$Main$viewUpgradesTab(model);
-										case 4:
-											return $author$project$Main$viewHealthTab(model);
-										default:
-											return $author$project$Main$viewClusterTab(model);
+									if ((!model.k) && $author$project$Main$isExpertOnlyTab(model.N)) {
+										return A3($author$project$Main$viewOverviewTab, gen, snap, model);
+									} else {
+										var _v2 = model.N;
+										switch (_v2) {
+											case 0:
+												return A3($author$project$Main$viewOverviewTab, gen, snap, model);
+											case 1:
+												return $author$project$Main$viewWifiTab(model);
+											case 2:
+												return $author$project$Main$viewFabricTab(model);
+											case 3:
+												return $author$project$Main$viewRfTab(model);
+											case 4:
+												return $author$project$Main$viewUpgradesTab(model);
+											case 5:
+												return $author$project$Main$viewHealthTab(model);
+											default:
+												return $author$project$Main$viewClusterTab(model);
+										}
 									}
 								}()
 								]))
@@ -17752,7 +20224,7 @@ var $author$project$Main$viewFeedback = function (maybeFb) {
 	} else {
 		var fb = maybeFb.a;
 		var kindClass = function () {
-			var _v1 = fb.bm;
+			var _v1 = fb.bI;
 			switch (_v1) {
 				case 0:
 					return 'feedback-bar ok';
@@ -17780,7 +20252,7 @@ var $author$project$Main$viewFeedback = function (maybeFb) {
 						]),
 					_List_fromArray(
 						[
-							$elm$html$Html$text(fb.aN)
+							$elm$html$Html$text(fb.a4)
 						])),
 					A2(
 					$elm$html$Html$div,
@@ -17807,6 +20279,8 @@ var $author$project$Main$viewFeedback = function (maybeFb) {
 				]));
 	}
 };
+var $author$project$Main$OpenAlertsBadge = {$: 4};
+var $author$project$Main$ToggleExpertMode = {$: 3};
 var $author$project$Main$clusterRoleText = function (state) {
 	if (state.$ === 2) {
 		var c = state.a;
@@ -17818,8 +20292,8 @@ var $author$project$Main$clusterRoleText = function (state) {
 var $elm$html$Html$h1 = _VirtualDom_node('h1');
 var $elm$html$Html$header = _VirtualDom_node('header');
 var $author$project$Main$viewHeader = function (model) {
-	var pendingCount = $author$project$Main$pendingWireCount(model.p);
-	var clusterRoleLabel = $author$project$Main$clusterRoleText(model.m);
+	var pendingCount = $author$project$Main$pendingWireCount(model.m);
+	var clusterRoleLabel = $author$project$Main$clusterRoleText(model.t);
 	var clusterRoleClass = function () {
 		switch (clusterRoleLabel) {
 			case 'leader':
@@ -17849,7 +20323,7 @@ var $author$project$Main$viewHeader = function (model) {
 						$elm$html$Html$text('headwires')
 					])),
 				function () {
-				var _v0 = model.O;
+				var _v0 = model.aa;
 				switch (_v0.$) {
 					case 1:
 						return A2(
@@ -17926,7 +20400,7 @@ var $author$project$Main$viewHeader = function (model) {
 					default:
 						var snap = _v0.a;
 						var genText = function () {
-							var _v1 = snap.n;
+							var _v1 = snap.q;
 							if (!_v1.$) {
 								var g = _v1.a;
 								return 'gen ' + $elm$core$String$fromInt(g);
@@ -17934,7 +20408,7 @@ var $author$project$Main$viewHeader = function (model) {
 								return 'setup required';
 							}
 						}();
-						var connCount = $elm$core$List$length(snap.aK);
+						var connCount = $elm$core$List$length(snap.a0);
 						var connText = (!connCount) ? 'no wire' : ($elm$core$String$fromInt(connCount) + (' wire' + $author$project$Main$plural(connCount)));
 						return A2(
 							$elm$html$Html$div,
@@ -17954,46 +20428,68 @@ var $author$project$Main$viewHeader = function (model) {
 										[
 											$elm$html$Html$text(connText + (' · ' + genText))
 										])),
-									((!_Utils_eq(snap.n, $elm$core$Maybe$Nothing)) && (pendingCount > 0)) ? A2(
+									((!_Utils_eq(snap.q, $elm$core$Maybe$Nothing)) && (pendingCount > 0)) ? A2(
 									$elm$html$Html$button,
 									_List_fromArray(
 										[
 											$elm$html$Html$Attributes$type_('button'),
 											$elm$html$Html$Attributes$class('badge badge-btn badge-warn'),
 											$elm$html$Html$Events$onClick(
-											$author$project$Main$SelectTab(1))
+											$author$project$Main$SelectTab(
+												model.k ? 2 : 0))
 										]),
 									_List_fromArray(
 										[
 											$elm$html$Html$text(
 											$elm$core$String$fromInt(pendingCount) + ' pending')
 										])) : $elm$html$Html$text(''),
-									((!_Utils_eq(snap.n, $elm$core$Maybe$Nothing)) && (model.D > 0)) ? A2(
+									((!_Utils_eq(snap.q, $elm$core$Maybe$Nothing)) && (model.M > 0)) ? A2(
 									$elm$html$Html$button,
 									_List_fromArray(
 										[
 											$elm$html$Html$Attributes$type_('button'),
 											$elm$html$Html$Attributes$class('badge badge-btn badge-err'),
-											$elm$html$Html$Events$onClick(
-											$author$project$Main$SelectTab(4))
+											$elm$html$Html$Events$onClick($author$project$Main$OpenAlertsBadge)
 										]),
 									_List_fromArray(
 										[
 											$elm$html$Html$text(
-											$elm$core$String$fromInt(model.D) + (' alert' + $author$project$Main$plural(model.D)))
+											$elm$core$String$fromInt(model.M) + (' alert' + $author$project$Main$plural(model.M)))
 										])) : $elm$html$Html$text(''),
-									(!_Utils_eq(snap.n, $elm$core$Maybe$Nothing)) ? A2(
+									((!_Utils_eq(snap.q, $elm$core$Maybe$Nothing)) && model.k) ? A2(
 									$elm$html$Html$button,
 									_List_fromArray(
 										[
 											$elm$html$Html$Attributes$type_('button'),
 											$elm$html$Html$Attributes$class(clusterRoleClass),
 											$elm$html$Html$Events$onClick(
-											$author$project$Main$SelectTab(5))
+											$author$project$Main$SelectTab(6))
 										]),
 									_List_fromArray(
 										[
 											$elm$html$Html$text(clusterRoleLabel)
+										])) : $elm$html$Html$text(''),
+									(!_Utils_eq(snap.q, $elm$core$Maybe$Nothing)) ? A2(
+									$elm$html$Html$button,
+									_List_fromArray(
+										[
+											$elm$html$Html$Attributes$type_('button'),
+											$elm$html$Html$Attributes$classList(
+											_List_fromArray(
+												[
+													_Utils_Tuple2('expert-toggle', true),
+													_Utils_Tuple2('is-active', model.k)
+												])),
+											A2(
+											$elm$html$Html$Attributes$attribute,
+											'aria-pressed',
+											model.k ? 'true' : 'false'),
+											$elm$html$Html$Events$onClick($author$project$Main$ToggleExpertMode)
+										]),
+									_List_fromArray(
+										[
+											$elm$html$Html$text(
+											model.k ? '[x] Expert' : '[ ] Expert')
 										])) : $elm$html$Html$text('')
 								]));
 				}
@@ -18022,6 +20518,6 @@ var $author$project$Main$view = function (model) {
 			]));
 };
 var $author$project$Main$main = $elm$browser$Browser$element(
-	{dC: $author$project$Main$init, dQ: $author$project$Main$subscriptions, dT: $author$project$Main$update, dU: $author$project$Main$view});
+	{dW: $author$project$Main$init, d8: $author$project$Main$subscriptions, eb: $author$project$Main$update, ec: $author$project$Main$view});
 _Platform_export({'Main':{'init':$author$project$Main$main(
 	$elm$json$Json$Decode$succeed(0))(0)}});}(this));

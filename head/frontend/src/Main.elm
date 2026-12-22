@@ -94,6 +94,7 @@ upgradePollIntervalMs =
 
 type Tab
     = OverviewTab
+    | WifiTab
     | FabricTab
     | RfTab
     | UpgradesTab
@@ -469,6 +470,52 @@ type alias ClusterStatus =
 
 
 
+-- NETWORKS & PORTS TYPES
+
+
+type alias NetworkAssignedPort =
+    { wireId : String
+    , wireName : String
+    , portName : String
+    }
+
+
+type alias NetworkSummary =
+    { name : String
+    , vlan : Int
+    , vlanName : Maybe String
+    , security : String
+    , hasPassphrase : Bool
+    , radiusServer : Maybe String
+    , radiusPort : Maybe Int
+    , hasRadiusSecret : Bool
+    , txpower : String
+    , txpowerDbm : Maybe Int
+    , bands : List String
+    , isolate : Bool
+    , assignedPorts : List NetworkAssignedPort
+    }
+
+
+type alias NetworkWireSummary =
+    { wireId : String
+    , name : String
+    , board : Maybe String
+    , connected : Bool
+    , wanPort : Maybe String
+    , availablePorts : List String
+    , portAssignments : Dict String String
+    }
+
+
+type alias NetworksSnapshot =
+    { generation : Maybe Int
+    , networks : List NetworkSummary
+    , wires : List NetworkWireSummary
+    }
+
+
+
 -- FORM TYPES
 
 
@@ -553,6 +600,24 @@ type alias RemoveConfirm =
     }
 
 
+type alias NetworkForm =
+    { originalName : Maybe String
+    , name : String
+    , security : String
+    , passphrase : String
+    , hasPassphrase : Bool
+    , radiusServer : String
+    , radiusPort : String
+    , radiusSecret : String
+    , hasRadiusSecret : Bool
+    , txpower : String
+    , txpowerDbm : String
+    , vlan : String
+    , bands : List String
+    , isolate : Bool
+    }
+
+
 
 -- MODEL
 
@@ -560,6 +625,7 @@ type alias RemoveConfirm =
 type alias Model =
     { status : LoadState StatusSnapshot
     , activeTab : Tab
+    , expertMode : Bool
     , selectedWire : String
     , formsInitialized : Bool
     , inFlight : Int
@@ -587,6 +653,11 @@ type alias Model =
     , addMemberForm : AddMemberForm
     , promoteVoterIds : String
     , activeAlertCount : Int
+    , networks : LoadState NetworksSnapshot
+    , networkForm : Maybe NetworkForm
+    , confirmDeleteNetwork : Maybe String
+    , manualPortInputs : Dict String String
+    , manualPortNetworks : Dict String String
     }
 
 
@@ -664,10 +735,30 @@ initialAddMemberForm =
     }
 
 
+initialNetworkForm : NetworkForm
+initialNetworkForm =
+    { originalName = Nothing
+    , name = ""
+    , security = "sae-mixed"
+    , passphrase = ""
+    , hasPassphrase = False
+    , radiusServer = ""
+    , radiusPort = "1812"
+    , radiusSecret = ""
+    , hasRadiusSecret = False
+    , txpower = "auto"
+    , txpowerDbm = ""
+    , vlan = ""
+    , bands = []
+    , isolate = False
+    }
+
+
 init : () -> ( Model, Cmd Msg )
 init _ =
     ( { status = Loading
       , activeTab = OverviewTab
+      , expertMode = False
       , selectedWire = ""
       , formsInitialized = False
       , inFlight = 1
@@ -695,6 +786,11 @@ init _ =
       , addMemberForm = initialAddMemberForm
       , promoteVoterIds = ""
       , activeAlertCount = 0
+      , networks = NotAsked
+      , networkForm = Nothing
+      , confirmDeleteNetwork = Nothing
+      , manualPortInputs = Dict.empty
+      , manualPortNetworks = Dict.empty
       }
     , fetchStatus SyncAll
     )
@@ -719,10 +815,13 @@ type Msg
     = NoOp
     | DismissFeedback
     | SelectTab Tab
+    | ToggleExpertMode
+    | OpenAlertsBadge
     | RetryStatus
     | SelectWire String
       -- Data responses
     | GotStatus SyncMode (Result ApiError StatusSnapshot)
+    | GotNetworks (Result ApiError NetworksSnapshot)
     | GotIntentHistory (Result ApiError (List IntentGeneration))
     | GotTailscale (Result ApiError TailscaleLive)
     | GotFabric (Result ApiError FabricStatus)
@@ -791,6 +890,33 @@ type Msg
     | UpdateCellMetric String
     | SubmitCellular
     | GotCellularUpdateResult Bool (Result ApiError Int)
+      -- Wi-Fi Networks & Ports
+    | RefreshNetworks
+    | OpenNewNetworkForm
+    | OpenEditNetworkForm NetworkSummary
+    | CancelNetworkForm
+    | UpdateNetworkName String
+    | UpdateNetworkSecurity String
+    | UpdateNetworkPassphrase String
+    | UpdateNetworkRadiusServer String
+    | UpdateNetworkRadiusPort String
+    | UpdateNetworkRadiusSecret String
+    | UpdateNetworkTxpower String
+    | UpdateNetworkTxpowerDbm String
+    | ToggleNetworkBand String
+    | UpdateNetworkVlan String
+    | ToggleNetworkIsolate
+    | SubmitNetworkForm
+    | GotSaveNetworkResult (Result ApiError ( Int, String ))
+    | AskDeleteNetwork String
+    | CancelDeleteNetwork
+    | ConfirmDeleteNetwork String
+    | GotDeleteNetworkResult String (Result ApiError Int)
+    | AssignNetworkPort String String String
+    | UpdateManualPortName String String
+    | UpdateManualPortNetwork String String
+    | SubmitManualPort String
+    | GotAssignPortResult String String (Maybe String) (Result ApiError Int)
       -- Fabric & Backhaul
     | RefreshFabric
     | ApproveWire String
@@ -870,12 +996,50 @@ update msg model =
                         , confirmRollbackGen = Nothing
                         , confirmRevokeWire = Nothing
                         , confirmRemoveMember = Nothing
+                        , confirmDeleteNetwork = Nothing
                     }
 
                 ( refreshedModel, cmd ) =
                     loadTabData tab nextModel
             in
             ( refreshedModel, cmd )
+
+        ToggleExpertMode ->
+            let
+                nextExpert =
+                    not model.expertMode
+
+                nextTab =
+                    if not nextExpert && isExpertOnlyTab model.activeTab then
+                        OverviewTab
+
+                    else
+                        model.activeTab
+            in
+            ( { model
+                | expertMode = nextExpert
+                , activeTab = nextTab
+                , confirmRollbackGen = Nothing
+                , confirmRevokeWire = Nothing
+                , confirmRemoveMember = Nothing
+                , confirmDeleteNetwork = Nothing
+              }
+            , Cmd.none
+            )
+
+        OpenAlertsBadge ->
+            let
+                nextModel =
+                    { model
+                        | expertMode = True
+                        , activeTab = HealthTab
+                        , confirmRollbackGen = Nothing
+                        , confirmRevokeWire = Nothing
+                        , confirmRemoveMember = Nothing
+                        , confirmDeleteNetwork = Nothing
+                    }
+            in
+            loadTabData HealthTab nextModel
 
         RetryStatus ->
             ( { model
@@ -962,6 +1126,7 @@ update msg model =
                                 [ fetchIntentHistory
                                 , fetchTailscale synced.selectedWire
                                 , fetchFabric
+                                , fetchNetworks
                                 , fetchAlerts synced.showAckedAlerts
                                 , fetchCluster
                                 ]
@@ -975,6 +1140,7 @@ update msg model =
                                     | intentHistory = Loading
                                     , tsLive = Loading
                                     , fabric = Loading
+                                    , networks = Loading
                                     , alerts = Loading
                                     , cluster = Loading
                                     , inFlight = synced.inFlight + List.length initialCmds
@@ -984,6 +1150,18 @@ update msg model =
                                 synced
                     in
                     ( configuredModel, Cmd.batch initialCmds )
+
+        GotNetworks result ->
+            let
+                m =
+                    decInFlight model
+            in
+            case result of
+                Ok snap ->
+                    ( { m | networks = Loaded snap }, Cmd.none )
+
+                Err err ->
+                    ( { m | networks = Failed (formatApiError "Wi-Fi networks" err) }, Cmd.none )
 
         GotIntentHistory result ->
             let
@@ -1210,15 +1388,20 @@ update msg model =
 
         -- Overview actions
         RefreshOverview ->
+            let
+                cmds =
+                    [ fetchStatus SyncNone
+                    , fetchFabric
+                    , fetchNetworks
+                    , fetchIntentHistory
+                    , fetchTailscale model.selectedWire
+                    ]
+            in
             ( { model
-                | inFlight = model.inFlight + 3
+                | inFlight = model.inFlight + List.length cmds
                 , tsLive = Loading
               }
-            , Cmd.batch
-                [ fetchStatus SyncNone
-                , fetchIntentHistory
-                , fetchTailscale model.selectedWire
-                ]
+            , Cmd.batch cmds
             )
 
         RefreshIntentHistory ->
@@ -1621,6 +1804,330 @@ update msg model =
                     , Cmd.none
                     )
 
+        -- Wi-Fi Networks & Ports
+        RefreshNetworks ->
+            ( { model
+                | inFlight = model.inFlight + 1
+                , networks = keepLoadedOrLoading model.networks
+              }
+            , fetchNetworks
+            )
+
+        OpenNewNetworkForm ->
+            ( { model
+                | networkForm = Just initialNetworkForm
+                , confirmDeleteNetwork = Nothing
+              }
+            , Cmd.none
+            )
+
+        OpenEditNetworkForm net ->
+            let
+                preset =
+                    if List.member net.txpower [ "auto", "low", "medium", "high" ] then
+                        net.txpower
+
+                    else
+                        "auto"
+
+                radPort =
+                    case net.radiusPort of
+                        Just p ->
+                            String.fromInt p
+
+                        Nothing ->
+                            if isEnterpriseSecurity net.security then
+                                "1812"
+
+                            else
+                                ""
+            in
+            ( { model
+                | networkForm =
+                    Just
+                        { originalName = Just net.name
+                        , name = net.name
+                        , security = net.security
+                        , passphrase = ""
+                        , hasPassphrase = net.hasPassphrase
+                        , radiusServer = Maybe.withDefault "" net.radiusServer
+                        , radiusPort = radPort
+                        , radiusSecret = ""
+                        , hasRadiusSecret = net.hasRadiusSecret
+                        , txpower = preset
+                        , txpowerDbm = net.txpowerDbm |> Maybe.map String.fromInt |> Maybe.withDefault ""
+                        , vlan =
+                            if net.vlan > 0 then
+                                String.fromInt net.vlan
+
+                            else
+                                ""
+                        , bands = net.bands
+                        , isolate = net.isolate
+                        }
+                , confirmDeleteNetwork = Nothing
+              }
+            , Cmd.none
+            )
+
+        CancelNetworkForm ->
+            ( { model | networkForm = Nothing }, Cmd.none )
+
+        UpdateNetworkName v ->
+            ( updateNetworkForm (\f -> { f | name = v }) model, Cmd.none )
+
+        UpdateNetworkSecurity v ->
+            ( updateNetworkForm
+                (\f ->
+                    { f
+                        | security = v
+                        , passphrase =
+                            if isPskSecurity v then
+                                f.passphrase
+
+                            else
+                                ""
+                        , radiusSecret =
+                            if isEnterpriseSecurity v then
+                                f.radiusSecret
+
+                            else
+                                ""
+                        , radiusPort =
+                            if isEnterpriseSecurity v && String.isEmpty (String.trim f.radiusPort) then
+                                "1812"
+
+                            else
+                                f.radiusPort
+                    }
+                )
+                model
+            , Cmd.none
+            )
+
+        UpdateNetworkPassphrase v ->
+            ( updateNetworkForm (\f -> { f | passphrase = v }) model, Cmd.none )
+
+        UpdateNetworkRadiusServer v ->
+            ( updateNetworkForm (\f -> { f | radiusServer = v }) model, Cmd.none )
+
+        UpdateNetworkRadiusPort v ->
+            ( updateNetworkForm (\f -> { f | radiusPort = v }) model, Cmd.none )
+
+        UpdateNetworkRadiusSecret v ->
+            ( updateNetworkForm (\f -> { f | radiusSecret = v }) model, Cmd.none )
+
+        UpdateNetworkTxpower v ->
+            ( updateNetworkForm (\f -> { f | txpower = v, txpowerDbm = "" }) model, Cmd.none )
+
+        UpdateNetworkTxpowerDbm v ->
+            ( updateNetworkForm (\f -> { f | txpowerDbm = v }) model, Cmd.none )
+
+        ToggleNetworkBand band ->
+            ( updateNetworkForm
+                (\f ->
+                    let
+                        nextBands =
+                            if List.member band f.bands then
+                                List.filter (\b -> b /= band) f.bands
+
+                            else
+                                [ "2g", "5g", "6g" ]
+                                    |> List.filter (\b -> b == band || List.member b f.bands)
+                    in
+                    { f | bands = nextBands }
+                )
+                model
+            , Cmd.none
+            )
+
+        UpdateNetworkVlan v ->
+            ( updateNetworkForm (\f -> { f | vlan = v }) model, Cmd.none )
+
+        ToggleNetworkIsolate ->
+            ( updateNetworkForm (\f -> { f | isolate = not f.isolate }) model, Cmd.none )
+
+        SubmitNetworkForm ->
+            case model.networkForm of
+                Nothing ->
+                    ( model, Cmd.none )
+
+                Just form ->
+                    case validateNetworkForm form of
+                        Err errMsg ->
+                            ( { model | feedback = Just (Feedback FeedbackErr errMsg) }
+                            , Cmd.none
+                            )
+
+                        Ok () ->
+                            ( { model
+                                | inFlight = model.inFlight + 1
+                                , feedback = Just (Feedback FeedbackInfo ("Saving Wi-Fi network " ++ String.trim form.name ++ "…"))
+                              }
+                            , submitSaveNetwork form
+                            )
+
+        GotSaveNetworkResult result ->
+            let
+                m =
+                    decInFlight model
+            in
+            case result of
+                Ok ( gen, savedName ) ->
+                    ( { m
+                        | networkForm = Nothing
+                        , inFlight = m.inFlight + 3
+                        , feedback =
+                            Just
+                                (Feedback FeedbackOk
+                                    ("Saved Wi-Fi network " ++ savedName ++ " (gen " ++ String.fromInt gen ++ ").")
+                                )
+                      }
+                    , Cmd.batch [ fetchNetworks, fetchStatus SyncNone, fetchIntentHistory ]
+                    )
+
+                Err err ->
+                    ( { m | feedback = Just (Feedback FeedbackErr (formatApiError "Save Wi-Fi network" err)) }
+                    , Cmd.none
+                    )
+
+        AskDeleteNetwork netName ->
+            ( { model | confirmDeleteNetwork = Just netName }, Cmd.none )
+
+        CancelDeleteNetwork ->
+            ( { model | confirmDeleteNetwork = Nothing }, Cmd.none )
+
+        ConfirmDeleteNetwork netName ->
+            ( { model
+                | confirmDeleteNetwork = Nothing
+                , inFlight = model.inFlight + 1
+                , feedback = Just (Feedback FeedbackInfo ("Deleting Wi-Fi network " ++ netName ++ "…"))
+              }
+            , submitDeleteNetwork netName
+            )
+
+        GotDeleteNetworkResult netName result ->
+            let
+                m =
+                    decInFlight model
+            in
+            case result of
+                Ok gen ->
+                    ( { m
+                        | inFlight = m.inFlight + 3
+                        , feedback =
+                            Just
+                                (Feedback FeedbackOk
+                                    ("Deleted Wi-Fi network " ++ netName ++ " (gen " ++ String.fromInt gen ++ ").")
+                                )
+                      }
+                    , Cmd.batch [ fetchNetworks, fetchStatus SyncNone, fetchIntentHistory ]
+                    )
+
+                Err err ->
+                    ( { m | feedback = Just (Feedback FeedbackErr (formatApiError "Delete Wi-Fi network" err)) }
+                    , Cmd.none
+                    )
+
+        AssignNetworkPort wireId portName chosen ->
+            let
+                trimmed =
+                    String.trim chosen
+
+                maybeNet =
+                    if String.isEmpty trimmed then
+                        Nothing
+
+                    else
+                        Just trimmed
+            in
+            ( { model
+                | inFlight = model.inFlight + 1
+                , feedback =
+                    Just
+                        (Feedback FeedbackInfo
+                            (case maybeNet of
+                                Just n ->
+                                    "Assigning " ++ portName ++ " to " ++ n ++ "…"
+
+                                Nothing ->
+                                    "Clearing assignment for " ++ portName ++ "…"
+                            )
+                        )
+              }
+            , submitAssignNetworkPort wireId portName maybeNet
+            )
+
+        UpdateManualPortName wireId v ->
+            ( { model | manualPortInputs = Dict.insert wireId v model.manualPortInputs }, Cmd.none )
+
+        UpdateManualPortNetwork wireId v ->
+            ( { model | manualPortNetworks = Dict.insert wireId v model.manualPortNetworks }, Cmd.none )
+
+        SubmitManualPort wireId ->
+            let
+                portName =
+                    Dict.get wireId model.manualPortInputs
+                        |> Maybe.withDefault ""
+                        |> String.trim
+
+                chosen =
+                    Dict.get wireId model.manualPortNetworks
+                        |> Maybe.withDefault ""
+                        |> String.trim
+
+                maybeNet =
+                    if String.isEmpty chosen then
+                        Nothing
+
+                    else
+                        Just chosen
+            in
+            if String.isEmpty portName then
+                ( { model | feedback = Just (Feedback FeedbackErr "Port name is required.") }
+                , Cmd.none
+                )
+
+            else
+                ( { model
+                    | inFlight = model.inFlight + 1
+                    , feedback = Just (Feedback FeedbackInfo ("Updating port " ++ portName ++ "…"))
+                  }
+                , submitAssignNetworkPort wireId portName maybeNet
+                )
+
+        GotAssignPortResult wireId portName maybeNet result ->
+            let
+                m =
+                    decInFlight model
+            in
+            case result of
+                Ok gen ->
+                    let
+                        msgText =
+                            case maybeNet of
+                                Just n ->
+                                    "Assigned " ++ portName ++ " to " ++ n ++ " (gen " ++ String.fromInt gen ++ ")."
+
+                                Nothing ->
+                                    "Cleared port " ++ portName ++ " assignment (gen " ++ String.fromInt gen ++ ")."
+                    in
+                    ( { m
+                        | manualPortInputs = Dict.remove wireId m.manualPortInputs
+                        , inFlight = m.inFlight + 3
+                        , feedback = Just (Feedback FeedbackOk msgText)
+                      }
+                    , Cmd.batch [ fetchNetworks, fetchStatus SyncNone, fetchIntentHistory ]
+                    )
+
+                Err err ->
+                    ( { m
+                        | inFlight = m.inFlight + 1
+                        , feedback = Just (Feedback FeedbackErr (formatApiError "Assign port" err))
+                      }
+                    , fetchNetworks
+                    )
+
         -- Fabric & Backhaul
         RefreshFabric ->
             ( { model
@@ -1668,10 +2175,10 @@ update msg model =
                                     ""
                     in
                     ( { m
-                        | inFlight = m.inFlight + 2
+                        | inFlight = m.inFlight + 3
                         , feedback = Just (Feedback FeedbackOk ("Approved WIRE " ++ wireId ++ verSuffix ++ "."))
                       }
-                    , Cmd.batch [ fetchFabric, fetchStatus SyncNone ]
+                    , Cmd.batch [ fetchFabric, fetchStatus SyncNone, fetchNetworks ]
                     )
 
                 Err err ->
@@ -1711,10 +2218,10 @@ update msg model =
                                     ""
                     in
                     ( { m
-                        | inFlight = m.inFlight + 2
+                        | inFlight = m.inFlight + 3
                         , feedback = Just (Feedback FeedbackOk ("Revoked WIRE " ++ wireId ++ verSuffix ++ "."))
                       }
-                    , Cmd.batch [ fetchFabric, fetchStatus SyncNone ]
+                    , Cmd.batch [ fetchFabric, fetchStatus SyncNone, fetchNetworks ]
                     )
 
                 Err err ->
@@ -2308,10 +2815,20 @@ loadTabData tab model =
                 case tab of
                     OverviewTab ->
                         ( { model
-                            | inFlight = model.inFlight + 2
+                            | inFlight = model.inFlight + 4
+                            , fabric = keepLoadedOrLoading model.fabric
+                            , networks = keepLoadedOrLoading model.networks
                             , intentHistory = keepLoadedOrLoading model.intentHistory
                           }
-                        , Cmd.batch [ fetchStatus SyncNone, fetchIntentHistory ]
+                        , Cmd.batch [ fetchStatus SyncNone, fetchFabric, fetchNetworks, fetchIntentHistory ]
+                        )
+
+                    WifiTab ->
+                        ( { model
+                            | inFlight = model.inFlight + 1
+                            , networks = keepLoadedOrLoading model.networks
+                          }
+                        , fetchNetworks
                         )
 
                     FabricTab ->
@@ -2403,6 +2920,11 @@ updateUpgradeForm fn model =
 updateAddMember : (AddMemberForm -> AddMemberForm) -> Model -> Model
 updateAddMember fn model =
     { model | addMemberForm = fn model.addMemberForm }
+
+
+updateNetworkForm : (NetworkForm -> NetworkForm) -> Model -> Model
+updateNetworkForm fn model =
+    { model | networkForm = Maybe.map fn model.networkForm }
 
 
 syncForms : SyncMode -> StatusSnapshot -> Model -> Model
@@ -2599,7 +3121,15 @@ viewHeader model =
                         button
                             [ type_ "button"
                             , class "badge badge-btn badge-warn"
-                            , onClick (SelectTab FabricTab)
+                            , onClick
+                                (SelectTab
+                                    (if model.expertMode then
+                                        FabricTab
+
+                                     else
+                                        OverviewTab
+                                    )
+                                )
                             ]
                             [ text (String.fromInt pendingCount ++ " pending") ]
 
@@ -2609,19 +3139,43 @@ viewHeader model =
                         button
                             [ type_ "button"
                             , class "badge badge-btn badge-err"
-                            , onClick (SelectTab HealthTab)
+                            , onClick OpenAlertsBadge
                             ]
                             [ text (String.fromInt model.activeAlertCount ++ " alert" ++ plural model.activeAlertCount) ]
 
                       else
                         text ""
-                    , if snap.generation /= Nothing then
+                    , if snap.generation /= Nothing && model.expertMode then
                         button
                             [ type_ "button"
                             , class clusterRoleClass
                             , onClick (SelectTab ClusterTab)
                             ]
                             [ text clusterRoleLabel ]
+
+                      else
+                        text ""
+                    , if snap.generation /= Nothing then
+                        button
+                            [ type_ "button"
+                            , classList [ ( "expert-toggle", True ), ( "is-active", model.expertMode ) ]
+                            , attribute "aria-pressed"
+                                (if model.expertMode then
+                                    "true"
+
+                                 else
+                                    "false"
+                                )
+                            , onClick ToggleExpertMode
+                            ]
+                            [ text
+                                (if model.expertMode then
+                                    "[x] Expert"
+
+                                 else
+                                    "[ ] Expert"
+                                )
+                            ]
 
                       else
                         text ""
@@ -2674,24 +3228,31 @@ viewBody model =
                     div []
                         [ viewTabBar model
                         , main_ []
-                            [ case model.activeTab of
-                                OverviewTab ->
-                                    viewOverviewTab gen snap model
+                            [ if not model.expertMode && isExpertOnlyTab model.activeTab then
+                                viewOverviewTab gen snap model
 
-                                FabricTab ->
-                                    viewFabricTab model
+                              else
+                                case model.activeTab of
+                                    OverviewTab ->
+                                        viewOverviewTab gen snap model
 
-                                RfTab ->
-                                    viewRfTab model
+                                    WifiTab ->
+                                        viewWifiTab model
 
-                                UpgradesTab ->
-                                    viewUpgradesTab model
+                                    FabricTab ->
+                                        viewFabricTab model
 
-                                HealthTab ->
-                                    viewHealthTab model
+                                    RfTab ->
+                                        viewRfTab model
 
-                                ClusterTab ->
-                                    viewClusterTab model
+                                    UpgradesTab ->
+                                        viewUpgradesTab model
+
+                                    HealthTab ->
+                                        viewHealthTab model
+
+                                    ClusterTab ->
+                                        viewClusterTab model
                             ]
                         ]
 
@@ -2744,13 +3305,21 @@ viewTabBar model =
                 ]
     in
     nav [ class "tabs", attribute "role" "tablist", attribute "aria-label" "HEAD sections" ]
-        [ tabBtn OverviewTab "Overview" Nothing
-        , tabBtn FabricTab "Fabric & Wi-Fi" (Just ( pendingCount, False ))
-        , tabBtn RfTab "RF & Roaming" Nothing
-        , tabBtn UpgradesTab "Upgrades" Nothing
-        , tabBtn HealthTab "Health & Alerts" (Just ( model.activeAlertCount, True ))
-        , tabBtn ClusterTab "Cluster" Nothing
-        ]
+        (if model.expertMode then
+            [ tabBtn OverviewTab "Overview" Nothing
+            , tabBtn WifiTab "Wi-Fi" Nothing
+            , tabBtn FabricTab "Fabric & Backhaul" (Just ( pendingCount, False ))
+            , tabBtn RfTab "RF & Roaming" Nothing
+            , tabBtn UpgradesTab "Upgrades" Nothing
+            , tabBtn HealthTab "Health & Alerts" (Just ( model.activeAlertCount, True ))
+            , tabBtn ClusterTab "Cluster" Nothing
+            ]
+
+         else
+            [ tabBtn OverviewTab "Overview" (Just ( pendingCount, False ))
+            , tabBtn WifiTab "Wi-Fi" Nothing
+            ]
+        )
 
 
 
@@ -2843,17 +3412,162 @@ viewOverviewTab gen snap model =
             findWire model.selectedWire wires
     in
     div []
-        [ viewStatusSection gen snap site wires targetWire model
-        , viewSummaryStrip snap model
-        , viewIntentHistorySection gen model
-        , viewUpstreamWifiSection targetWire model
-        , viewTailscaleSection site model
-        , viewCellularSection model
+        ([ viewPendingDevicesSection model
+         , viewActiveDevicesSection wires model
+         , viewSiteSummarySection gen snap site wires targetWire model
+         ]
+            ++ (if model.expertMode then
+                    [ viewIntentHistorySection gen model
+                    , viewUpstreamWifiSection targetWire model
+                    , viewTailscaleSection site model
+                    , viewCellularSection model
+                    ]
+
+                else
+                    []
+               )
+        )
+
+
+viewPendingDevicesSection : Model -> Html Msg
+viewPendingDevicesSection model =
+    let
+        isBusy =
+            model.inFlight > 0
+    in
+    section [ class "section", attribute "aria-label" "Pending devices" ]
+        [ div [ class "section-head" ]
+            [ h2 [ class "section-title" ] [ text "Pending Devices" ]
+            , button [ type_ "button", class "text-link", onClick RefreshOverview, disabled isBusy ]
+                [ text "Refresh" ]
+            ]
+        , case model.fabric of
+            NotAsked ->
+                div [ class "empty-line" ] [ text "Loading pending devices…" ]
+
+            Loading ->
+                div [ class "empty-line" ] [ text "Loading pending devices…" ]
+
+            Failed err ->
+                div [ class "empty-line" ] [ text err ]
+
+            Loaded fab ->
+                if List.isEmpty fab.pending then
+                    div [ class "empty-line" ] [ text "No devices waiting for approval." ]
+
+                else
+                    div [ class "table-wrap" ]
+                        [ table [ class "data-table" ]
+                            [ thead []
+                                [ tr []
+                                    [ th [] [ text "WIRE" ]
+                                    , th [] [ text "Fingerprint" ]
+                                    , th [] [ text "Port" ]
+                                    , th [] [ text "Reported By" ]
+                                    , th [] [ text "" ]
+                                    ]
+                                ]
+                            , tbody []
+                                (List.map
+                                    (\p ->
+                                        tr []
+                                            [ td [ class "mono" ]
+                                                [ text p.wireId
+                                                , div [ class "cell-note" ] [ text (shortTimestamp p.lastSeen) ]
+                                                ]
+                                            , td [ class "mono muted", title p.fingerprint ]
+                                                [ text (truncateStr 18 p.fingerprint) ]
+                                            , td [ class "mono" ] [ text (nonEmptyOrDash p.observedPort) ]
+                                            , td [ class "mono muted" ] [ text (nonEmptyOrDash p.reportedBy) ]
+                                            , td [ class "actions-cell" ]
+                                                [ button
+                                                    [ type_ "button"
+                                                    , class "action-btn"
+                                                    , disabled isBusy
+                                                    , onClick (ApproveWire p.wireId)
+                                                    ]
+                                                    [ text "Approve" ]
+                                                ]
+                                            ]
+                                    )
+                                    fab.pending
+                                )
+                            ]
+                        ]
         ]
 
 
-viewStatusSection : Int -> StatusSnapshot -> Maybe SiteStatus -> List WireStatus -> Maybe WireStatus -> Model -> Html Msg
-viewStatusSection gen snap maybeSite wires maybeWire model =
+viewActiveDevicesSection : List WireStatus -> Model -> Html Msg
+viewActiveDevicesSection wires model =
+    let
+        fabricWires =
+            case model.fabric of
+                Loaded fab ->
+                    fab.wires
+
+                _ ->
+                    Dict.empty
+    in
+    section [ class "section", attribute "aria-label" "Active devices" ]
+        [ div [ class "section-head" ]
+            [ h2 [ class "section-title" ] [ text "Active Devices" ] ]
+        , if List.isEmpty wires then
+            div [ class "empty-line" ] [ text "No active devices yet." ]
+
+          else
+            div []
+                (List.map
+                    (\w ->
+                        let
+                            live =
+                                Dict.get w.wireId fabricWires
+
+                            uplinkText =
+                                deviceUplinkSummary live
+
+                            metaParts =
+                                List.filterMap identity
+                                    [ w.board
+                                    , w.wanPort |> Maybe.map (\p -> "WAN: " ++ p)
+                                    ]
+                        in
+                        div [ class "row" ]
+                            [ div [ class "row-main" ]
+                                [ div [ class "row-title" ]
+                                    [ strong [ class "mono" ] [ text (wireDisplayName w.name w.wireId) ]
+                                    , if not (String.isEmpty w.name) && w.name /= w.wireId then
+                                        span [ class "row-sub mono", style "margin-left" "0.5rem" ] [ text w.wireId ]
+
+                                      else
+                                        text ""
+                                    ]
+                                , if List.isEmpty metaParts then
+                                    text ""
+
+                                  else
+                                    div [ class "row-sub mono" ] [ text (String.join " · " metaParts) ]
+                                ]
+                            , div [ class "row-meta mono" ]
+                                [ if uplinkText == "—" then
+                                    text ""
+
+                                  else
+                                    span [] [ text uplinkText ]
+                                , if w.connected then
+                                    span [ class "pill pill-ok" ] [ text "online" ]
+
+                                  else
+                                    span [ class "pill pill-info" ] [ text "offline" ]
+                                ]
+                            ]
+                    )
+                    wires
+                )
+        ]
+
+
+viewSiteSummarySection : Int -> StatusSnapshot -> Maybe SiteStatus -> List WireStatus -> Maybe WireStatus -> Model -> Html Msg
+viewSiteSummarySection gen snap maybeSite wires maybeWire model =
     let
         siteDisplay =
             case maybeSite of
@@ -2861,8 +3575,11 @@ viewStatusSection gen snap maybeSite wires maybeWire model =
                     if String.isEmpty s.name then
                         s.siteId
 
-                    else
+                    else if model.expertMode then
                         s.name ++ " (" ++ s.siteId ++ ")"
+
+                    else
+                        s.name
 
                 Nothing ->
                     snap.siteId
@@ -2887,9 +3604,9 @@ viewStatusSection gen snap maybeSite wires maybeWire model =
         showSelector =
             List.length wires > 1 || List.length snap.connectedWires > 1
     in
-    section [ class "section", attribute "aria-label" "Status" ]
+    section [ class "section", attribute "aria-label" "Site summary" ]
         [ div [ class "section-head" ]
-            [ h2 [ class "section-title" ] [ text "Status" ]
+            [ h2 [ class "section-title" ] [ text "Site Summary" ]
             , div [ class "head-actions" ]
                 [ if showSelector then
                     div [ class "wire-select-wrap" ]
@@ -2932,58 +3649,29 @@ viewStatusSection gen snap maybeSite wires maybeWire model =
             ]
         , detailStatic "Site" siteDisplay "mono"
         , detailStatic "Generation" ("gen " ++ String.fromInt gen) "mono"
-        , detailStatic "Board"
-            boardText
-            (if boardText == "—" then
-                "mono muted"
+        , if model.expertMode then
+            div []
+                [ detailStatic "Board"
+                    boardText
+                    (if boardText == "—" then
+                        "mono muted"
 
-             else
-                "mono"
-            )
-        , detailStatic "Config"
-            summaryText
-            (if summaryText == "—" then
-                "mono muted"
+                     else
+                        "mono"
+                    )
+                , detailStatic "Config"
+                    summaryText
+                    (if summaryText == "—" then
+                        "mono muted"
 
-             else
-                "mono"
-            )
-        , if List.isEmpty wires then
-            div [ class "empty-line" ] [ text "No WIREs enrolled yet." ]
+                     else
+                        "mono"
+                    )
+                ]
 
           else
-            div []
-                (List.map
-                    (\w ->
-                        div [ class "row" ]
-                            [ div [ class "row-main" ]
-                                [ div [ class "row-title mono" ]
-                                    [ text
-                                        (if String.isEmpty w.name then
-                                            w.wireId
-
-                                         else
-                                            w.name ++ " · " ++ w.wireId
-                                        )
-                                    ]
-                                , case w.board of
-                                    Just b ->
-                                        div [ class "row-sub mono" ] [ text b ]
-
-                                    Nothing ->
-                                        text ""
-                                ]
-                            , div [ class "row-meta mono" ]
-                                [ if w.connected then
-                                    strong [] [ text "connected" ]
-
-                                  else
-                                    span [] [ text "offline" ]
-                                ]
-                            ]
-                    )
-                    wires
-                )
+            text ""
+        , viewSummaryStrip snap model
         ]
 
 
@@ -2998,6 +3686,17 @@ viewSummaryStrip snap model =
 
         pendingCount =
             pendingWireCount model.fabric
+
+        wifiCountText =
+            case model.networks of
+                Loaded ns ->
+                    String.fromInt (List.length ns.networks)
+
+                Failed _ ->
+                    "—"
+
+                _ ->
+                    "…"
 
         ( votersValue, votersSub, votersClass ) =
             case model.cluster of
@@ -3020,48 +3719,100 @@ viewSummaryStrip snap model =
 
                 _ ->
                     ( "…", "loading", "summary-value" )
+
+        activeCell =
+            button
+                [ type_ "button"
+                , class "summary-cell"
+                , onClick
+                    (SelectTab
+                        (if model.expertMode then
+                            FabricTab
+
+                         else
+                            OverviewTab
+                        )
+                    )
+                ]
+                [ span [ class "summary-label" ] [ text "Active Devices" ]
+                , span [ class "summary-value" ]
+                    [ text (String.fromInt connCount ++ "/" ++ String.fromInt (List.length wires)) ]
+                , span [ class "summary-sub" ] [ text "online" ]
+                ]
+
+        pendingCell =
+            button
+                [ type_ "button"
+                , class "summary-cell"
+                , onClick
+                    (SelectTab
+                        (if model.expertMode then
+                            FabricTab
+
+                         else
+                            OverviewTab
+                        )
+                    )
+                ]
+                [ span [ class "summary-label" ] [ text "Pending Devices" ]
+                , span
+                    [ class
+                        (if pendingCount > 0 then
+                            "summary-value warn"
+
+                         else
+                            "summary-value"
+                        )
+                    ]
+                    [ text (String.fromInt pendingCount) ]
+                , span [ class "summary-sub" ] [ text "awaiting approval" ]
+                ]
+
+        wifiCell =
+            button [ type_ "button", class "summary-cell", onClick (SelectTab WifiTab) ]
+                [ span [ class "summary-label" ] [ text "Wi-Fi Networks" ]
+                , span [ class "summary-value" ] [ text wifiCountText ]
+                , span [ class "summary-sub" ] [ text "configured" ]
+                ]
+
+        alertsCell =
+            button [ type_ "button", class "summary-cell", onClick (SelectTab HealthTab) ]
+                [ span [ class "summary-label" ] [ text "Alerts" ]
+                , span
+                    [ class
+                        (if model.activeAlertCount > 0 then
+                            "summary-value err"
+
+                         else
+                            "summary-value ok"
+                        )
+                    ]
+                    [ text (String.fromInt model.activeAlertCount) ]
+                , span [ class "summary-sub" ] [ text "active" ]
+                ]
+
+        votersCell =
+            button [ type_ "button", class "summary-cell", onClick (SelectTab ClusterTab) ]
+                [ span [ class "summary-label" ] [ text "Cluster Voters" ]
+                , span [ class votersClass ] [ text votersValue ]
+                , span [ class "summary-sub" ] [ text votersSub ]
+                ]
     in
-    div [ class "summary-strip", attribute "aria-label" "Quick summary" ]
-        [ button [ type_ "button", class "summary-cell", onClick (SelectTab FabricTab) ]
-            [ span [ class "summary-label" ] [ text "WIREs" ]
-            , span [ class "summary-value" ]
-                [ text (String.fromInt connCount ++ "/" ++ String.fromInt (List.length wires)) ]
-            , span [ class "summary-sub" ] [ text "connected" ]
+    if model.expertMode then
+        div [ class "summary-strip summary-strip-5", attribute "aria-label" "Quick summary" ]
+            [ activeCell
+            , pendingCell
+            , wifiCell
+            , alertsCell
+            , votersCell
             ]
-        , button [ type_ "button", class "summary-cell", onClick (SelectTab HealthTab) ]
-            [ span [ class "summary-label" ] [ text "Alerts" ]
-            , span
-                [ class
-                    (if model.activeAlertCount > 0 then
-                        "summary-value err"
 
-                     else
-                        "summary-value ok"
-                    )
-                ]
-                [ text (String.fromInt model.activeAlertCount) ]
-            , span [ class "summary-sub" ] [ text "active" ]
+    else
+        div [ class "summary-strip summary-strip-3", attribute "aria-label" "Quick summary" ]
+            [ activeCell
+            , pendingCell
+            , wifiCell
             ]
-        , button [ type_ "button", class "summary-cell", onClick (SelectTab FabricTab) ]
-            [ span [ class "summary-label" ] [ text "Pending Adoptions" ]
-            , span
-                [ class
-                    (if pendingCount > 0 then
-                        "summary-value warn"
-
-                     else
-                        "summary-value"
-                    )
-                ]
-                [ text (String.fromInt pendingCount) ]
-            , span [ class "summary-sub" ] [ text "awaiting approval" ]
-            ]
-        , button [ type_ "button", class "summary-cell", onClick (SelectTab ClusterTab) ]
-            [ span [ class "summary-label" ] [ text "Cluster Voters" ]
-            , span [ class votersClass ] [ text votersValue ]
-            , span [ class "summary-sub" ] [ text votersSub ]
-            ]
-        ]
 
 
 viewIntentHistorySection : Int -> Model -> Html Msg
@@ -3520,7 +4271,411 @@ viewCellularSection model =
 
 
 
--- TAB 2: FABRIC & WI-FI
+-- TAB 2: WI-FI (NETWORKS & ETHERNET PORTS)
+
+
+viewWifiTab : Model -> Html Msg
+viewWifiTab model =
+    let
+        isBusy =
+            model.inFlight > 0
+
+        loadedSnap =
+            case model.networks of
+                Loaded s ->
+                    Just s
+
+                _ ->
+                    Nothing
+    in
+    div []
+        [ section [ class "section", attribute "aria-label" "Wi-Fi networks" ]
+            [ div [ class "section-head" ]
+                [ h2 [ class "section-title" ] [ text "Wi-Fi Networks" ]
+                , div [ class "head-actions" ]
+                    [ button [ type_ "button", class "text-link", onClick RefreshNetworks, disabled isBusy ]
+                        [ text "Refresh" ]
+                    , if model.networkForm == Nothing then
+                        button [ type_ "button", class "subtle-btn", onClick OpenNewNetworkForm, disabled isBusy ]
+                            [ text "+ Add Wi-Fi Network" ]
+
+                      else
+                        text ""
+                    ]
+                ]
+            , case model.networkForm of
+                Just form ->
+                    viewNetworkForm model.expertMode isBusy form
+
+                Nothing ->
+                    text ""
+            , case model.networks of
+                NotAsked ->
+                    div [ class "empty-line" ] [ text "Loading Wi-Fi networks…" ]
+
+                Loading ->
+                    div [ class "empty-line" ] [ text "Loading Wi-Fi networks…" ]
+
+                Failed err ->
+                    div [ class "empty-line" ] [ text err ]
+
+                Loaded snap ->
+                    if List.isEmpty snap.networks then
+                        div [ class "empty-line" ] [ text "No Wi-Fi networks configured yet." ]
+
+                    else
+                        let
+                            isOnlyNetwork =
+                                List.length snap.networks <= 1
+                        in
+                        div [ class "wifi-card-list" ]
+                            (List.map (viewNetworkCard model.expertMode isBusy isOnlyNetwork model.confirmDeleteNetwork) snap.networks)
+            ]
+        , section [ class "section", attribute "aria-label" "Ethernet port assignment" ]
+            [ div [ class "section-head" ]
+                [ h2 [ class "section-title" ] [ text "Ethernet Port Assignment" ] ]
+            , case loadedSnap of
+                Nothing ->
+                    case model.networks of
+                        Failed err ->
+                            div [ class "empty-line" ] [ text err ]
+
+                        _ ->
+                            div [ class "empty-line" ] [ text "Loading Ethernet ports…" ]
+
+                Just snap ->
+                    if List.isEmpty snap.wires then
+                        div [ class "empty-line" ] [ text "No WIREs enrolled yet." ]
+
+                    else
+                        div []
+                            (List.map (viewWirePortsCard isBusy snap.networks model.manualPortInputs model.manualPortNetworks) snap.wires)
+            ]
+        ]
+
+
+viewNetworkCard : Bool -> Bool -> Bool -> Maybe String -> NetworkSummary -> Html Msg
+viewNetworkCard expertMode isBusy isOnlyNetwork confirmDelete net =
+    let
+        isConfirming =
+            confirmDelete == Just net.name
+
+        portChips =
+            List.map
+                (\ap ->
+                    let
+                        labelWire =
+                            if String.isEmpty ap.wireName then
+                                ap.wireId
+
+                            else
+                                ap.wireName
+                    in
+                    span [ class "chip" ] [ text (labelWire ++ ": " ++ ap.portName) ]
+                )
+                net.assignedPorts
+
+        vlanBadgeText =
+            if net.vlan > 0 then
+                "VLAN " ++ String.fromInt net.vlan
+
+            else
+                "Default VLAN"
+    in
+    div [ class "wifi-card" ]
+        [ div [ class "wifi-card-head" ]
+            [ div [ class "wifi-card-main" ]
+                [ div [ class "wifi-card-title" ]
+                    [ strong [] [ text net.name ] ]
+                , div [ class "wifi-card-meta" ]
+                    [ span [] [ text (securityLabel net.security) ]
+                    , span [ class "mono" ] [ text (powerDisplay net) ]
+                    ]
+                , if expertMode then
+                    div [ class "wifi-card-badges" ]
+                        [ span [ class "pill pill-info" ] [ text vlanBadgeText ]
+                        , span [ class "pill pill-info" ] [ text (formatBands net.bands) ]
+                        , if net.isolate then
+                            span [ class "pill pill-warn" ] [ text "Isolated" ]
+
+                          else
+                            text ""
+                        ]
+
+                  else
+                    text ""
+                , if List.isEmpty portChips then
+                    text ""
+
+                  else
+                    div [ class "wifi-chips" ] portChips
+                ]
+            , div [ class "wifi-card-actions" ]
+                [ if isConfirming then
+                    div [ class "confirm-group" ]
+                        [ span [ class "confirm-label" ] [ text "Delete network?" ]
+                        , button
+                            [ type_ "button"
+                            , class "danger-btn"
+                            , disabled isBusy
+                            , onClick (ConfirmDeleteNetwork net.name)
+                            ]
+                            [ text "Delete" ]
+                        , button
+                            [ type_ "button"
+                            , class "text-link"
+                            , onClick CancelDeleteNetwork
+                            ]
+                            [ text "Cancel" ]
+                        ]
+
+                  else
+                    div [ class "inline-actions" ]
+                        [ button
+                            [ type_ "button"
+                            , class "text-link"
+                            , disabled isBusy
+                            , onClick (OpenEditNetworkForm net)
+                            ]
+                            [ text "Edit" ]
+                        , button
+                            [ type_ "button"
+                            , class "text-link danger"
+                            , disabled (isBusy || isOnlyNetwork)
+                            , title
+                                (if isOnlyNetwork then
+                                    "At least one Wi-Fi network must remain configured."
+
+                                 else
+                                    "Delete this Wi-Fi network"
+                                )
+                            , onClick (AskDeleteNetwork net.name)
+                            ]
+                            [ text "Delete" ]
+                        ]
+                ]
+            ]
+        ]
+
+
+viewNetworkForm : Bool -> Bool -> NetworkForm -> Html Msg
+viewNetworkForm expertMode isBusy f =
+    let
+        isEditing =
+            f.originalName /= Nothing
+
+        headingText =
+            case f.originalName of
+                Just orig ->
+                    "Edit Wi-Fi Network — " ++ orig
+
+                Nothing ->
+                    "Add Wi-Fi Network"
+
+        passRequired =
+            not (isEditing && f.hasPassphrase)
+
+        passPlaceholder =
+            if isEditing && f.hasPassphrase then
+                "Leave blank to keep current"
+
+            else
+                "8–63 characters"
+
+        secretRequired =
+            not (isEditing && f.hasRadiusSecret)
+
+        secretPlaceholder =
+            if isEditing && f.hasRadiusSecret then
+                "Leave blank to keep current"
+
+            else
+                "RADIUS shared secret"
+    in
+    div [ class "network-form-panel" ]
+        [ div [ class "network-form-head" ]
+            [ h3 [ class "section-title" ] [ text headingText ]
+            , button [ type_ "button", class "text-link", onClick CancelNetworkForm ] [ text "Cancel" ]
+            ]
+        , form [ class "form-grid", onSubmit SubmitNetworkForm, attribute "autocomplete" "off" ]
+            [ detailInput "net-name" "Network Name (SSID)" f.name "e.g. Home Wi-Fi" UpdateNetworkName True Nothing (Just 32) "text"
+            , detailSelect "net-sec"
+                "Security"
+                f.security
+                UpdateNetworkSecurity
+                [ ( "sae-mixed", "WPA2 / WPA3 (Recommended)" )
+                , ( "sae", "WPA3 Personal" )
+                , ( "psk2", "WPA2 Personal" )
+                , ( "wpa3-mixed", "WPA2 / WPA3 Enterprise (802.1X)" )
+                , ( "wpa3", "WPA3 Enterprise (802.1X)" )
+                , ( "wpa2", "WPA2 Enterprise (802.1X)" )
+                , ( "none", "Open (No password)" )
+                ]
+            , if isPskSecurity f.security then
+                detailInputMono "net-pass" "Password" f.passphrase passPlaceholder UpdateNetworkPassphrase passRequired Nothing (Just 63) "password"
+
+              else if isEnterpriseSecurity f.security then
+                div []
+                    [ detailInputMono "net-radius-server" "RADIUS Server" f.radiusServer "192.0.2.10 or radius.example.com" UpdateNetworkRadiusServer True Nothing Nothing "text"
+                    , detailInputMono "net-radius-port" "RADIUS Port" f.radiusPort "1812" UpdateNetworkRadiusPort False Nothing Nothing "number"
+                    , detailInputMono "net-radius-secret" "RADIUS Secret" f.radiusSecret secretPlaceholder UpdateNetworkRadiusSecret secretRequired Nothing (Just 128) "password"
+                    ]
+
+              else
+                text ""
+            , detailSelect "net-txpower"
+                "Transmit Power"
+                f.txpower
+                UpdateNetworkTxpower
+                [ ( "auto", "Auto" )
+                , ( "low", "Low" )
+                , ( "medium", "Medium" )
+                , ( "high", "High" )
+                ]
+            , if expertMode then
+                div [ class "network-form-expert" ]
+                    [ detailInputMono "net-txpower-dbm" "Exact Power (dBm)" f.txpowerDbm "Optional (1–30, overrides preset)" UpdateNetworkTxpowerDbm False Nothing Nothing "number"
+                    , div [ class "detail-row" ]
+                        [ span [ class "detail-key" ] [ text "Bands" ]
+                        , div [ class "option-group" ]
+                            [ viewToggle (List.member "2g" f.bands) "2.4 GHz (2g)" (ToggleNetworkBand "2g") False
+                            , viewToggle (List.member "5g" f.bands) "5 GHz (5g)" (ToggleNetworkBand "5g") False
+                            , viewToggle (List.member "6g" f.bands) "6 GHz (6g)" (ToggleNetworkBand "6g") False
+                            ]
+                        ]
+                    , detailInputMono "net-vlan" "VLAN ID" f.vlan "Optional (2–4094, auto-assigned if blank)" UpdateNetworkVlan False Nothing Nothing "number"
+                    , div [ class "detail-row" ]
+                        [ span [ class "detail-key" ] [ text "Client Isolation" ]
+                        , div [ class "option-group" ]
+                            [ viewToggle f.isolate "Isolate clients from each other" ToggleNetworkIsolate False ]
+                        ]
+                    ]
+
+              else
+                text ""
+            , div [ class "form-actions" ]
+                [ button [ type_ "button", class "subtle-btn", onClick CancelNetworkForm, disabled isBusy ]
+                    [ text "Cancel" ]
+                , button [ type_ "submit", class "action-btn", disabled isBusy ]
+                    [ text "Save" ]
+                ]
+            ]
+        ]
+
+
+viewWirePortsCard : Bool -> List NetworkSummary -> Dict String String -> Dict String String -> NetworkWireSummary -> Html Msg
+viewWirePortsCard isBusy networks manualInputs manualNetworks wire =
+    let
+        ports =
+            portsForWire wire
+
+        manualPort =
+            Dict.get wire.wireId manualInputs |> Maybe.withDefault ""
+
+        manualNet =
+            Dict.get wire.wireId manualNetworks |> Maybe.withDefault ""
+
+        networkOptions currentVal =
+            option [ value "", selected (currentVal == "") ] [ text "Default / Unassigned" ]
+                :: List.map
+                    (\net ->
+                        option [ value net.name, selected (currentVal == net.name) ] [ text net.name ]
+                    )
+                    networks
+    in
+    div [ class "port-wire-card" ]
+        [ div [ class "port-wire-head" ]
+            [ div [ class "port-wire-title" ]
+                [ strong [ class "mono" ] [ text (wireDisplayName wire.name wire.wireId) ]
+                , if not (String.isEmpty wire.name) && wire.name /= wire.wireId then
+                    span [ class "row-sub mono" ] [ text wire.wireId ]
+
+                  else
+                    text ""
+                , if wire.connected then
+                    span [ class "pill pill-ok" ] [ text "online" ]
+
+                  else
+                    span [ class "pill pill-info" ] [ text "offline" ]
+                ]
+            , div [ class "port-wire-meta mono" ]
+                [ case wire.board of
+                    Just b ->
+                        span [] [ text b ]
+
+                    Nothing ->
+                        text ""
+                , case wire.wanPort of
+                    Just wp ->
+                        span [] [ text ("WAN: " ++ wp) ]
+
+                    Nothing ->
+                        text ""
+                ]
+            ]
+        , if List.isEmpty ports then
+            div [ class "row-sub" ] [ text "No Ethernet ports discovered yet." ]
+
+          else
+            div [ class "port-grid" ]
+                (List.map
+                    (\p ->
+                        let
+                            currentNet =
+                                Dict.get p wire.portAssignments |> Maybe.withDefault ""
+
+                            selectId =
+                                "port-" ++ wire.wireId ++ "-" ++ p
+                        in
+                        div [ class "port-cell" ]
+                            [ label [ class "port-label", for selectId ] [ text p ]
+                            , select
+                                [ id selectId
+                                , class "port-select"
+                                , value currentNet
+                                , disabled isBusy
+                                , onInput (AssignNetworkPort wire.wireId p)
+                                ]
+                                (networkOptions currentNet)
+                            ]
+                    )
+                    ports
+                )
+        , if List.isEmpty wire.availablePorts then
+            form [ class "manual-port-form", onSubmit (SubmitManualPort wire.wireId), attribute "autocomplete" "off" ]
+                [ div [ class "manual-port-field" ]
+                    [ label [ class "port-label", for ("manual-port-" ++ wire.wireId) ] [ text "Assign port by name" ]
+                    , input
+                        [ id ("manual-port-" ++ wire.wireId)
+                        , type_ "text"
+                        , class "compact-input"
+                        , placeholder "e.g. lan1"
+                        , value manualPort
+                        , onInput (UpdateManualPortName wire.wireId)
+                        , required True
+                        ]
+                        []
+                    ]
+                , div [ class "manual-port-field" ]
+                    [ label [ class "port-label", for ("manual-net-" ++ wire.wireId) ] [ text "Network" ]
+                    , select
+                        [ id ("manual-net-" ++ wire.wireId)
+                        , class "port-select"
+                        , value manualNet
+                        , onInput (UpdateManualPortNetwork wire.wireId)
+                        ]
+                        (networkOptions manualNet)
+                    ]
+                , button [ type_ "submit", class "subtle-btn", disabled isBusy ] [ text "Assign" ]
+                ]
+
+          else
+            text ""
+        ]
+
+
+
+-- TAB 3: FABRIC & BACKHAUL
 
 
 viewFabricTab : Model -> Html Msg
@@ -5230,6 +6385,105 @@ fetchCluster =
         }
 
 
+fetchNetworks : Cmd Msg
+fetchNetworks =
+    Http.get
+        { url = "/api/networks"
+        , expect = expectJsonWithError GotNetworks networksSnapshotDecoder
+        }
+
+
+submitSaveNetwork : NetworkForm -> Cmd Msg
+submitSaveNetwork f =
+    let
+        isPsk =
+            isPskSecurity f.security
+
+        isEnt =
+            isEnterpriseSecurity f.security
+
+        radiusPortVal =
+            if isEnt then
+                String.trim f.radiusPort
+                    |> String.toInt
+                    |> Maybe.withDefault 1812
+                    |> Encode.int
+
+            else
+                Encode.null
+
+        body =
+            Encode.object
+                [ ( "original_name", f.originalName |> Maybe.map Encode.string |> Maybe.withDefault Encode.null )
+                , ( "name", Encode.string (String.trim f.name) )
+                , ( "security", Encode.string f.security )
+                , ( "passphrase"
+                  , if isPsk then
+                        encodeNullableRaw f.passphrase
+
+                    else
+                        Encode.null
+                  )
+                , ( "radius_server"
+                  , if isEnt then
+                        encodeNullableTrimmed f.radiusServer
+
+                    else
+                        Encode.null
+                  )
+                , ( "radius_port", radiusPortVal )
+                , ( "radius_secret"
+                  , if isEnt then
+                        encodeNullableRaw f.radiusSecret
+
+                    else
+                        Encode.null
+                  )
+                , ( "txpower", Encode.string f.txpower )
+                , ( "txpower_dbm", String.trim f.txpowerDbm |> String.toInt |> Maybe.map Encode.int |> Maybe.withDefault Encode.null )
+                , ( "vlan", String.trim f.vlan |> String.toInt |> Maybe.map Encode.int |> Maybe.withDefault Encode.null )
+                , ( "bands", Encode.list Encode.string f.bands )
+                , ( "isolate", Encode.bool f.isolate )
+                ]
+
+        decoder =
+            Decode.map2 Tuple.pair
+                (Decode.field "generation" Decode.int)
+                (defaultField "name" (String.trim f.name) Decode.string)
+    in
+    Http.post
+        { url = "/api/networks"
+        , body = Http.jsonBody body
+        , expect = expectJsonWithError GotSaveNetworkResult decoder
+        }
+
+
+submitDeleteNetwork : String -> Cmd Msg
+submitDeleteNetwork netName =
+    Http.post
+        { url = "/api/networks/delete"
+        , body = Http.jsonBody (Encode.object [ ( "name", Encode.string netName ) ])
+        , expect = expectJsonWithError (GotDeleteNetworkResult netName) (Decode.field "generation" Decode.int)
+        }
+
+
+submitAssignNetworkPort : String -> String -> Maybe String -> Cmd Msg
+submitAssignNetworkPort wireId portName maybeNet =
+    let
+        body =
+            Encode.object
+                [ ( "wire_id", Encode.string wireId )
+                , ( "port", Encode.string portName )
+                , ( "network", maybeNet |> Maybe.map Encode.string |> Maybe.withDefault Encode.null )
+                ]
+    in
+    Http.post
+        { url = "/api/networks/ports"
+        , body = Http.jsonBody body
+        , expect = expectJsonWithError (GotAssignPortResult wireId portName maybeNet) (Decode.field "generation" Decode.int)
+        }
+
+
 submitSetup : SetupForm -> Cmd Msg
 submitSetup sf =
     let
@@ -6034,6 +7288,52 @@ autoHaDecoder =
         (defaultField "max_voters" 7 Decode.int)
 
 
+networksSnapshotDecoder : Decoder NetworksSnapshot
+networksSnapshotDecoder =
+    Decode.map3 NetworksSnapshot
+        (optionalField "generation" Decode.int)
+        (defaultField "networks" [] (Decode.list networkSummaryDecoder))
+        (defaultField "wires" [] (Decode.list networkWireSummaryDecoder))
+
+
+networkAssignedPortDecoder : Decoder NetworkAssignedPort
+networkAssignedPortDecoder =
+    Decode.map3 NetworkAssignedPort
+        (Decode.field "wire_id" Decode.string)
+        (defaultField "wire_name" "" Decode.string)
+        (Decode.field "port" Decode.string)
+
+
+networkSummaryDecoder : Decoder NetworkSummary
+networkSummaryDecoder =
+    Decode.succeed NetworkSummary
+        |> andMap (Decode.field "name" Decode.string)
+        |> andMap (defaultField "vlan" 0 Decode.int)
+        |> andMap (optionalField "vlan_name" Decode.string)
+        |> andMap (defaultField "security" "none" Decode.string)
+        |> andMap (defaultField "has_passphrase" False Decode.bool)
+        |> andMap (optionalField "radius_server" Decode.string)
+        |> andMap (optionalField "radius_port" Decode.int)
+        |> andMap (defaultField "has_radius_secret" False Decode.bool)
+        |> andMap (defaultField "txpower" "auto" Decode.string)
+        |> andMap (optionalField "txpower_dbm" Decode.int)
+        |> andMap (defaultField "bands" [] (Decode.list Decode.string))
+        |> andMap (defaultField "isolate" False Decode.bool)
+        |> andMap (defaultField "assigned_ports" [] (Decode.list networkAssignedPortDecoder))
+
+
+networkWireSummaryDecoder : Decoder NetworkWireSummary
+networkWireSummaryDecoder =
+    Decode.map7 NetworkWireSummary
+        (Decode.field "wire_id" Decode.string)
+        (defaultField "name" "" Decode.string)
+        (optionalField "board" Decode.string)
+        (defaultField "connected" False Decode.bool)
+        (optionalField "wan_port" Decode.string)
+        (defaultField "available_ports" [] (Decode.list Decode.string))
+        (defaultField "port_assignments" Dict.empty (Decode.dict Decode.string))
+
+
 
 -- ENCODING & DATA HELPERS
 
@@ -6049,6 +7349,234 @@ encodeNullableTrimmed raw =
 
     else
         Encode.string trimmed
+
+
+encodeNullableRaw : String -> Encode.Value
+encodeNullableRaw raw =
+    if String.isEmpty raw then
+        Encode.null
+
+    else
+        Encode.string raw
+
+
+isExpertOnlyTab : Tab -> Bool
+isExpertOnlyTab tab =
+    case tab of
+        OverviewTab ->
+            False
+
+        WifiTab ->
+            False
+
+        _ ->
+            True
+
+
+isPskSecurity : String -> Bool
+isPskSecurity sec =
+    List.member sec [ "sae-mixed", "sae", "psk2" ]
+
+
+isEnterpriseSecurity : String -> Bool
+isEnterpriseSecurity sec =
+    List.member sec [ "wpa3-mixed", "wpa3", "wpa2" ]
+
+
+securityLabel : String -> String
+securityLabel sec =
+    case sec of
+        "sae-mixed" ->
+            "WPA2 / WPA3"
+
+        "sae" ->
+            "WPA3 Personal"
+
+        "psk2" ->
+            "WPA2 Personal"
+
+        "wpa3-mixed" ->
+            "WPA2/WPA3 Enterprise"
+
+        "wpa3" ->
+            "WPA3 Enterprise"
+
+        "wpa2" ->
+            "WPA2 Enterprise"
+
+        "none" ->
+            "Open"
+
+        other ->
+            other
+
+
+powerDisplay : NetworkSummary -> String
+powerDisplay net =
+    case net.txpowerDbm of
+        Just dbm ->
+            "Power: " ++ String.fromInt dbm ++ " dBm"
+
+        Nothing ->
+            let
+                preset =
+                    case String.toLower net.txpower of
+                        "low" ->
+                            "Low"
+
+                        "medium" ->
+                            "Medium"
+
+                        "high" ->
+                            "High"
+
+                        _ ->
+                            "Auto"
+            in
+            "Power: " ++ preset
+
+
+formatBands : List String -> String
+formatBands bands =
+    if List.isEmpty bands then
+        "All bands"
+
+    else
+        bands
+            |> List.map
+                (\b ->
+                    case b of
+                        "2g" ->
+                            "2.4 GHz"
+
+                        "5g" ->
+                            "5 GHz"
+
+                        "6g" ->
+                            "6 GHz"
+
+                        other ->
+                            other
+                )
+            |> String.join " / "
+
+
+wireDisplayName : String -> String -> String
+wireDisplayName name wireId =
+    if String.isEmpty (String.trim name) then
+        wireId
+
+    else
+        name
+
+
+deviceUplinkSummary : Maybe WireFabricLive -> String
+deviceUplinkSummary maybeLive =
+    case maybeLive of
+        Nothing ->
+            "—"
+
+        Just live ->
+            let
+                parts =
+                    List.filterMap identity
+                        [ if live.isRoot == Just True then
+                            Just "root"
+
+                          else
+                            Nothing
+                        , live.uplinkState
+                        , live.hopCount
+                            |> Maybe.map (\h -> String.fromInt h ++ " hop" ++ plural h)
+                        ]
+            in
+            if List.isEmpty parts then
+                "—"
+
+            else
+                String.join " · " parts
+
+
+portsForWire : NetworkWireSummary -> List String
+portsForWire wire =
+    let
+        assignedKeys =
+            Dict.keys wire.portAssignments
+
+        extras =
+            List.filter (\p -> not (List.member p wire.availablePorts)) assignedKeys
+    in
+    wire.availablePorts ++ extras
+
+
+validateNetworkForm : NetworkForm -> Result String ()
+validateNetworkForm f =
+    let
+        name =
+            String.trim f.name
+
+        isEditing =
+            f.originalName /= Nothing
+
+        passLen =
+            String.length f.passphrase
+
+        radServer =
+            String.trim f.radiusServer
+
+        radPortTrimmed =
+            String.trim f.radiusPort
+
+        dbmTrimmed =
+            String.trim f.txpowerDbm
+
+        vlanTrimmed =
+            String.trim f.vlan
+    in
+    if String.isEmpty name then
+        Err "Network name (SSID) is required."
+
+    else if String.length name > 32 then
+        Err "Network name (SSID) must be 32 characters or fewer."
+
+    else if isPskSecurity f.security && passLen == 0 && not (isEditing && f.hasPassphrase) then
+        Err "Password is required (8–63 characters)."
+
+    else if isPskSecurity f.security && passLen > 0 && (passLen < 8 || passLen > 63) then
+        Err "Password must be 8–63 characters."
+
+    else if isEnterpriseSecurity f.security && String.isEmpty radServer then
+        Err "RADIUS server is required for Enterprise security."
+
+    else if isEnterpriseSecurity f.security && not (String.isEmpty radPortTrimmed) && not (validPort radPortTrimmed) then
+        Err "RADIUS port must be between 1 and 65535."
+
+    else if isEnterpriseSecurity f.security && String.isEmpty f.radiusSecret && not (isEditing && f.hasRadiusSecret) then
+        Err "RADIUS secret is required for Enterprise security."
+
+    else if not (String.isEmpty dbmTrimmed) && not (validRange 1 30 dbmTrimmed) then
+        Err "Exact power (dBm) must be between 1 and 30."
+
+    else if not (String.isEmpty vlanTrimmed) && not (validRange 2 4094 vlanTrimmed) then
+        Err "VLAN ID must be between 2 and 4094."
+
+    else
+        Ok ()
+
+
+validRange : Int -> Int -> String -> Bool
+validRange lo hi raw =
+    case String.toInt raw of
+        Just n ->
+            n >= lo && n <= hi
+
+        Nothing ->
+            False
+
+
+validPort : String -> Bool
+validPort =
+    validRange 1 65535
 
 
 activeSite : StatusSnapshot -> Maybe SiteStatus
