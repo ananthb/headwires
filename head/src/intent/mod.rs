@@ -111,6 +111,7 @@ pub struct Ssid {
     pub name: String,
     #[serde(default, skip_serializing_if = "is_zero_i32")]
     pub vlan: i32,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub passphrase: String,
     pub security: String,
     #[serde(
@@ -121,6 +122,16 @@ pub struct Ssid {
     pub bands: Vec<String>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub isolate: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub radius_server: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub radius_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub radius_secret: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub txpower: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub txpower_dbm: Option<u8>,
 }
 
 /// PortProfile is what an access port becomes: untagged member of one VLAN (§5.3).
@@ -447,6 +458,32 @@ fn is_valid_domain_name(s: &str) -> bool {
     })
 }
 
+fn is_valid_radius_server(s: &str) -> bool {
+    if s.is_empty()
+        || s.len() > 253
+        || s.chars()
+            .any(|c| c.is_whitespace() || c.is_control() || c == '\'' || c == '"')
+    {
+        return false;
+    }
+    if s.parse::<IpAddr>().is_ok() {
+        return true;
+    }
+    s.split('.').all(|label| {
+        let b = label.as_bytes();
+        !b.is_empty()
+            && b.len() <= 63
+            && b[0].is_ascii_alphanumeric()
+            && b[b.len() - 1].is_ascii_alphanumeric()
+            && b.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'-')
+    })
+}
+
+fn is_valid_radius_secret(s: &str) -> bool {
+    let chars = s.chars().count();
+    (1..=128).contains(&chars) && !s.chars().any(|c| c.is_control())
+}
+
 fn is_valid_sysfs_device(s: &str) -> bool {
     s.starts_with("/sys/devices/")
         && s.len() > "/sys/devices/".len()
@@ -567,16 +604,55 @@ impl Intent {
             } else if !vlans.contains_key(&w.vlan) {
                 bail!("ssid {:?}: vlan {} does not exist", w.name, w.vlan);
             }
-            if w.passphrase.len() < 8 || w.passphrase.len() > 63 {
-                bail!("ssid {:?}: passphrase must be 8-63 characters", w.name);
-            }
             match w.security.as_str() {
-                "psk2" | "sae" | "sae-mixed" => {}
+                "none" => {}
+                "psk2" | "sae" | "sae-mixed" => {
+                    if w.passphrase.len() < 8 || w.passphrase.len() > 63 {
+                        bail!("ssid {:?}: passphrase must be 8-63 characters", w.name);
+                    }
+                }
+                "wpa2" | "wpa3" | "wpa3-mixed" => {
+                    match w.radius_server.as_deref() {
+                        Some(srv) if is_valid_radius_server(srv) => {}
+                        _ => bail!(
+                            "ssid {:?}: security {:?} requires a valid radius_server (IP or hostname)",
+                            w.name,
+                            w.security
+                        ),
+                    }
+                    match w.radius_secret.as_deref() {
+                        Some(secret) if is_valid_radius_secret(secret) => {}
+                        _ => bail!(
+                            "ssid {:?}: security {:?} requires radius_secret (1-128 chars, no control characters)",
+                            w.name,
+                            w.security
+                        ),
+                    }
+                }
                 other => bail!(
-                    "ssid {:?}: security {:?} is not psk2, sae or sae-mixed",
+                    "ssid {:?}: security {:?} is not none, psk2, sae, sae-mixed, wpa2, wpa3 or wpa3-mixed",
                     w.name,
                     other
                 ),
+            }
+            if let Some(port) = w.radius_port {
+                if port == 0 {
+                    bail!("ssid {:?}: radius_port must be >= 1", w.name);
+                }
+            }
+            if let Some(txpower) = w.txpower.as_deref() {
+                if !matches!(txpower, "auto" | "low" | "medium" | "high") {
+                    bail!(
+                        "ssid {:?}: txpower {:?} is not auto, low, medium or high",
+                        w.name,
+                        txpower
+                    );
+                }
+            }
+            if let Some(dbm) = w.txpower_dbm {
+                if !(1..=30).contains(&dbm) {
+                    bail!("ssid {:?}: txpower_dbm {} out of range (1-30)", w.name, dbm);
+                }
             }
             for b in &w.bands {
                 if b != "2g" && b != "5g" && b != "6g" {
@@ -1132,5 +1208,159 @@ mod tests {
             ..Default::default()
         }];
         assert!(it.validate().is_err());
+    }
+
+    #[test]
+    fn test_ssid_open_enterprise_and_txpower_validation_and_serde() {
+        // Open SSID with empty passphrase is valid and omits optional fields.
+        let mut it = base_wifi_intent();
+        it.ssids = vec![Ssid {
+            name: "OpenGuest".to_string(),
+            security: "none".to_string(),
+            ..Default::default()
+        }];
+        it.validate().unwrap();
+        let open_json = serde_json::to_string(&it).unwrap();
+        assert!(!open_json.contains("passphrase"));
+        assert!(!open_json.contains("radius_server"));
+        assert!(!open_json.contains("radius_port"));
+        assert!(!open_json.contains("radius_secret"));
+        assert!(!open_json.contains("txpower"));
+        let open_back: Intent = serde_json::from_str(&open_json).unwrap();
+        assert_eq!(open_back, it);
+
+        // Enterprise 802.1X modes with IPv4, IPv6, and hostname RADIUS servers.
+        for (sec, srv) in [
+            ("wpa2", "192.0.2.10"),
+            ("wpa3", "2001:db8::10"),
+            ("wpa3-mixed", "radius.corp.example"),
+        ] {
+            let mut ent = base_wifi_intent();
+            ent.ssids = vec![Ssid {
+                name: "CorpNet".to_string(),
+                security: sec.to_string(),
+                radius_server: Some(srv.to_string()),
+                radius_port: Some(1812),
+                radius_secret: Some("shared-radius-secret".to_string()),
+                ..Default::default()
+            }];
+            ent.validate().unwrap();
+            let ent_json = serde_json::to_string(&ent).unwrap();
+            let ent_back: Intent = serde_json::from_str(&ent_json).unwrap();
+            assert_eq!(ent_back, ent);
+        }
+
+        // Enterprise validation rejects missing/invalid server, secret, and port 0.
+        let mut missing_srv = base_wifi_intent();
+        missing_srv.ssids = vec![Ssid {
+            name: "Corp".to_string(),
+            security: "wpa2".to_string(),
+            radius_secret: Some("secret123".to_string()),
+            ..Default::default()
+        }];
+        assert!(missing_srv.validate().is_err());
+
+        for bad_srv in ["", "rad server", "rad'srv", "rad\"srv", "-bad.host", "a..b"] {
+            let mut bad = missing_srv.clone();
+            bad.ssids[0].radius_server = Some(bad_srv.to_string());
+            assert!(
+                bad.validate().is_err(),
+                "accepted invalid radius_server {bad_srv:?}"
+            );
+        }
+
+        let mut missing_secret = base_wifi_intent();
+        missing_secret.ssids = vec![Ssid {
+            name: "Corp".to_string(),
+            security: "wpa3".to_string(),
+            radius_server: Some("192.0.2.10".to_string()),
+            ..Default::default()
+        }];
+        assert!(missing_secret.validate().is_err());
+
+        let long_secret = "x".repeat(129);
+        for bad_secret in ["", "bad\x00secret", "bad\nsecret", long_secret.as_str()] {
+            let mut bad = missing_secret.clone();
+            bad.ssids[0].radius_secret = Some(bad_secret.to_string());
+            let err = bad.validate().unwrap_err().to_string();
+            if !bad_secret.is_empty() {
+                assert!(
+                    !err.contains(bad_secret),
+                    "error message leaked radius_secret"
+                );
+            }
+        }
+
+        let mut bad_port = base_wifi_intent();
+        bad_port.ssids = vec![Ssid {
+            name: "Corp".to_string(),
+            security: "wpa2".to_string(),
+            radius_server: Some("192.0.2.10".to_string()),
+            radius_port: Some(0),
+            radius_secret: Some("secret123".to_string()),
+            ..Default::default()
+        }];
+        assert!(bad_port.validate().is_err());
+
+        // Unsupported security mode rejected.
+        let mut bad_sec = base_wifi_intent();
+        bad_sec.ssids = vec![Ssid {
+            name: "Old".to_string(),
+            security: "wep".to_string(),
+            ..Default::default()
+        }];
+        assert!(bad_sec.validate().is_err());
+
+        // TX power presets and explicit dBm bounds.
+        for preset in ["auto", "low", "medium", "high"] {
+            let mut p = base_wifi_intent();
+            p.ssids = vec![Ssid {
+                name: "Home".to_string(),
+                security: "psk2".to_string(),
+                passphrase: "password123".to_string(),
+                txpower: Some(preset.to_string()),
+                ..Default::default()
+            }];
+            p.validate().unwrap();
+        }
+        for bad_preset in ["", "max", "LOW"] {
+            let mut p = base_wifi_intent();
+            p.ssids = vec![Ssid {
+                name: "Home".to_string(),
+                security: "psk2".to_string(),
+                passphrase: "password123".to_string(),
+                txpower: Some(bad_preset.to_string()),
+                ..Default::default()
+            }];
+            assert!(
+                p.validate().is_err(),
+                "accepted invalid txpower {bad_preset:?}"
+            );
+        }
+        for dbm in [1u8, 17, 30] {
+            let mut p = base_wifi_intent();
+            p.ssids = vec![Ssid {
+                name: "Home".to_string(),
+                security: "psk2".to_string(),
+                passphrase: "password123".to_string(),
+                txpower_dbm: Some(dbm),
+                ..Default::default()
+            }];
+            p.validate().unwrap();
+        }
+        for bad_dbm in [0u8, 31, 255] {
+            let mut p = base_wifi_intent();
+            p.ssids = vec![Ssid {
+                name: "Home".to_string(),
+                security: "psk2".to_string(),
+                passphrase: "password123".to_string(),
+                txpower_dbm: Some(bad_dbm),
+                ..Default::default()
+            }];
+            assert!(
+                p.validate().is_err(),
+                "accepted invalid txpower_dbm {bad_dbm}"
+            );
+        }
     }
 }

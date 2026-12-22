@@ -697,6 +697,7 @@ mod tests {
                 security: "sae-mixed".to_string(),
                 bands: vec![],
                 isolate: false,
+                ..Default::default()
             }],
             wires: wire_ids
                 .iter()

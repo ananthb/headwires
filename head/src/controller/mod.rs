@@ -187,6 +187,77 @@ pub struct StatusSnapshot {
     pub sites: Vec<SiteStatus>,
 }
 
+/// Physical Ethernet port on a WIRE assigned to carry a Wi-Fi network's VLAN.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct NetworkAssignedPort {
+    pub wire_id: String,
+    pub wire_name: String,
+    pub port: String,
+}
+
+/// Redacted summary of one Wi-Fi network (SSID), omitting `passphrase` and `radius_secret`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct NetworkSummary {
+    pub name: String,
+    pub vlan: i32,
+    pub vlan_name: Option<String>,
+    pub security: String,
+    pub has_passphrase: bool,
+    pub radius_server: Option<String>,
+    pub radius_port: Option<u16>,
+    pub has_radius_secret: bool,
+    pub txpower: String,
+    pub txpower_dbm: Option<u8>,
+    pub bands: Vec<String>,
+    pub isolate: bool,
+    pub assigned_ports: Vec<NetworkAssignedPort>,
+}
+
+/// Summary of one WIRE's Ethernet ports for network assignment.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct NetworkWireSummary {
+    pub wire_id: String,
+    pub name: String,
+    pub board: Option<String>,
+    pub connected: bool,
+    pub wan_port: Option<String>,
+    pub available_ports: Vec<String>,
+    pub port_assignments: BTreeMap<String, String>,
+}
+
+/// Read-only snapshot returned by `GET /api/networks` and [`Controller::networks_snapshot`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct NetworksSnapshot {
+    pub generation: Option<i64>,
+    pub networks: Vec<NetworkSummary>,
+    pub wires: Vec<NetworkWireSummary>,
+}
+
+/// Parameters for creating or updating a Wi-Fi network via [`Controller::upsert_network`].
+#[derive(Debug, Clone)]
+pub struct UpsertNetworkRequest {
+    pub original_name: Option<String>,
+    pub name: String,
+    pub security: String,
+    pub passphrase: Option<String>,
+    pub radius_server: Option<String>,
+    pub radius_port: Option<u16>,
+    pub radius_secret: Option<String>,
+    pub txpower: Option<String>,
+    pub txpower_dbm: Option<u8>,
+    pub vlan: Option<i32>,
+    pub bands: Option<Vec<String>>,
+    pub isolate: Option<bool>,
+}
+
+/// Summary of one intent store generation for the local HTTP API.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct IntentGenerationSummary {
+    pub generation: i64,
+    pub created_at: String,
+    pub note: String,
+}
+
 /// Maximum recent `headwire.fabric` alerts retained in memory.
 const MAX_FABRIC_ALERTS: usize = 100;
 /// Maximum recent OTA DPP relay frames retained in memory (§5.11).
@@ -726,6 +797,19 @@ impl Controller {
         Ok(gen)
     }
 
+    /// Lists intent generations newest-first (up to `limit`).
+    pub fn intent_history(&self, limit: usize) -> Result<Vec<IntentGenerationSummary>> {
+        let rows = self.inner.intent.history(limit)?;
+        Ok(rows
+            .into_iter()
+            .map(|g| IntentGenerationSummary {
+                generation: g.gen,
+                created_at: g.created_at,
+                note: g.comment,
+            })
+            .collect())
+    }
+
     /// Returns the sorted list of currently connected `wire_id`s.
     pub fn connected_wires(&self) -> Vec<String> {
         let mut ids: Vec<String> = {
@@ -849,6 +933,418 @@ impl Controller {
             connected_wires: connected,
             sites,
         })
+    }
+
+    /// Returns a redacted snapshot of all configured Wi-Fi networks (SSIDs)
+    /// and each WIRE's assignable Ethernet ports for the local HTTP API.
+    pub fn networks_snapshot(&self) -> Result<NetworksSnapshot> {
+        let connected = self.connected_wires();
+        let (generation, networks, wires) = match self.intent.current() {
+            Ok((it, gen)) => {
+                let vlan_names: HashMap<i32, &str> =
+                    it.vlans.iter().map(|v| (v.id, v.name.as_str())).collect();
+                let profile_pvid: HashMap<&str, i32> = it
+                    .port_profiles
+                    .iter()
+                    .map(|p| (p.name.as_str(), p.pvid))
+                    .collect();
+                let mut vlan_to_first_ssid: HashMap<i32, &str> = HashMap::new();
+                for s in &it.ssids {
+                    vlan_to_first_ssid.entry(s.vlan).or_insert(s.name.as_str());
+                }
+
+                let mut assigned_by_vlan: HashMap<i32, Vec<NetworkAssignedPort>> = HashMap::new();
+                let mut wires_out = Vec::with_capacity(it.wires.len());
+                for w in &it.wires {
+                    let uplink_devices: BTreeSet<&str> = w
+                        .uplinks
+                        .iter()
+                        .filter(|u| {
+                            matches!(
+                                u.kind,
+                                intent::UplinkKind::Ethernet | intent::UplinkKind::Pppoe
+                            )
+                        })
+                        .map(|u| u.device.as_str())
+                        .collect();
+                    let wan_port = if !w.wan_port.is_empty() {
+                        Some(w.wan_port.clone())
+                    } else {
+                        w.uplinks
+                            .iter()
+                            .find(|u| {
+                                matches!(
+                                    u.kind,
+                                    intent::UplinkKind::Ethernet | intent::UplinkKind::Pppoe
+                                )
+                            })
+                            .map(|u| u.device.clone())
+                    };
+                    let dev = self.inner.cached_device_for_wire(&w.wire_id);
+                    let board = dev
+                        .as_ref()
+                        .map(|d| d.board.clone())
+                        .filter(|b| !b.is_empty());
+
+                    let mut port_set: BTreeSet<String> = BTreeSet::new();
+                    if let Some(d) = &dev {
+                        for p in &d.ports {
+                            if p.role == "wan" {
+                                continue;
+                            }
+                            if !w.wan_port.is_empty() && p.name == w.wan_port {
+                                continue;
+                            }
+                            if uplink_devices.contains(p.name.as_str()) {
+                                continue;
+                            }
+                            port_set.insert(p.name.clone());
+                        }
+                    }
+                    for port_name in w.ports.keys() {
+                        port_set.insert(port_name.clone());
+                    }
+
+                    let mut port_assignments = BTreeMap::new();
+                    for (port_name, profile_name) in &w.ports {
+                        if let Some(&pvid) = profile_pvid.get(profile_name.as_str()) {
+                            assigned_by_vlan
+                                .entry(pvid)
+                                .or_default()
+                                .push(NetworkAssignedPort {
+                                    wire_id: w.wire_id.clone(),
+                                    wire_name: w.name.clone(),
+                                    port: port_name.clone(),
+                                });
+                            if let Some(&ssid_name) = vlan_to_first_ssid.get(&pvid) {
+                                port_assignments.insert(port_name.clone(), ssid_name.to_string());
+                            }
+                        }
+                    }
+
+                    wires_out.push(NetworkWireSummary {
+                        wire_id: w.wire_id.clone(),
+                        name: w.name.clone(),
+                        board,
+                        connected: connected.iter().any(|id| id == &w.wire_id),
+                        wan_port,
+                        available_ports: port_set.into_iter().collect(),
+                        port_assignments,
+                    });
+                }
+
+                let networks_out = it
+                    .ssids
+                    .iter()
+                    .map(|s| NetworkSummary {
+                        name: s.name.clone(),
+                        vlan: s.vlan,
+                        vlan_name: vlan_names.get(&s.vlan).map(|v| (*v).to_string()),
+                        security: s.security.clone(),
+                        has_passphrase: !s.passphrase.is_empty(),
+                        radius_server: s.radius_server.clone(),
+                        radius_port: s.radius_port,
+                        has_radius_secret: s
+                            .radius_secret
+                            .as_deref()
+                            .is_some_and(|v| !v.is_empty()),
+                        txpower: s.txpower.clone().unwrap_or_else(|| "auto".to_string()),
+                        txpower_dbm: s.txpower_dbm,
+                        bands: s.bands.clone(),
+                        isolate: s.isolate,
+                        assigned_ports: assigned_by_vlan.get(&s.vlan).cloned().unwrap_or_default(),
+                    })
+                    .collect();
+
+                (Some(gen), networks_out, wires_out)
+            }
+            Err(err) if err.downcast_ref::<intent::NoGenerationsError>().is_some() => {
+                (None, Vec::new(), Vec::new())
+            }
+            Err(err) => return Err(err).context("intent current"),
+        };
+
+        Ok(NetworksSnapshot {
+            generation,
+            networks,
+            wires,
+        })
+    }
+
+    /// Creates or updates a Wi-Fi network (SSID) in the current intent,
+    /// allocating VLANs and port profiles automatically as needed, proposes a
+    /// new generation through Raft when clustered, and reconciles all WIREs.
+    pub async fn upsert_network(&self, req: UpsertNetworkRequest) -> Result<i64> {
+        let (mut it, _) = self
+            .intent
+            .current()
+            .context("no intent generation exists")?;
+
+        let name = req.name.trim().to_string();
+        let security = req.security.trim().to_string();
+        let original_name = req
+            .original_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let is_psk = matches!(security.as_str(), "psk2" | "sae" | "sae-mixed");
+        let is_enterprise = matches!(security.as_str(), "wpa2" | "wpa3" | "wpa3-mixed");
+
+        if let Some(orig) = original_name {
+            let idx = it
+                .ssids
+                .iter()
+                .position(|s| s.name == orig)
+                .ok_or_else(|| anyhow::anyhow!("wifi network {:?} not found", orig))?;
+            let prev = it.ssids[idx].clone();
+
+            let passphrase = if is_psk {
+                match req.passphrase.as_deref() {
+                    Some(p) if !p.is_empty() => p.to_string(),
+                    _ => prev.passphrase,
+                }
+            } else {
+                String::new()
+            };
+
+            let (radius_server, radius_port, radius_secret) = if is_enterprise {
+                let server = req
+                    .radius_server
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .or(prev.radius_server);
+                let port = req.radius_port.or(prev.radius_port);
+                let secret = match req.radius_secret.as_deref() {
+                    Some(s) if !s.is_empty() => Some(s.to_string()),
+                    _ => prev.radius_secret,
+                };
+                (server, port, secret)
+            } else {
+                (None, None, None)
+            };
+
+            let (txpower, txpower_dbm) = match (&req.txpower, req.txpower_dbm) {
+                (None, None) => (prev.txpower, prev.txpower_dbm),
+                (Some(raw), dbm) => {
+                    let trimmed = raw.trim();
+                    let preset = if trimmed.is_empty() || trimmed == "auto" {
+                        None
+                    } else {
+                        Some(trimmed.to_string())
+                    };
+                    (preset, dbm)
+                }
+                (None, Some(dbm)) => (prev.txpower, Some(dbm)),
+            };
+
+            let vlan = match req.vlan {
+                Some(vid) => {
+                    if vid != 0 {
+                        if it.vlans.is_empty() {
+                            it.ssids[idx].vlan = vid;
+                            promote_unassigned_ssids(&mut it, Some(vid))?;
+                        }
+                        ensure_vlan_and_profile(&mut it, vid, &name);
+                    }
+                    vid
+                }
+                None => prev.vlan,
+            };
+
+            it.ssids[idx] = intent::Ssid {
+                name: name.clone(),
+                vlan,
+                passphrase,
+                security,
+                bands: req.bands.unwrap_or(prev.bands),
+                isolate: req.isolate.unwrap_or(prev.isolate),
+                radius_server,
+                radius_port,
+                radius_secret,
+                txpower,
+                txpower_dbm,
+            };
+        } else {
+            let passphrase = if is_psk {
+                req.passphrase.unwrap_or_default()
+            } else {
+                String::new()
+            };
+            let (radius_server, radius_port, radius_secret) = if is_enterprise {
+                (
+                    req.radius_server
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string),
+                    req.radius_port,
+                    req.radius_secret.filter(|s| !s.is_empty()),
+                )
+            } else {
+                (None, None, None)
+            };
+            let txpower = req
+                .txpower
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && *s != "auto")
+                .map(str::to_string);
+
+            let vlan = match req.vlan {
+                Some(vid) => {
+                    if vid != 0 {
+                        if it.vlans.is_empty() {
+                            promote_unassigned_ssids(&mut it, Some(vid))?;
+                        }
+                        ensure_vlan_and_profile(&mut it, vid, &name);
+                    }
+                    vid
+                }
+                None => {
+                    if it.vlans.is_empty() && it.ssids.is_empty() {
+                        0
+                    } else {
+                        if it.vlans.is_empty() {
+                            promote_unassigned_ssids(&mut it, None)?;
+                        }
+                        let vid = allocate_free_vlan(&it, 20)?;
+                        ensure_vlan_and_profile(&mut it, vid, &name);
+                        vid
+                    }
+                }
+            };
+
+            it.ssids.push(intent::Ssid {
+                name: name.clone(),
+                vlan,
+                passphrase,
+                security,
+                bands: req.bands.unwrap_or_default(),
+                isolate: req.isolate.unwrap_or(false),
+                radius_server,
+                radius_port,
+                radius_secret,
+                txpower,
+                txpower_dbm: req.txpower_dbm,
+            });
+        }
+
+        let gen = self
+            .propose_intent(&it, "local-ui", &format!("upsert wifi network {}", name))
+            .await
+            .context("propose upsert network intent")?;
+        Ok(gen)
+    }
+
+    /// Removes a Wi-Fi network (SSID) and detaches any WIRE ports referencing
+    /// a port profile whose VLAN belonged solely to the deleted SSID.
+    pub async fn delete_network(&self, name: &str) -> Result<i64> {
+        let target = name.trim();
+        if target.is_empty() {
+            bail!("network name is required");
+        }
+        let (mut it, _) = self
+            .intent
+            .current()
+            .context("no intent generation exists")?;
+        let idx = it
+            .ssids
+            .iter()
+            .position(|s| s.name == target)
+            .ok_or_else(|| anyhow::anyhow!("wifi network {:?} not found", target))?;
+        let removed = it.ssids.remove(idx);
+
+        if removed.vlan != 0 && !it.ssids.iter().any(|s| s.vlan == removed.vlan) {
+            let orphaned_profiles: BTreeSet<String> = it
+                .port_profiles
+                .iter()
+                .filter(|p| p.pvid == removed.vlan)
+                .map(|p| p.name.clone())
+                .collect();
+            if !orphaned_profiles.is_empty() {
+                for w in &mut it.wires {
+                    w.ports.retain(|_, prof| !orphaned_profiles.contains(prof));
+                }
+            }
+        }
+
+        let gen = self
+            .propose_intent(&it, "local-ui", &format!("delete wifi network {}", target))
+            .await
+            .context("propose delete network intent")?;
+        Ok(gen)
+    }
+
+    /// Assigns (or clears when `network` is `None`/empty) a WIRE Ethernet port
+    /// to carry a Wi-Fi network's VLAN.
+    pub async fn assign_network_port(
+        &self,
+        wire_id: &str,
+        port: &str,
+        network: Option<&str>,
+    ) -> Result<i64> {
+        let wire_id = wire_id.trim();
+        let port = port.trim();
+        let network = network.map(str::trim).filter(|s| !s.is_empty());
+        if wire_id.is_empty() {
+            bail!("wire_id is required");
+        }
+        if port.is_empty() {
+            bail!("port is required");
+        }
+
+        let (mut it, _) = self
+            .intent
+            .current()
+            .context("no intent generation exists")?;
+        if !it.wires.iter().any(|w| w.wire_id == wire_id) {
+            bail!("wire {} is not in current intent", wire_id);
+        }
+
+        let comment = match network {
+            None => {
+                let w = it
+                    .wires
+                    .iter_mut()
+                    .find(|w| w.wire_id == wire_id)
+                    .expect("wire exists");
+                w.ports.remove(port);
+                format!("unassign port {} on {}", port, wire_id)
+            }
+            Some(net_name) => {
+                let ssid_idx = it
+                    .ssids
+                    .iter()
+                    .position(|s| s.name == net_name)
+                    .ok_or_else(|| anyhow::anyhow!("wifi network {:?} not found", net_name))?;
+                if it.ssids[ssid_idx].vlan == 0 {
+                    let target_vid = allocate_free_vlan(&it, 20)?;
+                    let target_name = it.ssids[ssid_idx].name.clone();
+                    ensure_vlan_and_profile(&mut it, target_vid, &target_name);
+                    it.ssids[ssid_idx].vlan = target_vid;
+                    promote_unassigned_ssids(&mut it, None)?;
+                }
+                let ssid_vlan = it.ssids[ssid_idx].vlan;
+                let ssid_name = it.ssids[ssid_idx].name.clone();
+                let profile_name = ensure_vlan_and_profile(&mut it, ssid_vlan, &ssid_name);
+                let w = it
+                    .wires
+                    .iter_mut()
+                    .find(|w| w.wire_id == wire_id)
+                    .expect("wire exists");
+                w.ports.insert(port.to_string(), profile_name);
+                format!("assign port {} on {} -> {}", port, wire_id, net_name)
+            }
+        };
+
+        let gen = self
+            .propose_intent(&it, "local-ui", &comment)
+            .await
+            .context("propose port assignment intent")?;
+        Ok(gen)
     }
 
     async fn wait_wire_client(
@@ -1205,6 +1701,7 @@ impl Controller {
                 security: ap_security,
                 bands: Vec::new(),
                 isolate: false,
+                ..Default::default()
             }],
             port_profiles: Vec::new(),
             wires: vec![intent::Wire {
@@ -3296,6 +3793,151 @@ fn ensure_uplinks(w: &mut intent::Wire) {
             ..Default::default()
         });
     }
+}
+
+fn slug_label(raw: &str) -> String {
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for ch in raw.chars() {
+        let lower = ch.to_ascii_lowercase();
+        if lower.is_ascii_lowercase() || lower.is_ascii_digit() {
+            out.push(lower);
+            prev_dash = false;
+        } else if lower == '_' {
+            if !out.is_empty() {
+                out.push('_');
+                prev_dash = false;
+            }
+        } else if !out.is_empty() && !prev_dash {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    while out.ends_with('-') || out.ends_with('_') {
+        out.pop();
+    }
+    if out.len() > 24 {
+        out.truncate(24);
+        while out.ends_with('-') || out.ends_with('_') {
+            out.pop();
+        }
+    }
+    if out.is_empty() {
+        "net".to_string()
+    } else {
+        out
+    }
+}
+
+fn unique_vlan_name(base: &str, vlan_id: i32, existing: &[intent::Vlan]) -> String {
+    let slug = slug_label(base);
+    if !existing.iter().any(|v| v.name == slug) {
+        return slug;
+    }
+    let with_id = format!("{slug}-{vlan_id}");
+    if with_id.len() <= 32 && !existing.iter().any(|v| v.name == with_id) {
+        return with_id;
+    }
+    format!("vlan-{vlan_id}")
+}
+
+fn unique_profile_name(base: &str, vlan_id: i32, existing: &[intent::PortProfile]) -> String {
+    let slug = slug_label(base);
+    if !existing.iter().any(|p| p.name == slug) {
+        return slug;
+    }
+    let with_id = format!("{slug}-{vlan_id}");
+    if with_id.len() <= 32 && !existing.iter().any(|p| p.name == with_id) {
+        return with_id;
+    }
+    let fallback = format!("vlan-{vlan_id}");
+    if !existing.iter().any(|p| p.name == fallback) {
+        return fallback;
+    }
+    for n in 2..=999 {
+        let cand = format!("v{vlan_id}-{n}");
+        if !existing.iter().any(|p| p.name == cand) {
+            return cand;
+        }
+    }
+    format!("v{vlan_id}")
+}
+
+fn allocate_free_vlan(it: &intent::Intent, start: i32) -> Result<i32> {
+    allocate_free_vlan_except(it, start, None)
+}
+
+fn allocate_free_vlan_except(
+    it: &intent::Intent,
+    start: i32,
+    reserved: Option<i32>,
+) -> Result<i32> {
+    let used: BTreeSet<i32> = it.vlans.iter().map(|v| v.id).collect();
+    for cand in start..=4094 {
+        if cand != it.site.mgmt_vlan && Some(cand) != reserved && !used.contains(&cand) {
+            return Ok(cand);
+        }
+    }
+    for cand in 2..start {
+        if cand != it.site.mgmt_vlan && Some(cand) != reserved && !used.contains(&cand) {
+            return Ok(cand);
+        }
+    }
+    bail!("no free VLAN ID available (2-4094)")
+}
+
+fn ensure_vlan_and_profile(it: &mut intent::Intent, vlan_id: i32, base_name: &str) -> String {
+    if !it.vlans.iter().any(|v| v.id == vlan_id) {
+        let vname = unique_vlan_name(base_name, vlan_id, &it.vlans);
+        it.vlans.push(intent::Vlan {
+            id: vlan_id,
+            name: vname.clone(),
+            ipv4_subnet: String::new(),
+            no_dhcp: false,
+        });
+        if !it.zones.is_empty() && !it.zones.iter().any(|z| z.vlans.contains(&vlan_id)) {
+            let mut zname = vname;
+            if it.zones.iter().any(|z| z.name == zname) {
+                zname = format!("vlan-{vlan_id}");
+            }
+            it.zones.push(intent::Zone {
+                name: zname,
+                vlans: vec![vlan_id],
+                internet: true,
+            });
+        }
+    }
+    if let Some(existing) = it.port_profiles.iter().find(|p| p.pvid == vlan_id) {
+        return existing.name.clone();
+    }
+    let pname = unique_profile_name(base_name, vlan_id, &it.port_profiles);
+    it.port_profiles.push(intent::PortProfile {
+        name: pname.clone(),
+        pvid: vlan_id,
+    });
+    pname
+}
+
+fn promote_unassigned_ssids(it: &mut intent::Intent, reserved_vlan: Option<i32>) -> Result<()> {
+    let indices: Vec<usize> = it
+        .ssids
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.vlan == 0)
+        .map(|(i, _)| i)
+        .collect();
+    if indices.is_empty() {
+        return Ok(());
+    }
+    let mut next_start = 10;
+    for idx in indices {
+        let vid = allocate_free_vlan_except(it, next_start, reserved_vlan)?;
+        let sname = it.ssids[idx].name.clone();
+        ensure_vlan_and_profile(it, vid, &sname);
+        it.ssids[idx].vlan = vid;
+        next_start = 20;
+    }
+    Ok(())
 }
 
 fn find_target_wire_mut<'a>(
@@ -5916,6 +6558,7 @@ pub(crate) mod tests {
                 security: "sae-mixed".to_string(),
                 bands: vec![],
                 isolate: false,
+                ..Default::default()
             }],
             wires: vec![
                 intent::Wire {

@@ -16,5 +16,6 @@ result-*
 # Elm frontend & site build artifacts
 /site/public/app.js
 /site/frontend/elm-stuff/
+/head/frontend/elm-stuff/
 /site/node_modules/
 /site/.wrangler/

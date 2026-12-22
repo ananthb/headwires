@@ -283,6 +283,7 @@ mod tests {
                     security: "sae-mixed".to_string(),
                     bands: vec![],
                     isolate: false,
+                    ..Default::default()
                 },
                 Ssid {
                     name: "Example Guest".to_string(),
@@ -291,6 +292,7 @@ mod tests {
                     security: "psk2".to_string(),
                     bands: vec![],
                     isolate: true,
+                    ..Default::default()
                 },
             ],
             port_profiles: vec![PortProfile {
