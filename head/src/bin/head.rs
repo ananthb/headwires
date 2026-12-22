@@ -856,6 +856,9 @@ fn run_upgrade(args: UpgradeArgs) -> Result<()> {
                             target: None,
                             profile: None,
                             current_version: s.firmware_version,
+                            head_node_id: None,
+                            is_head: false,
+                            is_raft_leader: false,
                         })
                         .collect()
                 }

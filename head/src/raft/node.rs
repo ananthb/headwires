@@ -278,6 +278,30 @@ impl ClusterNode {
         out
     }
 
+    /// Returns `true` if `node_id` is caught up in Raft replication (within 8 log entries).
+    ///
+    /// For this node itself, returns `true` only when it is the current leader. For peers
+    /// (voters or learners), requires leader metrics and membership presence.
+    pub fn is_node_caught_up(&self, node_id: u64) -> bool {
+        let m = self.raft.metrics().borrow().clone();
+        is_node_caught_up_from_metrics(self.cfg.node_id, &m, node_id)
+    }
+
+    /// Returns `true` if at least one peer voter (excluding this node) is caught up.
+    pub fn has_caught_up_peer_voter(&self) -> bool {
+        let m = self.raft.metrics().borrow().clone();
+        has_caught_up_peer_voter_from_metrics(self.cfg.node_id, &m)
+    }
+
+    /// Verifies the cluster has enough caught-up voters to take one HEAD offline
+    /// without losing quorum (`caught_up_voters - 1 >= voters.len() / 2 + 1`).
+    ///
+    /// Single-voter clusters always pass. Multi-voter clusters require this node to be leader.
+    pub fn check_upgrade_quorum(&self) -> Result<()> {
+        let m = self.raft.metrics().borrow().clone();
+        check_upgrade_quorum_from_metrics(self.cfg.node_id, &m)
+    }
+
     pub fn leader_meta(&self) -> Option<HeadNodeMeta> {
         let metrics = self.raft.metrics().borrow().clone();
         let leader_id = metrics.current_leader?;
@@ -571,6 +595,68 @@ impl ClusterNode {
     }
 }
 
+fn is_node_caught_up_from_metrics(
+    self_id: u64,
+    m: &RaftMetrics<u64, HeadNodeMeta>,
+    node_id: u64,
+) -> bool {
+    if node_id == self_id {
+        return m.current_leader == Some(self_id);
+    }
+    let Some(repl) = m.replication.as_ref() else {
+        return false;
+    };
+    if m.membership_config
+        .membership()
+        .get_node(&node_id)
+        .is_none()
+    {
+        return false;
+    }
+    let leader_last = m.last_log_index.unwrap_or(0);
+    leader_last == 0
+        || matches!(
+            repl.get(&node_id),
+            Some(Some(matched)) if matched.index.saturating_add(8) >= leader_last
+        )
+}
+
+fn has_caught_up_peer_voter_from_metrics(self_id: u64, m: &RaftMetrics<u64, HeadNodeMeta>) -> bool {
+    m.membership_config
+        .membership()
+        .voter_ids()
+        .any(|nid| nid != self_id && is_node_caught_up_from_metrics(self_id, m, nid))
+}
+
+fn check_upgrade_quorum_from_metrics(
+    self_id: u64,
+    m: &RaftMetrics<u64, HeadNodeMeta>,
+) -> Result<()> {
+    let voters: Vec<u64> = m.membership_config.membership().voter_ids().collect();
+    if voters.len() <= 1 {
+        return Ok(());
+    }
+    if !m.state.is_leader() {
+        return Err(NoQuorumError(
+            "cluster quorum check must execute on the Raft leader".to_string(),
+        )
+        .into());
+    }
+    let caught_up_voters = voters
+        .iter()
+        .filter(|&&nid| is_node_caught_up_from_metrics(self_id, m, nid))
+        .count();
+    let quorum = voters.len() / 2 + 1;
+    if caught_up_voters.saturating_sub(1) < quorum {
+        bail!(
+            "cluster quorum margin insufficient to upgrade a HEAD ({caught_up_voters}/{} voters caught up; need at least {} so taking one offline preserves quorum of {quorum})",
+            voters.len(),
+            quorum + 1
+        );
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -706,6 +792,140 @@ mod tests {
                 "size {bad} returned {err:?}, want InvalidClusterSizeError"
             );
         }
+    }
+
+    fn make_metrics(
+        self_id: u64,
+        state: ServerState,
+        leader_id: Option<u64>,
+        voters: &[u64],
+        learners: &[u64],
+        leader_last: u64,
+        matched: &[(u64, u64)],
+    ) -> RaftMetrics<u64, HeadNodeMeta> {
+        let mut m = RaftMetrics::new_initial(self_id);
+        m.state = state;
+        m.current_leader = leader_id;
+        m.last_log_index = (leader_last > 0).then_some(leader_last);
+        let voter_set: BTreeSet<u64> = voters.iter().copied().collect();
+        let mut nodes = BTreeMap::new();
+        for &id in voters.iter().chain(learners.iter()) {
+            nodes.insert(id, HeadNodeMeta::default());
+        }
+        let mem = openraft::Membership::new(vec![voter_set], nodes);
+        m.membership_config = Arc::new(openraft::StoredMembership::new(None, mem));
+        if state.is_leader() {
+            let mut repl = BTreeMap::new();
+            for &(nid, idx) in matched {
+                repl.insert(
+                    nid,
+                    Some(openraft::LogId::new(
+                        openraft::CommittedLeaderId::new(1, leader_id.unwrap_or(self_id)),
+                        idx,
+                    )),
+                );
+            }
+            m.replication = Some(repl);
+        }
+        m
+    }
+
+    #[test]
+    fn upgrade_quorum_and_catch_up_helpers() {
+        // Single-voter cluster always passes quorum check, even without leader state.
+        let single = make_metrics(1, ServerState::Follower, None, &[1], &[], 10, &[]);
+        assert!(check_upgrade_quorum_from_metrics(1, &single).is_ok());
+        assert!(!is_node_caught_up_from_metrics(1, &single, 1));
+        assert!(!has_caught_up_peer_voter_from_metrics(1, &single));
+
+        // 3-node leader with all voters caught up (node 3 right at lag=8 boundary).
+        let three_ok = make_metrics(
+            1,
+            ServerState::Leader,
+            Some(1),
+            &[1, 2, 3],
+            &[4],
+            100,
+            &[(2, 100), (3, 92), (4, 95)],
+        );
+        assert!(is_node_caught_up_from_metrics(1, &three_ok, 1));
+        assert!(is_node_caught_up_from_metrics(1, &three_ok, 2));
+        assert!(is_node_caught_up_from_metrics(1, &three_ok, 3));
+        assert!(is_node_caught_up_from_metrics(1, &three_ok, 4));
+        assert!(!is_node_caught_up_from_metrics(1, &three_ok, 99));
+        assert!(has_caught_up_peer_voter_from_metrics(1, &three_ok));
+        assert!(check_upgrade_quorum_from_metrics(1, &three_ok).is_ok());
+
+        // 3-node leader with node 3 lagging by 9 entries -> only 2/3 caught up, must refuse.
+        let three_lag = make_metrics(
+            1,
+            ServerState::Leader,
+            Some(1),
+            &[1, 2, 3],
+            &[],
+            100,
+            &[(2, 100), (3, 91)],
+        );
+        assert!(!is_node_caught_up_from_metrics(1, &three_lag, 3));
+        assert!(has_caught_up_peer_voter_from_metrics(1, &three_lag));
+        let err = check_upgrade_quorum_from_metrics(1, &three_lag).unwrap_err();
+        assert!(err.to_string().contains("2/3 voters caught up"));
+
+        // 3-node leader with no caught-up peer voter (only a caught-up learner).
+        let no_peer_voter = make_metrics(
+            1,
+            ServerState::Leader,
+            Some(1),
+            &[1, 2, 3],
+            &[4],
+            100,
+            &[(2, 50), (3, 50), (4, 100)],
+        );
+        assert!(!has_caught_up_peer_voter_from_metrics(1, &no_peer_voter));
+        assert!(check_upgrade_quorum_from_metrics(1, &no_peer_voter).is_err());
+
+        // Follower on a 3-node cluster must fail check_upgrade_quorum with NoQuorumError.
+        let follower = make_metrics(2, ServerState::Follower, Some(1), &[1, 2, 3], &[], 10, &[]);
+        let err = check_upgrade_quorum_from_metrics(2, &follower).unwrap_err();
+        assert!(err.downcast_ref::<NoQuorumError>().is_some());
+        assert!(!is_node_caught_up_from_metrics(2, &follower, 1));
+        assert!(!has_caught_up_peer_voter_from_metrics(2, &follower));
+
+        // 5-node cluster: quorum=3, needs 4/5 caught up.
+        let five_ok = make_metrics(
+            1,
+            ServerState::Leader,
+            Some(1),
+            &[1, 2, 3, 4, 5],
+            &[],
+            50,
+            &[(2, 50), (3, 50), (4, 42), (5, 10)],
+        );
+        assert!(check_upgrade_quorum_from_metrics(1, &five_ok).is_ok());
+
+        let five_bad = make_metrics(
+            1,
+            ServerState::Leader,
+            Some(1),
+            &[1, 2, 3, 4, 5],
+            &[],
+            50,
+            &[(2, 50), (3, 50), (4, 10), (5, 10)],
+        );
+        let err = check_upgrade_quorum_from_metrics(1, &five_bad).unwrap_err();
+        assert!(err.to_string().contains("3/5 voters caught up"));
+
+        // 7-node cluster: quorum=4, needs 5/7 caught up.
+        let seven_ok = make_metrics(
+            1,
+            ServerState::Leader,
+            Some(1),
+            &[1, 2, 3, 4, 5, 6, 7],
+            &[],
+            20,
+            &[(2, 20), (3, 20), (4, 20), (5, 15)],
+        );
+        assert!(check_upgrade_quorum_from_metrics(1, &seven_ok).is_ok());
     }
 
     #[tokio::test]

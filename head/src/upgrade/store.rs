@@ -426,6 +426,9 @@ mod tests {
                 target: Some("mediatek/filogic".into()),
                 profile: Some("glinet_gl-mt3000".into()),
                 current_version: Some("25.12.5".into()),
+                head_node_id: None,
+                is_head: false,
+                is_raft_leader: false,
             },
             WireNode {
                 wire_id: "leaf".into(),
@@ -435,6 +438,9 @@ mod tests {
                 target: Some("mediatek/filogic".into()),
                 profile: Some("glinet_gl-mt3000".into()),
                 current_version: Some("25.12.4".into()),
+                head_node_id: None,
+                is_head: false,
+                is_raft_leader: false,
             },
         ];
         let waves = compute_waves(&nodes);
