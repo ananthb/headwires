@@ -484,6 +484,11 @@ type alias NetworkSummary =
     { name : String
     , vlan : Int
     , vlanName : Maybe String
+    , kind : String
+    , internet : Bool
+    , mdnsReflect : Bool
+    , allowFromMain : Bool
+    , ipv4Subnet : Maybe String
     , security : String
     , hasPassphrase : Bool
     , radiusServer : Maybe String
@@ -602,6 +607,7 @@ type alias RemoveConfirm =
 
 type alias NetworkForm =
     { originalName : Maybe String
+    , kind : String
     , name : String
     , security : String
     , passphrase : String
@@ -615,6 +621,9 @@ type alias NetworkForm =
     , vlan : String
     , bands : List String
     , isolate : Bool
+    , internet : Bool
+    , mdnsReflect : Bool
+    , allowFromMain : Bool
     }
 
 
@@ -735,11 +744,26 @@ initialAddMemberForm =
     }
 
 
-initialNetworkForm : NetworkForm
-initialNetworkForm =
+networkFormForKind : String -> NetworkForm
+networkFormForKind rawKind =
+    let
+        kind =
+            normalizeNetworkKind rawKind
+
+        policy =
+            defaultPolicyForKind kind
+
+        defaultSecurity =
+            if kind == "iot" then
+                "psk2"
+
+            else
+                "sae-mixed"
+    in
     { originalName = Nothing
+    , kind = kind
     , name = ""
-    , security = "sae-mixed"
+    , security = defaultSecurity
     , passphrase = ""
     , hasPassphrase = False
     , radiusServer = ""
@@ -750,7 +774,10 @@ initialNetworkForm =
     , txpowerDbm = ""
     , vlan = ""
     , bands = []
-    , isolate = False
+    , isolate = policy.isolate
+    , internet = policy.internet
+    , mdnsReflect = policy.mdnsReflect
+    , allowFromMain = policy.allowFromMain
     }
 
 
@@ -892,9 +919,10 @@ type Msg
     | GotCellularUpdateResult Bool (Result ApiError Int)
       -- Wi-Fi Networks & Ports
     | RefreshNetworks
-    | OpenNewNetworkForm
+    | OpenNewNetworkForm String
     | OpenEditNetworkForm NetworkSummary
     | CancelNetworkForm
+    | UpdateNetworkKind String
     | UpdateNetworkName String
     | UpdateNetworkSecurity String
     | UpdateNetworkPassphrase String
@@ -906,6 +934,9 @@ type Msg
     | ToggleNetworkBand String
     | UpdateNetworkVlan String
     | ToggleNetworkIsolate
+    | ToggleNetworkInternet
+    | ToggleNetworkMdnsReflect
+    | ToggleNetworkAllowFromMain
     | SubmitNetworkForm
     | GotSaveNetworkResult (Result ApiError ( Int, String ))
     | AskDeleteNetwork String
@@ -1813,9 +1844,9 @@ update msg model =
             , fetchNetworks
             )
 
-        OpenNewNetworkForm ->
+        OpenNewNetworkForm kind ->
             ( { model
-                | networkForm = Just initialNetworkForm
+                | networkForm = Just (networkFormForKind kind)
                 , confirmDeleteNetwork = Nothing
               }
             , Cmd.none
@@ -1823,6 +1854,9 @@ update msg model =
 
         OpenEditNetworkForm net ->
             let
+                kind =
+                    normalizeNetworkKind net.kind
+
                 preset =
                     if List.member net.txpower [ "auto", "low", "medium", "high" ] then
                         net.txpower
@@ -1846,6 +1880,7 @@ update msg model =
                 | networkForm =
                     Just
                         { originalName = Just net.name
+                        , kind = kind
                         , name = net.name
                         , security = net.security
                         , passphrase = ""
@@ -1864,6 +1899,14 @@ update msg model =
                                 ""
                         , bands = net.bands
                         , isolate = net.isolate
+                        , internet = net.internet
+                        , mdnsReflect =
+                            if kind == "guest" then
+                                False
+
+                            else
+                                net.mdnsReflect
+                        , allowFromMain = net.allowFromMain
                         }
                 , confirmDeleteNetwork = Nothing
               }
@@ -1872,6 +1915,32 @@ update msg model =
 
         CancelNetworkForm ->
             ( { model | networkForm = Nothing }, Cmd.none )
+
+        UpdateNetworkKind rawKind ->
+            let
+                nextKind =
+                    normalizeNetworkKind rawKind
+
+                policy =
+                    defaultPolicyForKind nextKind
+            in
+            ( updateNetworkForm
+                (\f ->
+                    if f.kind == nextKind then
+                        f
+
+                    else
+                        { f
+                            | kind = nextKind
+                            , internet = policy.internet
+                            , mdnsReflect = policy.mdnsReflect
+                            , allowFromMain = policy.allowFromMain
+                            , isolate = policy.isolate
+                        }
+                )
+                model
+            , Cmd.none
+            )
 
         UpdateNetworkName v ->
             ( updateNetworkForm (\f -> { f | name = v }) model, Cmd.none )
@@ -1946,6 +2015,28 @@ update msg model =
 
         ToggleNetworkIsolate ->
             ( updateNetworkForm (\f -> { f | isolate = not f.isolate }) model, Cmd.none )
+
+        ToggleNetworkInternet ->
+            ( updateNetworkForm (\f -> { f | internet = not f.internet }) model, Cmd.none )
+
+        ToggleNetworkMdnsReflect ->
+            ( updateNetworkForm
+                (\f ->
+                    { f
+                        | mdnsReflect =
+                            if normalizeNetworkKind f.kind == "guest" then
+                                False
+
+                            else
+                                not f.mdnsReflect
+                    }
+                )
+                model
+            , Cmd.none
+            )
+
+        ToggleNetworkAllowFromMain ->
+            ( updateNetworkForm (\f -> { f | allowFromMain = not f.allowFromMain }) model, Cmd.none )
 
         SubmitNetworkForm ->
             case model.networkForm of
@@ -4296,8 +4387,14 @@ viewWifiTab model =
                     [ button [ type_ "button", class "text-link", onClick RefreshNetworks, disabled isBusy ]
                         [ text "Refresh" ]
                     , if model.networkForm == Nothing then
-                        button [ type_ "button", class "subtle-btn", onClick OpenNewNetworkForm, disabled isBusy ]
-                            [ text "+ Add Wi-Fi Network" ]
+                        div [ class "quick-add-group" ]
+                            [ button [ type_ "button", class "subtle-btn", onClick (OpenNewNetworkForm "main"), disabled isBusy ]
+                                [ text "+ Add Network" ]
+                            , button [ type_ "button", class "subtle-btn quick-add-iot", onClick (OpenNewNetworkForm "iot"), disabled isBusy ]
+                                [ text "+ Add IoT" ]
+                            , button [ type_ "button", class "subtle-btn quick-add-guest", onClick (OpenNewNetworkForm "guest"), disabled isBusy ]
+                                [ text "+ Add Guest" ]
+                            ]
 
                       else
                         text ""
@@ -4375,25 +4472,88 @@ viewNetworkCard expertMode isBusy isOnlyNetwork confirmDelete net =
                 )
                 net.assignedPorts
 
+        kind =
+            normalizeNetworkKind net.kind
+
         vlanBadgeText =
             if net.vlan > 0 then
                 "VLAN " ++ String.fromInt net.vlan
 
             else
                 "Default VLAN"
+
+        vlanSubnetBadge =
+            case net.ipv4Subnet of
+                Just subnet ->
+                    if String.isEmpty (String.trim subnet) then
+                        vlanBadgeText
+
+                    else
+                        vlanBadgeText ++ " · " ++ subnet
+
+                Nothing ->
+                    vlanBadgeText
+
+        policyTags =
+            case kind of
+                "iot" ->
+                    List.filterMap identity
+                        [ if net.allowFromMain then
+                            Just (span [ class "policy-tag" ] [ text "Main → IoT" ])
+
+                          else
+                            Nothing
+                        , if net.mdnsReflect then
+                            Just (span [ class "policy-tag" ] [ text "mDNS" ])
+
+                          else
+                            Nothing
+                        , if not net.internet then
+                            Just (span [ class "policy-tag policy-local-only" ] [ text "Local only" ])
+
+                          else
+                            Nothing
+                        ]
+
+                "guest" ->
+                    List.filterMap identity
+                        [ Just
+                            (if net.internet then
+                                span [ class "policy-tag" ] [ text "Internet only" ]
+
+                             else
+                                span [ class "policy-tag policy-local-only" ] [ text "Local only" ]
+                            )
+                        , if net.isolate then
+                            Just (span [ class "policy-tag" ] [ text "Clients isolated" ])
+
+                          else
+                            Nothing
+                        ]
+
+                _ ->
+                    if not net.internet then
+                        [ span [ class "policy-tag policy-local-only" ] [ text "Local only" ] ]
+
+                    else
+                        []
     in
     div [ class "wifi-card" ]
         [ div [ class "wifi-card-head" ]
             [ div [ class "wifi-card-main" ]
                 [ div [ class "wifi-card-title" ]
-                    [ strong [] [ text net.name ] ]
-                , div [ class "wifi-card-meta" ]
-                    [ span [] [ text (securityLabel net.security) ]
-                    , span [ class "mono" ] [ text (powerDisplay net) ]
+                    [ strong [] [ text net.name ]
+                    , span [ class ("pill pill-kind-" ++ kind) ] [ text (networkKindLabel kind) ]
                     ]
+                , div [ class "wifi-card-meta" ]
+                    ([ span [] [ text (securityLabel net.security) ]
+                     , span [ class "mono" ] [ text (powerDisplay net) ]
+                     ]
+                        ++ policyTags
+                    )
                 , if expertMode then
                     div [ class "wifi-card-badges" ]
-                        [ span [ class "pill pill-info" ] [ text vlanBadgeText ]
+                        [ span [ class "pill pill-info" ] [ text vlanSubnetBadge ]
                         , span [ class "pill pill-info" ] [ text (formatBands net.bands) ]
                         , if net.isolate then
                             span [ class "pill pill-warn" ] [ text "Isolated" ]
@@ -4464,13 +4624,35 @@ viewNetworkForm expertMode isBusy f =
         isEditing =
             f.originalName /= Nothing
 
+        kind =
+            normalizeNetworkKind f.kind
+
         headingText =
             case f.originalName of
                 Just orig ->
                     "Edit Wi-Fi Network — " ++ orig
 
                 Nothing ->
-                    "Add Wi-Fi Network"
+                    case kind of
+                        "iot" ->
+                            "Add IoT Network"
+
+                        "guest" ->
+                            "Add Guest Network"
+
+                        _ ->
+                            "Add Wi-Fi Network"
+
+        namePlaceholder =
+            case kind of
+                "iot" ->
+                    "e.g. Home IoT"
+
+                "guest" ->
+                    "e.g. Home Guest"
+
+                _ ->
+                    "e.g. Home Wi-Fi"
 
         passRequired =
             not (isEditing && f.hasPassphrase)
@@ -4491,6 +4673,29 @@ viewNetworkForm expertMode isBusy f =
 
             else
                 "RADIUS shared secret"
+
+        kindButton value labelText =
+            let
+                isActive =
+                    kind == value
+            in
+            button
+                [ type_ "button"
+                , classList
+                    [ ( "kind-btn", True )
+                    , ( "kind-" ++ value, True )
+                    , ( "active", isActive )
+                    ]
+                , attribute "aria-pressed"
+                    (if isActive then
+                        "true"
+
+                     else
+                        "false"
+                    )
+                , onClick (UpdateNetworkKind value)
+                ]
+                [ text labelText ]
     in
     div [ class "network-form-panel" ]
         [ div [ class "network-form-head" ]
@@ -4498,7 +4703,19 @@ viewNetworkForm expertMode isBusy f =
             , button [ type_ "button", class "text-link", onClick CancelNetworkForm ] [ text "Cancel" ]
             ]
         , form [ class "form-grid", onSubmit SubmitNetworkForm, attribute "autocomplete" "off" ]
-            [ detailInput "net-name" "Network Name (SSID)" f.name "e.g. Home Wi-Fi" UpdateNetworkName True Nothing (Just 32) "text"
+            [ div [ class "detail-row" ]
+                [ span [ class "detail-key" ] [ text "Network Type" ]
+                , div [ class "detail-val" ]
+                    [ div [ class "kind-picker", attribute "role" "group", attribute "aria-label" "Network type" ]
+                        [ kindButton "main" "Main"
+                        , kindButton "iot" "IoT"
+                        , kindButton "guest" "Guest"
+                        ]
+                    , div [ class ("kind-summary kind-summary-" ++ kind) ]
+                        [ text (networkKindSummary kind) ]
+                    ]
+                ]
+            , detailInput "net-name" "Network Name (SSID)" f.name namePlaceholder UpdateNetworkName True Nothing (Just 32) "text"
             , detailSelect "net-sec"
                 "Security"
                 f.security
@@ -4534,7 +4751,28 @@ viewNetworkForm expertMode isBusy f =
                 ]
             , if expertMode then
                 div [ class "network-form-expert" ]
-                    [ detailInputMono "net-txpower-dbm" "Exact Power (dBm)" f.txpowerDbm "Optional (1–30, overrides preset)" UpdateNetworkTxpowerDbm False Nothing Nothing "number"
+                    [ div [ class "detail-row" ]
+                        [ span [ class "detail-key" ] [ text "Internet Access" ]
+                        , div [ class "option-group" ]
+                            [ viewToggle f.internet "Allow Internet access" ToggleNetworkInternet False ]
+                        ]
+                    , if kind == "iot" then
+                        div []
+                            [ div [ class "detail-row" ]
+                                [ span [ class "detail-key" ] [ text "mDNS Discovery" ]
+                                , div [ class "option-group" ]
+                                    [ viewToggle f.mdnsReflect "mDNS discovery (AirPlay / HomeKit / Cast)" ToggleNetworkMdnsReflect False ]
+                                ]
+                            , div [ class "detail-row" ]
+                                [ span [ class "detail-key" ] [ text "Inter-VLAN Access" ]
+                                , div [ class "option-group" ]
+                                    [ viewToggle f.allowFromMain "Allow Main → IoT access" ToggleNetworkAllowFromMain False ]
+                                ]
+                            ]
+
+                      else
+                        text ""
+                    , detailInputMono "net-txpower-dbm" "Exact Power (dBm)" f.txpowerDbm "Optional (1–30, overrides preset)" UpdateNetworkTxpowerDbm False Nothing Nothing "number"
                     , div [ class "detail-row" ]
                         [ span [ class "detail-key" ] [ text "Bands" ]
                         , div [ class "option-group" ]
@@ -6396,6 +6634,9 @@ fetchNetworks =
 submitSaveNetwork : NetworkForm -> Cmd Msg
 submitSaveNetwork f =
     let
+        kind =
+            normalizeNetworkKind f.kind
+
         isPsk =
             isPskSecurity f.security
 
@@ -6416,6 +6657,18 @@ submitSaveNetwork f =
             Encode.object
                 [ ( "original_name", f.originalName |> Maybe.map Encode.string |> Maybe.withDefault Encode.null )
                 , ( "name", Encode.string (String.trim f.name) )
+                , ( "kind", Encode.string kind )
+                , ( "internet", Encode.bool f.internet )
+                , ( "mdns_reflect"
+                  , Encode.bool
+                        (if kind == "guest" then
+                            False
+
+                         else
+                            f.mdnsReflect
+                        )
+                  )
+                , ( "allow_from_main", Encode.bool f.allowFromMain )
                 , ( "security", Encode.string f.security )
                 , ( "passphrase"
                   , if isPsk then
@@ -7310,6 +7563,11 @@ networkSummaryDecoder =
         |> andMap (Decode.field "name" Decode.string)
         |> andMap (defaultField "vlan" 0 Decode.int)
         |> andMap (optionalField "vlan_name" Decode.string)
+        |> andMap (defaultField "kind" "main" Decode.string)
+        |> andMap (defaultField "internet" True Decode.bool)
+        |> andMap (defaultField "mdns_reflect" False Decode.bool)
+        |> andMap (defaultField "allow_from_main" False Decode.bool)
+        |> andMap (optionalField "ipv4_subnet" Decode.string)
         |> andMap (defaultField "security" "none" Decode.string)
         |> andMap (defaultField "has_passphrase" False Decode.bool)
         |> andMap (optionalField "radius_server" Decode.string)
@@ -7371,6 +7629,70 @@ isExpertOnlyTab tab =
 
         _ ->
             True
+
+
+normalizeNetworkKind : String -> String
+normalizeNetworkKind raw =
+    case String.toLower (String.trim raw) of
+        "iot" ->
+            "iot"
+
+        "guest" ->
+            "guest"
+
+        _ ->
+            "main"
+
+
+defaultPolicyForKind : String -> { internet : Bool, mdnsReflect : Bool, allowFromMain : Bool, isolate : Bool }
+defaultPolicyForKind raw =
+    case normalizeNetworkKind raw of
+        "iot" ->
+            { internet = True
+            , mdnsReflect = True
+            , allowFromMain = True
+            , isolate = False
+            }
+
+        "guest" ->
+            { internet = True
+            , mdnsReflect = False
+            , allowFromMain = False
+            , isolate = True
+            }
+
+        _ ->
+            { internet = True
+            , mdnsReflect = False
+            , allowFromMain = False
+            , isolate = False
+            }
+
+
+networkKindLabel : String -> String
+networkKindLabel raw =
+    case normalizeNetworkKind raw of
+        "iot" ->
+            "IoT"
+
+        "guest" ->
+            "Guest"
+
+        _ ->
+            "Main"
+
+
+networkKindSummary : String -> String
+networkKindSummary raw =
+    case normalizeNetworkKind raw of
+        "iot" ->
+            "Smart home — isolated VLAN; Main can reach IoT and AirPlay/HomeKit/Cast discovery works automatically, while IoT cannot reach Main."
+
+        "guest" ->
+            "Guest hotspot — Internet only; blocked from all local networks and isolated from other guests on Wi-Fi and Ethernet."
+
+        _ ->
+            "Trusted network — full local and Internet access; can reach IoT devices."
 
 
 isPskSecurity : String -> Bool

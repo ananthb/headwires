@@ -208,6 +208,9 @@ pub fn render_with_context(
         "gateway/firewall".to_string(),
         render_firewall(it, w, &full, true),
     );
+    if let Some(avahi) = render_avahi_conf(&full) {
+        files.insert("gateway/avahi-daemon.conf".to_string(), avahi);
+    }
     if sole_gateway {
         files.insert("gateway/active".to_string(), b"1\n".to_vec());
     }
@@ -628,7 +631,12 @@ fn render_wireless(
             }
             let net = if ssid.vlan == 0 { 1 } else { ssid.vlan };
             f.option("network", &vlan_ifname(net));
-            if ssid.isolate {
+            let zone_isolate = s
+                .zones
+                .iter()
+                .find(|z| z.vlans.contains(&net))
+                .is_some_and(|z| z.isolate_clients);
+            if ssid.isolate || zone_isolate {
                 f.option_bool("isolate", true);
             }
             if let Some(bss) = ctx
@@ -851,6 +859,79 @@ fn render_firewall(it: &Intent, w: &Wire, s: &Scope, gateway: bool) -> Vec<u8> {
             f.option("dest", "wan");
         }
 
+        // Asymmetric Main -> IoT stateful forwarding: fw4 is stateful and
+        // default forward is REJECT, so Main can initiate to IoT and receive
+        // replies while IoT cannot initiate connections to Main.
+        for src in &s.zones {
+            if src.effective_kind() != "main" {
+                continue;
+            }
+            for dst in &s.zones {
+                if dst.effective_kind() == "iot" && dst.allow_from_main {
+                    f.section("forwarding", "");
+                    f.option("src", &src.name);
+                    f.option("dest", &dst.name);
+                }
+            }
+        }
+
+        const V4_PRIVATE: &[&str] = &[
+            "10.0.0.0/8",
+            "172.16.0.0/12",
+            "192.168.0.0/16",
+            "100.64.0.0/10",
+            "169.254.0.0/16",
+        ];
+        const V6_PRIVATE: &[&str] = &["fc00::/7", "fe80::/10"];
+
+        // Defense-in-depth Guest -> private ranges block.
+        for z in &s.zones {
+            if z.effective_kind() != "guest" {
+                continue;
+            }
+            f.section("rule", "");
+            f.option("name", &format!("Reject-Guest-to-Private-{}-v4", z.name));
+            f.option("family", "ipv4");
+            f.option("src", &z.name);
+            f.option("dest", "*");
+            f.option("proto", "all");
+            for cidr in V4_PRIVATE {
+                f.list("dest_ip", cidr);
+            }
+            f.option("target", "REJECT");
+
+            f.section("rule", "");
+            f.option("name", &format!("Reject-Guest-to-Private-{}-v6", z.name));
+            f.option("family", "ipv6");
+            f.option("src", &z.name);
+            f.option("dest", "*");
+            f.option("proto", "all");
+            for cidr in V6_PRIVATE {
+                f.list("dest_ip", cidr);
+            }
+            f.option("target", "REJECT");
+        }
+
+        // mDNS reflection firewall rules (never allow guest zones).
+        if s.zones
+            .iter()
+            .any(|z| z.mdns_reflect && z.effective_kind() != "guest")
+        {
+            for z in &s.zones {
+                if z.effective_kind() == "guest" {
+                    continue;
+                }
+                if z.effective_kind() == "main" || z.mdns_reflect {
+                    f.section("rule", "");
+                    f.option("name", &format!("allow-mdns-{}", z.name));
+                    f.option("src", &z.name);
+                    f.option("proto", "udp");
+                    f.option("dest_port", "5353");
+                    f.option("target", "ACCEPT");
+                }
+            }
+        }
+
         if let Some(ts) = &it.tailscale {
             f.section("zone", "");
             f.option("name", "tailscale");
@@ -934,15 +1015,6 @@ fn render_firewall(it: &Intent, w: &Wire, s: &Scope, gateway: bool) -> Vec<u8> {
         let untrusted = w.uplinks.iter().any(|u| u.untrusted);
         let captive_portal = has_captive_portal(w);
         if untrusted || captive_portal {
-            const V4_PRIVATE: &[&str] = &[
-                "10.0.0.0/8",
-                "172.16.0.0/12",
-                "192.168.0.0/16",
-                "100.64.0.0/10",
-                "169.254.0.0/16",
-            ];
-            const V6_PRIVATE: &[&str] = &["fc00::/7", "fe80::/10"];
-
             for z in &s.zones {
                 if !z.internet {
                     continue;
@@ -1027,6 +1099,38 @@ fn render_firewall(it: &Intent, w: &Wire, s: &Scope, gateway: bool) -> Vec<u8> {
     }
 
     f.into_bytes()
+}
+
+fn render_avahi_conf(s: &Scope) -> Option<Vec<u8>> {
+    let has_reflect = s
+        .zones
+        .iter()
+        .any(|z| z.mdns_reflect && z.effective_kind() != "guest");
+    let has_main = s.zones.iter().any(|z| z.effective_kind() == "main");
+    if !(has_reflect && has_main) {
+        return None;
+    }
+
+    let mut ifaces: BTreeSet<String> = BTreeSet::new();
+    for z in &s.zones {
+        if z.effective_kind() == "guest" {
+            continue;
+        }
+        if z.effective_kind() == "main" || z.mdns_reflect {
+            for &id in &z.vlans {
+                ifaces.insert(format!("br-fabric.{id}"));
+            }
+        }
+    }
+    if ifaces.is_empty() {
+        return None;
+    }
+
+    let joined = ifaces.into_iter().collect::<Vec<_>>().join(",");
+    let conf = format!(
+        "[server]\nuse-ipv4=yes\nuse-ipv6=yes\nallow-interfaces={joined}\nratelimit-interval-usec=1000000\nratelimit-burst=1000\n\n[reflector]\nenable-reflector=yes\n"
+    );
+    Some(conf.into_bytes())
 }
 
 fn render_mwan3(it: &Intent, w: &Wire) -> Vec<u8> {
@@ -1280,6 +1384,9 @@ fn render_headwire(it: &Intent, w: &Wire, gen: i64, s: &Scope, ctx: RenderContex
     for p in &profiles {
         f.section("profile", &p.name);
         f.option_int("pvid", p.pvid);
+        if p.isolated {
+            f.option_bool("isolated", true);
+        }
     }
 
     f.into_bytes()
@@ -1311,6 +1418,7 @@ fn effective_zones(it: &Intent) -> Vec<Zone> {
             name: v.name,
             vlans: vec![v.id],
             internet: true,
+            ..Default::default()
         })
         .collect()
 }
@@ -1395,11 +1503,13 @@ mod tests {
                     name: "office".to_string(),
                     vlans: vec![10],
                     internet: true,
+                    ..Default::default()
                 },
                 Zone {
                     name: "guest".to_string(),
                     vlans: vec![20],
                     internet: true,
+                    ..Default::default()
                 },
             ],
             ssids: vec![
@@ -1425,6 +1535,7 @@ mod tests {
             port_profiles: vec![PortProfile {
                 name: "office".to_string(),
                 pvid: 10,
+                ..Default::default()
             }],
             wires: vec![Wire {
                 wire_id: "a1b2c3d4e5f6".to_string(),
@@ -1833,6 +1944,7 @@ mod tests {
                 name: "lan".to_string(),
                 vlans: vec![10],
                 internet: true,
+                ..Default::default()
             }],
             ssids: vec![Ssid {
                 name: "TravelNet".to_string(),
@@ -2725,5 +2837,229 @@ mod tests {
         assert!(r0_exp.contains("option channel 'auto'"));
         assert!(r0_exp.contains("option txpower '12'"));
         assert!(!r1_exp.contains("option txpower"));
+    }
+
+    #[test]
+    fn test_render_main_iot_guest_policies_and_mdns() {
+        let mut ports = BTreeMap::new();
+        ports.insert("lan1".to_string(), "iot".to_string());
+        ports.insert("lan2".to_string(), "guest".to_string());
+        let it = Intent {
+            site: Site {
+                site_id: "home-site".to_string(),
+                name: "Home".to_string(),
+                domain: "lan".to_string(),
+                country: "US".to_string(),
+                mgmt_vlan: 99,
+                ..Default::default()
+            },
+            vlans: vec![
+                Vlan {
+                    id: 10,
+                    name: "main".to_string(),
+                    ..Default::default()
+                },
+                Vlan {
+                    id: 30,
+                    name: "iot".to_string(),
+                    ..Default::default()
+                },
+                Vlan {
+                    id: 40,
+                    name: "guest".to_string(),
+                    ..Default::default()
+                },
+            ],
+            zones: vec![
+                Zone {
+                    name: "main".to_string(),
+                    vlans: vec![10],
+                    internet: true,
+                    kind: "main".to_string(),
+                    ..Default::default()
+                },
+                Zone {
+                    name: "iot".to_string(),
+                    vlans: vec![30],
+                    internet: false,
+                    kind: "iot".to_string(),
+                    mdns_reflect: true,
+                    allow_from_main: true,
+                    isolate_clients: false,
+                },
+                Zone {
+                    name: "guest".to_string(),
+                    vlans: vec![40],
+                    internet: true,
+                    kind: "guest".to_string(),
+                    mdns_reflect: false,
+                    allow_from_main: false,
+                    isolate_clients: true,
+                },
+            ],
+            ssids: vec![
+                Ssid {
+                    name: "MainWiFi".to_string(),
+                    vlan: 10,
+                    kind: "main".to_string(),
+                    security: "sae-mixed".to_string(),
+                    passphrase: "main-password".to_string(),
+                    bands: vec!["5g".to_string()],
+                    ..Default::default()
+                },
+                Ssid {
+                    name: "IoTWiFi".to_string(),
+                    vlan: 30,
+                    kind: "iot".to_string(),
+                    security: "psk2".to_string(),
+                    passphrase: "iot-password".to_string(),
+                    bands: vec!["2g".to_string()],
+                    ..Default::default()
+                },
+                Ssid {
+                    name: "GuestWiFi".to_string(),
+                    vlan: 40,
+                    kind: "guest".to_string(),
+                    security: "none".to_string(),
+                    bands: vec!["2g".to_string()],
+                    isolate: false, // zone isolate_clients must still emit isolate '1'
+                    ..Default::default()
+                },
+            ],
+            port_profiles: vec![
+                PortProfile {
+                    name: "iot".to_string(),
+                    pvid: 30,
+                    isolated: false,
+                },
+                PortProfile {
+                    name: "guest".to_string(),
+                    pvid: 40,
+                    isolated: true,
+                },
+            ],
+            wires: vec![Wire {
+                wire_id: "a1b2c3d4e5f6".to_string(),
+                pubkey: "k1".to_string(),
+                name: "gw".to_string(),
+                wan_port: "eth1".to_string(),
+                ports,
+                ..Default::default()
+            }],
+            tailscale: None,
+        };
+
+        let files = render(&it, &it.wires[0], &test_device(), 12).unwrap();
+        let fw = as_str(&files, "gateway/firewall");
+
+        // Main -> IoT stateful forwarding present, IoT -> Main absent.
+        assert!(fw.contains("option src 'main'\n\toption dest 'iot'"));
+        assert!(!fw.contains("option src 'iot'\n\toption dest 'main'"));
+
+        // IoT local-only omits IoT -> wan; Main and Guest retain wan forwarding.
+        assert!(fw.contains("option src 'main'\n\toption dest 'wan'"));
+        assert!(fw.contains("option src 'guest'\n\toption dest 'wan'"));
+        assert!(!fw.contains("option src 'iot'\n\toption dest 'wan'"));
+
+        // Defense-in-depth Guest -> Private v4/v6 rules.
+        let g4 = fw
+            .split("option name 'Reject-Guest-to-Private-guest-v4'")
+            .nth(1)
+            .unwrap()
+            .split("config rule")
+            .next()
+            .unwrap();
+        assert!(g4.contains("option family 'ipv4'"));
+        assert!(g4.contains("option src 'guest'"));
+        assert!(g4.contains("option dest '*'"));
+        assert!(g4.contains("option proto 'all'"));
+        for cidr in [
+            "10.0.0.0/8",
+            "172.16.0.0/12",
+            "192.168.0.0/16",
+            "100.64.0.0/10",
+            "169.254.0.0/16",
+        ] {
+            assert!(g4.contains(&format!("list dest_ip '{cidr}'")));
+        }
+        assert!(g4.contains("option target 'REJECT'"));
+
+        let g6 = fw
+            .split("option name 'Reject-Guest-to-Private-guest-v6'")
+            .nth(1)
+            .unwrap()
+            .split("config rule")
+            .next()
+            .unwrap();
+        assert!(g6.contains("option family 'ipv6'"));
+        assert!(g6.contains("option src 'guest'"));
+        assert!(g6.contains("option dest '*'"));
+        assert!(g6.contains("option proto 'all'"));
+        assert!(g6.contains("list dest_ip 'fc00::/7'"));
+        assert!(g6.contains("list dest_ip 'fe80::/10'"));
+        assert!(g6.contains("option target 'REJECT'"));
+
+        // mDNS firewall rules include main & iot, exclude guest.
+        assert!(fw.contains("option name 'allow-mdns-main'"));
+        assert!(fw.contains("option name 'allow-mdns-iot'"));
+        assert!(!fw.contains("allow-mdns-guest"));
+
+        let mdns_iot = fw
+            .split("option name 'allow-mdns-iot'")
+            .nth(1)
+            .unwrap()
+            .split("config rule")
+            .next()
+            .unwrap();
+        assert!(mdns_iot.contains("option src 'iot'"));
+        assert!(mdns_iot.contains("option proto 'udp'"));
+        assert!(mdns_iot.contains("option dest_port '5353'"));
+        assert!(mdns_iot.contains("option target 'ACCEPT'"));
+
+        // gateway/avahi-daemon.conf emitted and hashed, strictly excluding guest & wan.
+        let avahi = as_str(&files, "gateway/avahi-daemon.conf");
+        assert!(avahi.contains("allow-interfaces=br-fabric.10,br-fabric.30\n"));
+        assert!(avahi.contains("enable-reflector=yes\n"));
+        assert!(!avahi.contains("br-fabric.40"));
+        assert!(!avahi.contains("eth1"));
+        assert!(as_str(&files, "manifest.json").contains(r#""gateway/avahi-daemon.conf""#));
+
+        // Wi-Fi isolation emitted from zone.isolate_clients even when ssid.isolate is false.
+        let wifi = as_str(&files, "config/wireless");
+        let guest_wifi = wifi
+            .split("option ssid 'GuestWiFi'")
+            .nth(1)
+            .unwrap()
+            .split("config wifi-iface")
+            .next()
+            .unwrap();
+        assert!(guest_wifi.contains("option isolate '1'"));
+        let iot_wifi = wifi
+            .split("option ssid 'IoTWiFi'")
+            .nth(1)
+            .unwrap()
+            .split("config wifi-iface")
+            .next()
+            .unwrap();
+        assert!(!iot_wifi.contains("option isolate '1'"));
+
+        // Port profile isolated flag emitted for guest, omitted for iot.
+        let hw = as_str(&files, "config/headwire");
+        let guest_prof = hw
+            .split("config profile 'guest'")
+            .nth(1)
+            .unwrap()
+            .split("config profile")
+            .next()
+            .unwrap();
+        assert!(guest_prof.contains("option isolated '1'"));
+        let iot_prof = hw
+            .split("config profile 'iot'")
+            .nth(1)
+            .unwrap()
+            .split("config profile")
+            .next()
+            .unwrap();
+        assert!(!iot_prof.contains("option isolated"));
     }
 }

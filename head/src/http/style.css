@@ -864,6 +864,21 @@ a.auth-link:hover {
   border-color: var(--line-2);
 }
 
+.pill-kind-main {
+  color: var(--ok);
+  border-color: rgba(123, 196, 127, 0.55);
+}
+
+.pill-kind-iot {
+  color: var(--accent);
+  border-color: rgba(240, 151, 90, 0.55);
+}
+
+.pill-kind-guest {
+  color: #82b4d9;
+  border-color: rgba(130, 180, 217, 0.55);
+}
+
 /* Upgrades / Progress */
 
 .run-card {
@@ -1024,6 +1039,110 @@ a.auth-link:hover {
 }
 
 /* Wi-Fi Networks & Port Assignment */
+
+.quick-add-group {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+}
+
+.quick-add-iot:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.quick-add-guest:hover {
+  border-color: #82b4d9;
+  color: #82b4d9;
+}
+
+.policy-tag {
+  font-family: var(--mono);
+  font-size: 0.7rem;
+  line-height: 1.35;
+  padding: 0.04rem 0.35rem;
+  border: 1px solid var(--line-2);
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.policy-tag.policy-local-only {
+  color: var(--warn);
+  border-color: rgba(230, 184, 92, 0.5);
+}
+
+.kind-picker {
+  display: inline-flex;
+  border: 1px solid var(--line-2);
+  background: var(--bg);
+}
+
+.kind-btn {
+  padding: 0.32rem 0.95rem;
+  background: transparent;
+  border: 0;
+  border-right: 1px solid var(--line-2);
+  border-radius: 0;
+  font-family: var(--mono);
+  font-size: 0.78rem;
+  color: var(--muted);
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.kind-btn:last-child {
+  border-right: 0;
+}
+
+.kind-btn:hover {
+  color: var(--fg);
+  background: rgba(243, 243, 239, 0.04);
+}
+
+.kind-btn.active {
+  font-weight: 600;
+}
+
+.kind-btn.active.kind-main {
+  background: rgba(123, 196, 127, 0.12);
+  color: var(--ok);
+  box-shadow: inset 0 -2px 0 var(--ok);
+}
+
+.kind-btn.active.kind-iot {
+  background: rgba(240, 151, 90, 0.12);
+  color: var(--accent);
+  box-shadow: inset 0 -2px 0 var(--accent);
+}
+
+.kind-btn.active.kind-guest {
+  background: rgba(130, 180, 217, 0.12);
+  color: #82b4d9;
+  box-shadow: inset 0 -2px 0 #82b4d9;
+}
+
+.kind-summary {
+  margin-top: 0.55rem;
+  padding: 0.45rem 0.7rem;
+  border: 1px solid var(--line);
+  border-left: 2px solid var(--line-2);
+  font-size: 0.8rem;
+  line-height: 1.45;
+  color: var(--muted);
+}
+
+.kind-summary-main {
+  border-left-color: var(--ok);
+}
+
+.kind-summary-iot {
+  border-left-color: var(--accent);
+}
+
+.kind-summary-guest {
+  border-left-color: #82b4d9;
+}
 
 .wifi-card-list {
   display: flex;
@@ -1268,5 +1387,13 @@ a.auth-link:hover {
   }
   .port-grid {
     grid-template-columns: 1fr;
+  }
+  .kind-picker {
+    display: flex;
+    width: 100%;
+  }
+  .kind-btn {
+    flex: 1;
+    text-align: center;
   }
 }
