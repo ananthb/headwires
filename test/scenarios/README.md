@@ -41,7 +41,10 @@ fixture does not loop on a given target, the harness should inject the reboot
 directly rather than tuning this file into something that happens to work on
 one board.
 
-## Not yet covered
+## Automated harness
 
-§10 lists eight further scenarios, all of which need the fabric and the
-transport. They belong with §5 and §6 work, not here.
+All 18 failure-injection scenarios from `doc/design.md` §10 plus 4 security
+regression scenarios are executed by [`../harness/run.sh`](../harness/run.sh)
+(with `--driver sim` for CI and `--driver rig` for a 4-WIRE + smart PDU +
+managed switch bench). See [`../harness/README.md`](../harness/README.md) for
+usage, hardware-rig environment variables, and the `metrics.json` schema.

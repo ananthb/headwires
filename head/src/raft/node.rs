@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -74,6 +75,7 @@ pub struct ClusterNode {
     intent: Arc<intent::Store>,
     rf: Arc<rf::RfStore>,
     applied_tx: broadcast::Sender<AppliedEvent>,
+    keys_initialized: Arc<AtomicBool>,
 }
 
 struct StepDownGuard<'a> {
@@ -117,10 +119,11 @@ impl ClusterNode {
             .context("validate openraft config")?,
         );
 
+        let keys_initialized = sm_store.keys_initialized();
         let raft = Raft::new(
             cfg.node_id,
             raft_cfg,
-            RaftHttpNetwork::new(),
+            RaftHttpNetwork::new(Arc::clone(&registry)),
             log_store,
             sm_store,
         )
@@ -134,6 +137,7 @@ impl ClusterNode {
             intent,
             rf,
             applied_tx,
+            keys_initialized,
         }))
     }
 
@@ -240,6 +244,14 @@ impl ClusterNode {
 
     pub fn raft(&self) -> &Raft<TypeConfig> {
         &self.raft
+    }
+
+    pub fn registry(&self) -> &Arc<Registry> {
+        &self.registry
+    }
+
+    pub fn is_keys_initialized(&self) -> bool {
+        self.keys_initialized.load(Ordering::Acquire)
     }
 
     pub fn node_id(&self) -> u64 {
@@ -368,7 +380,7 @@ impl ClusterNode {
                 let Some(addr) = leader_addr else {
                     return Err(NoQuorumError("no cluster leader elected".to_string()).into());
                 };
-                network::forward_write(&addr, &cmd).await
+                network::forward_write(&addr, &cmd, &self.registry).await
             }
             Ok(Err(RaftError::APIError(ClientWriteError::ChangeMembershipError(e)))) => {
                 bail!("membership error: {e}")
@@ -419,7 +431,7 @@ impl ClusterNode {
             meta,
             added_by: added_by.to_string(),
         };
-        network::forward_add_member(&leader.raft_addr, &req).await
+        network::forward_add_member(&leader.raft_addr, &req, &self.registry).await
     }
 
     pub(crate) async fn add_member_local(
@@ -583,7 +595,7 @@ impl ClusterNode {
             if now >= next_elect_at {
                 let (_, ref addr) = other_voters[peer_idx % other_voters.len()];
                 peer_idx += 1;
-                let _ = network::trigger_peer_elect(addr).await;
+                let _ = network::trigger_peer_elect(addr, &self.registry).await;
                 next_elect_at = now + Duration::from_millis(250);
             }
 
@@ -1116,5 +1128,170 @@ mod tests {
         );
 
         stop_node(s1).await;
+    }
+
+    fn signed_request(
+        client: &reqwest::Client,
+        addr: &str,
+        path: &str,
+        seed: [u8; 32],
+        ts: u64,
+        body: Vec<u8>,
+    ) -> reqwest::RequestBuilder {
+        let (ts_hdr, pub_hex, sig_hex) = network::sign_raft_headers(seed, ts, path, &body);
+        client
+            .post(format!("http://{addr}{path}"))
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .header(network::HEADER_RAFT_TS, ts_hdr)
+            .header(network::HEADER_RAFT_PUB, pub_hex)
+            .header(network::HEADER_RAFT_SIG, sig_hex)
+            .body(body)
+    }
+
+    fn unix_now() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+    }
+
+    #[tokio::test]
+    async fn raft_rpc_requires_valid_signature_timestamp_and_guards_init_keys() {
+        let site_id = "raft-auth-test";
+        let leader = spawn_test_node(1, site_id, true).await;
+        let joiner = spawn_test_node(2, site_id, false).await;
+        leader.node.bootstrap_if_needed().await.unwrap();
+        assert!(leader.node.is_keys_initialized());
+        assert!(!joiner.node.is_keys_initialized());
+
+        let client = reqwest::Client::new();
+        let leader_addr = leader.node.cfg.raft_advertise.clone();
+        let joiner_addr = joiner.node.cfg.raft_advertise.clone();
+        let leader_seed = leader.registry.signing_key_seed();
+        let mut wrong_seed = [0u8; 32];
+        rand::rngs::OsRng.fill_bytes(&mut wrong_seed);
+
+        let all_endpoints = [
+            "/raft/vote",
+            "/raft/append",
+            "/raft/snapshot",
+            "/raft/forward",
+            "/raft/add-member",
+            "/raft/elect",
+        ];
+
+        // 1. Unauthenticated requests to all 6 Raft endpoints return 401 Unauthorized.
+        for path in all_endpoints {
+            let resp = client
+                .post(format!("http://{leader_addr}{path}"))
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body("{}")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                reqwest::StatusCode::UNAUTHORIZED,
+                "unauthenticated {path} must return 401"
+            );
+        }
+
+        // 2. Wrong-key signature returns 401 on an initialized node.
+        let elect_resp = signed_request(
+            &client,
+            &leader_addr,
+            "/raft/elect",
+            wrong_seed,
+            unix_now(),
+            Vec::new(),
+        )
+        .send()
+        .await
+        .unwrap();
+        assert_eq!(elect_resp.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        // 3. Expired timestamps (>60s past and >60s future) return 401.
+        let now = unix_now();
+        for bad_ts in [now.saturating_sub(61), now + 61] {
+            let resp = signed_request(
+                &client,
+                &leader_addr,
+                "/raft/elect",
+                leader_seed,
+                bad_ts,
+                Vec::new(),
+            )
+            .send()
+            .await
+            .unwrap();
+            assert_eq!(
+                resp.status(),
+                reqwest::StatusCode::UNAUTHORIZED,
+                "ts={bad_ts} (now={now}) must return 401"
+            );
+        }
+
+        // 4. Uninitialized joiner rejects /raft/forward, /raft/add-member, /raft/elect, /raft/vote
+        // even with a valid Ed25519 signature.
+        for path in [
+            "/raft/forward",
+            "/raft/add-member",
+            "/raft/elect",
+            "/raft/vote",
+        ] {
+            let resp = signed_request(
+                &client,
+                &joiner_addr,
+                path,
+                leader_seed,
+                now,
+                b"{}".to_vec(),
+            )
+            .send()
+            .await
+            .unwrap();
+            assert_eq!(
+                resp.status(),
+                reqwest::StatusCode::UNAUTHORIZED,
+                "uninitialized joiner must reject {path} with 401"
+            );
+        }
+
+        // 5. InitClusterKeys over /raft/forward is rejected unconditionally with 403 Forbidden.
+        let init_cmd = ClusterCommand::InitClusterKeys {
+            signing_key_seed: wrong_seed,
+            dpp_csign_pkcs8_hex: leader.registry.dpp_csign_pkcs8_hex(),
+            ft_key: [7u8; 32],
+            initial_state: None,
+        };
+        let init_body = serde_json::to_vec(&init_cmd).unwrap();
+        let fwd_resp = signed_request(
+            &client,
+            &leader_addr,
+            "/raft/forward",
+            leader_seed,
+            now,
+            init_body,
+        )
+        .send()
+        .await
+        .unwrap();
+        assert_eq!(fwd_resp.status(), reqwest::StatusCode::FORBIDDEN);
+
+        // 6. Duplicate InitClusterKeys submitted locally is rejected by state machine.
+        let dup_resp = leader.node.submit(init_cmd).await.unwrap();
+        match dup_resp {
+            ClusterResponse::Error(msg) => assert!(
+                msg.contains("already initialized"),
+                "unexpected duplicate InitClusterKeys error: {msg}"
+            ),
+            other => panic!("expected Error for duplicate InitClusterKeys, got {other:?}"),
+        }
+
+        // Verify leader's original signing key was NOT overwritten.
+        assert_eq!(leader.registry.signing_key_seed(), leader_seed);
+
+        stop_node(joiner).await;
+        stop_node(leader).await;
     }
 }

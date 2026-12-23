@@ -324,6 +324,10 @@ pub struct SitePeer {
     pub allowed_zones: Vec<String>,
 }
 
+fn has_control_char(s: &str) -> bool {
+    s.bytes().any(|b| b.is_ascii_control())
+}
+
 fn is_valid_name(s: &str) -> bool {
     let b = s.as_bytes();
     if b.is_empty() || b.len() > 32 {
@@ -546,10 +550,13 @@ impl Intent {
         if s.site_id.is_empty() {
             bail!("site: site_id is required");
         }
+        if has_control_char(&s.site_id) {
+            bail!("site: site_id must not contain control characters");
+        }
         if !s.domain.is_empty() && !is_valid_name(&s.domain) {
             bail!("site: domain {:?} is not a bare lowercase label", s.domain);
         }
-        if s.country.len() != 2 || s.country.to_uppercase() != s.country {
+        if s.country.len() != 2 || !s.country.bytes().all(|b| b.is_ascii_uppercase()) {
             bail!("site: country {:?} is not ISO 3166-1 alpha-2", s.country);
         }
         if s.mgmt_vlan < 2 || s.mgmt_vlan > 4094 {
@@ -634,6 +641,18 @@ impl Intent {
         for w in &self.ssids {
             if w.name.is_empty() || w.name.len() > 32 {
                 bail!("ssid {:?}: name must be 1-32 bytes", w.name);
+            }
+            if has_control_char(&w.name) {
+                bail!(
+                    "ssid {:?}: name must not contain control characters",
+                    w.name
+                );
+            }
+            if has_control_char(&w.passphrase) {
+                bail!(
+                    "ssid {:?}: passphrase must not contain control characters",
+                    w.name
+                );
             }
             if !ssids.insert(w.name.as_str()) {
                 bail!("ssid {:?}: duplicate", w.name);
@@ -741,6 +760,12 @@ impl Intent {
                     w.wire_id
                 );
             }
+            if has_control_char(&w.name) {
+                bail!(
+                    "wire {}: name must not contain control characters",
+                    w.wire_id
+                );
+            }
             if !w.wan_port.is_empty() && !w.uplinks.is_empty() {
                 bail!(
                     "wire {}: cannot set both wan_port and uplinks (wan_port is shorthand for a single Ethernet uplink)",
@@ -770,6 +795,34 @@ impl Intent {
                 }
                 if !uplink_names.insert(u.name.as_str()) {
                     bail!("wire {}: duplicate uplink name {:?}", w.wire_id, u.name);
+                }
+                if has_control_char(&u.ssid) {
+                    bail!(
+                        "wire {}: uplink {:?}: ssid must not contain control characters",
+                        w.wire_id,
+                        u.name
+                    );
+                }
+                if has_control_char(&u.passphrase) {
+                    bail!(
+                        "wire {}: uplink {:?}: passphrase must not contain control characters",
+                        w.wire_id,
+                        u.name
+                    );
+                }
+                if has_control_char(&u.username) {
+                    bail!(
+                        "wire {}: uplink {:?}: username must not contain control characters",
+                        w.wire_id,
+                        u.name
+                    );
+                }
+                if has_control_char(&u.password) {
+                    bail!(
+                        "wire {}: uplink {:?}: password must not contain control characters",
+                        w.wire_id,
+                        u.name
+                    );
                 }
                 if u.metric == Some(0) {
                     bail!(
@@ -1544,5 +1597,87 @@ mod tests {
         guest_mdns.zones[2].mdns_reflect = true;
         let err = guest_mdns.validate().unwrap_err().to_string();
         assert!(err.contains("mdns_reflect"));
+    }
+
+    #[test]
+    fn test_validate_rejects_control_chars_and_invalid_country() {
+        for bad in ["a\nb", "a\rb", "a\0b", "a\tb", "a\x7fb"] {
+            let mut it = base_wifi_intent();
+            it.site.site_id = bad.to_string();
+            assert!(it.validate().is_err(), "site_id accepted {bad:?}");
+
+            let mut it = base_wifi_intent();
+            it.wires[0].name = bad.to_string();
+            assert!(it.validate().is_err(), "wire.name accepted {bad:?}");
+
+            let mut it = base_wifi_intent();
+            it.ssids = vec![Ssid {
+                name: bad.to_string(),
+                security: "none".to_string(),
+                ..Default::default()
+            }];
+            assert!(it.validate().is_err(), "ssid.name accepted {bad:?}");
+
+            let mut it = base_wifi_intent();
+            it.ssids = vec![Ssid {
+                name: "SafeNet".to_string(),
+                security: "psk2".to_string(),
+                passphrase: format!("pw123456{bad}"),
+                ..Default::default()
+            }];
+            let err = it.validate().unwrap_err().to_string();
+            assert!(
+                !err.contains("pw123456"),
+                "error leaked ssid passphrase: {err}"
+            );
+
+            let mut it = base_wifi_intent();
+            it.wires[0].uplinks[0].ssid = bad.to_string();
+            assert!(it.validate().is_err(), "u.ssid accepted {bad:?}");
+
+            let mut it = base_wifi_intent();
+            it.wires[0].uplinks[0].security = "psk2".to_string();
+            it.wires[0].uplinks[0].passphrase = format!("up123456{bad}");
+            let err = it.validate().unwrap_err().to_string();
+            assert!(
+                !err.contains("up123456"),
+                "error leaked uplink passphrase: {err}"
+            );
+
+            let mut it = base_wifi_intent();
+            it.wires[0].uplinks = vec![Uplink {
+                name: "wan".to_string(),
+                kind: UplinkKind::Pppoe,
+                device: "eth0".to_string(),
+                username: bad.to_string(),
+                password: "secretpassword".to_string(),
+                ..Default::default()
+            }];
+            assert!(it.validate().is_err(), "u.username accepted {bad:?}");
+
+            let mut it = base_wifi_intent();
+            it.wires[0].uplinks = vec![Uplink {
+                name: "wan".to_string(),
+                kind: UplinkKind::Pppoe,
+                device: "eth0".to_string(),
+                username: "user".to_string(),
+                password: format!("pp123456{bad}"),
+                ..Default::default()
+            }];
+            let err = it.validate().unwrap_err().to_string();
+            assert!(
+                !err.contains("pp123456"),
+                "error leaked uplink password: {err}"
+            );
+        }
+
+        for bad_country in ["us", "U1", "U\n", "12", "USA", "U", ""] {
+            let mut it = base_wifi_intent();
+            it.site.country = bad_country.to_string();
+            assert!(
+                it.validate().is_err(),
+                "site.country accepted {bad_country:?}"
+            );
+        }
     }
 }

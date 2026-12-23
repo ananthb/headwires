@@ -33,6 +33,16 @@ pub const WIRED_LINK_COST: u32 = WIRED_HOP_COST;
 pub const WIRELESS_LINK_COST: u32 = WIRELESS_HOP_COST;
 /// Maximum retained alert entries (bounded memory on small devices, §2).
 const MAX_ALERTS: usize = 64;
+/// Maximum negative-cached peer IDs retained per port.
+const MAX_NEG_CACHE_ENTRIES: usize = 64;
+/// Consecutive AEAD decrypt failures required before tearing down an active session.
+const MAX_CONSECUTIVE_DECRYPT_FAILURES: u32 = 5;
+/// Maximum site-matching announcements processed per second on a quarantined port.
+const MAX_QUARANTINED_ANNOUNCES_PER_SEC: u32 = 10;
+/// Sliding window duration for quarantined-port announcement rate limiting.
+const ANNOUNCE_RATE_WINDOW: Duration = Duration::from_secs(1);
+/// Maximum tracked rogue DHCP `(wire_id, port)` pairs (bounded memory on 64 MiB devices).
+const MAX_ROGUE_DHCP_TRACKED: usize = 64;
 
 /// Timer configuration for [`FabricEngine`].
 #[derive(Debug, Clone, Copy)]
@@ -263,6 +273,7 @@ struct ActiveSession {
     next_ping_seq: u32,
     last_ping_seq: Option<u32>,
     missed_heartbeats: u32,
+    consecutive_decrypt_failures: u32,
     next_wires_req_at: Instant,
 }
 
@@ -272,6 +283,8 @@ struct PortRuntime {
     carrier: bool,
     quarantine_deadline: Option<Instant>,
     last_announce: Option<(HwAnnounce, Instant)>,
+    announce_window_start: Option<Instant>,
+    announce_window_count: u32,
     cached_peer_port: Option<([u8; 6], String)>,
     handshake: Option<InFlightHandshake>,
     session: Option<ActiveSession>,
@@ -292,6 +305,8 @@ impl PortRuntime {
             carrier: false,
             quarantine_deadline: None,
             last_announce: None,
+            announce_window_start: None,
+            announce_window_count: 0,
             cached_peer_port: None,
             handshake: None,
             session: None,
@@ -312,6 +327,8 @@ impl PortRuntime {
     fn clear_link_state(&mut self) {
         self.quarantine_deadline = None;
         self.last_announce = None;
+        self.announce_window_start = None;
+        self.announce_window_count = 0;
         self.cached_peer_port = None;
         self.handshake = None;
         self.session = None;
@@ -338,7 +355,7 @@ pub struct FabricEngine {
     wires: WiresStore,
     timings: FabricTimings,
     ports: BTreeMap<String, PortRuntime>,
-    neg_cache_ids: BTreeMap<[u8; 6], Instant>,
+    neg_cache_ids: BTreeMap<(String, [u8; 6]), Instant>,
     neg_cache_keys: BTreeMap<[u8; 32], Instant>,
     next_announce_at: Instant,
     next_session_id: u32,
@@ -538,6 +555,8 @@ impl FabricEngine {
             .collect();
         for p in removed {
             self.ports.remove(&p);
+            self.neg_cache_ids.retain(|(port, _), _| port != &p);
+            self.rogue_dhcp_reported.retain(|(_, port)| port != &p);
             let _ = bridge.quarantine(&p);
         }
         for p in &self.config.ports {
@@ -659,6 +678,8 @@ impl FabricEngine {
         }
         let _ = bridge.quarantine(name);
         self.ports.remove(name);
+        self.neg_cache_ids.retain(|(port, _), _| port != name);
+        self.rogue_dhcp_reported.retain(|(_, port)| port != name);
 
         let mut actions = EngineActions::default();
         self.emit_port_change(name, PortRole::Down, "sta_removed", &mut actions);
@@ -691,6 +712,8 @@ impl FabricEngine {
                     .is_some_and(|pr| pr.kind == PortKind::WirelessSta)
                 {
                     self.ports.remove(&old);
+                    self.neg_cache_ids.retain(|(port, _), _| port != &old);
+                    self.rogue_dhcp_reported.retain(|(_, port)| port != &old);
                     self.emit_port_change(&old, PortRole::Down, "sta_detached", actions);
                 }
             }
@@ -798,7 +821,8 @@ impl FabricEngine {
     ) -> EngineActions {
         let mut actions = EngineActions::default();
         for (id, pk) in &entries {
-            self.neg_cache_ids.remove(id);
+            self.neg_cache_ids
+                .retain(|(_, cached_id), _| cached_id != id);
             self.neg_cache_keys.remove(pk);
         }
         self.wires.commit(blob, version, entries);
@@ -1306,6 +1330,26 @@ impl FabricEngine {
             return;
         }
 
+        // Rate-limit announcements on quarantined ports before allocating or
+        // touching `last_announce` / `quarantine_deadline`.
+        if let Some(pr) = self.ports.get_mut(port) {
+            if pr.role == PortRole::Quarantined {
+                match pr.announce_window_start {
+                    Some(start) if now.saturating_duration_since(start) < ANNOUNCE_RATE_WINDOW => {
+                        if pr.announce_window_count >= MAX_QUARANTINED_ANNOUNCES_PER_SEC {
+                            return;
+                        }
+                        pr.announce_window_count += 1;
+                    }
+                    _ => {
+                        pr.announce_window_start = Some(now);
+                        pr.announce_window_count = 1;
+                    }
+                }
+            }
+        }
+
+        let neg_cached_id = self.is_neg_cached_id(port, &ann.wire_id, now);
         let mut need_reelect = false;
         let mut trigger_wires_req = false;
         let mut should_start_hs = false;
@@ -1330,10 +1374,7 @@ impl FabricEngine {
                 }
             } else if pr.handshake.is_none()
                 && is_handshake_initiator(&self.config.identity.wire_id, &ann.wire_id)
-                && !self
-                    .neg_cache_ids
-                    .get(&ann.wire_id)
-                    .is_some_and(|exp| *exp > now)
+                && !neg_cached_id
                 && pr.next_handshake_at.is_none_or(|at| now >= at)
             {
                 should_start_hs = true;
@@ -1350,9 +1391,15 @@ impl FabricEngine {
         }
 
         // Rogue DHCP guard (§5.9): alert if any non-root peer advertises FLAG_SERVING_DHCP.
+        // Cap tracked entries so spoofed announcements cannot exhaust memory.
         if ann.has_flag(FLAG_SERVING_DHCP) && ann.wire_id != self.root_id {
-            let key = (ann.wire_id, port.to_string());
-            if self.rogue_dhcp_reported.insert(key) {
+            let already_reported = self
+                .rogue_dhcp_reported
+                .iter()
+                .any(|(wid, p)| *wid == ann.wire_id && p == port);
+            if !already_reported && self.rogue_dhcp_reported.len() < MAX_ROGUE_DHCP_TRACKED {
+                self.rogue_dhcp_reported
+                    .insert((ann.wire_id, port.to_string()));
                 self.push_alert(
                     format!(
                         "rogue DHCP: non-root peer {} advertising serving_dhcp on {port}",
@@ -1361,9 +1408,9 @@ impl FabricEngine {
                     actions,
                 );
             }
-        } else {
+        } else if !self.rogue_dhcp_reported.is_empty() {
             self.rogue_dhcp_reported
-                .remove(&(ann.wire_id, port.to_string()));
+                .retain(|(wid, p)| !(*wid == ann.wire_id && p == port));
         }
 
         if trigger_wires_req {
@@ -1441,7 +1488,7 @@ impl FabricEngine {
                 return;
             }
             if step == 2 && we_initiate {
-                if self.is_neg_cached_id(&sender_wire_id, now) {
+                if self.is_neg_cached_id(port, &sender_wire_id, now) {
                     return;
                 }
                 if let Some(pr) = self.ports.get_mut(port) {
@@ -1462,13 +1509,14 @@ impl FabricEngine {
 
         match step {
             1 if !we_initiate => {
-                if self.is_neg_cached_id(&sender_wire_id, now) {
-                    return;
-                }
+                // Never allow an unsolicited step-1 frame to tear down an active session.
                 if let Some(pr) = self.ports.get(port) {
-                    if pr.next_handshake_at.is_some_and(|at| now < at) {
+                    if pr.session.is_some() || pr.next_handshake_at.is_some_and(|at| now < at) {
                         return;
                     }
+                }
+                if self.is_neg_cached_id(port, &sender_wire_id, now) {
+                    return;
                 }
                 let res = (|| -> Result<(FabricHandshake, Vec<u8>)> {
                     let mut hs = FabricHandshake::new_responder(
@@ -1738,6 +1786,7 @@ impl FabricEngine {
                 next_ping_seq: 1,
                 last_ping_seq: None,
                 missed_heartbeats: 0,
+                consecutive_decrypt_failures: 0,
                 next_wires_req_at: now,
             });
         }
@@ -1774,7 +1823,7 @@ impl FabricEngine {
         actions: &mut EngineActions,
     ) {
         let neg_exp = now + self.timings.negative_cache_ttl;
-        self.neg_cache_ids.insert(peer_id, neg_exp);
+        self.insert_neg_cache_id(port, peer_id, neg_exp, now);
         if let Some(pk) = peer_pub {
             self.neg_cache_keys.insert(pk, neg_exp);
         }
@@ -1814,7 +1863,7 @@ impl FabricEngine {
     ) {
         let my_id = self.config.identity.wire_id;
         let my_wires_ver = self.wires.version;
-        let mut decrypt_failed = false;
+        let mut quarantine_on_decrypt = false;
         let mut decoded_msg: Option<LinkMsg> = None;
 
         if let Some(pr) = self.ports.get_mut(port) {
@@ -1825,15 +1874,26 @@ impl FabricEngine {
                 return;
             }
             match sess.transport.decrypt_msg(ciphertext) {
-                Ok(msg) => decoded_msg = Some(msg),
-                Err(_) => decrypt_failed = true,
+                Ok(msg) => {
+                    sess.consecutive_decrypt_failures = 0;
+                    decoded_msg = Some(msg);
+                }
+                Err(_) => {
+                    sess.consecutive_decrypt_failures =
+                        sess.consecutive_decrypt_failures.saturating_add(1);
+                    if sess.consecutive_decrypt_failures >= MAX_CONSECUTIVE_DECRYPT_FAILURES {
+                        quarantine_on_decrypt = true;
+                    }
+                }
             }
         }
 
-        if decrypt_failed {
+        if quarantine_on_decrypt {
             self.quarantine_port_immediately(port, "decrypt_failed", now, bridge, actions);
             self.push_alert(
-                format!("transport decrypt failed on {port}; returned to quarantine"),
+                format!(
+                    "transport decrypt failed {MAX_CONSECUTIVE_DECRYPT_FAILURES} consecutive times on {port}; returned to quarantine"
+                ),
                 actions,
             );
             self.re_elect(now, bridge, actions);
@@ -2558,8 +2618,46 @@ impl FabricEngine {
         id
     }
 
-    fn is_neg_cached_id(&self, id: &[u8; 6], now: Instant) -> bool {
-        self.neg_cache_ids.get(id).is_some_and(|exp| *exp > now)
+    fn is_neg_cached_id(&self, port: &str, id: &[u8; 6], now: Instant) -> bool {
+        self.neg_cache_ids
+            .iter()
+            .any(|((p, cid), exp)| p == port && cid == id && *exp > now)
+    }
+
+    fn insert_neg_cache_id(
+        &mut self,
+        port: &str,
+        peer_id: [u8; 6],
+        expires_at: Instant,
+        now: Instant,
+    ) {
+        self.neg_cache_ids.retain(|_, exp| *exp > now);
+        if let Some((_, existing_exp)) = self
+            .neg_cache_ids
+            .iter_mut()
+            .find(|((p, cid), _)| p == port && *cid == peer_id)
+        {
+            *existing_exp = expires_at;
+            return;
+        }
+        loop {
+            let count = self.neg_cache_ids.keys().filter(|(p, _)| p == port).count();
+            if count < MAX_NEG_CACHE_ENTRIES {
+                break;
+            }
+            let Some(oldest_key) = self
+                .neg_cache_ids
+                .iter()
+                .filter(|((p, _), _)| p == port)
+                .min_by_key(|(_, exp)| **exp)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            self.neg_cache_ids.remove(&oldest_key);
+        }
+        self.neg_cache_ids
+            .insert((port.to_string(), peer_id), expires_at);
     }
 
     fn is_neg_cached_key(&self, pk: &[u8; 32], now: Instant) -> bool {
@@ -4186,5 +4284,617 @@ mod tests {
         );
         assert_eq!(ap.engine.downstream_count(), 0);
         assert_eq!(ap.engine.sta_ports(), vec!["bh-ap.sta2"]);
+    }
+
+    #[test]
+    fn malformed_handshake_step1_does_not_drop_active_trunk() {
+        let sk = SigningKey::from_bytes(&[0xb0; 32]);
+        let t0 = Instant::now();
+        let mut init = make_node(
+            &sk,
+            "hs1",
+            &["lan1"],
+            AdoptionPolicy::Open,
+            262_144,
+            None,
+            t0,
+        );
+        let mut resp = make_node(
+            &sk,
+            "hs1",
+            &["lan2"],
+            AdoptionPolicy::Open,
+            262_144,
+            None,
+            t0,
+        );
+        if init.engine.config().identity.wire_id > resp.engine.config().identity.wire_id {
+            std::mem::swap(&mut init, &mut resp);
+        }
+        let blob = wires_blob(&sk, "hs1", 1, &[&init, &resp]);
+        init.engine
+            .update_wires(&blob, t0, &mut init.bridge)
+            .unwrap();
+        resp.engine
+            .update_wires(&blob, t0, &mut resp.bridge)
+            .unwrap();
+
+        init.engine.set_carrier("lan1", true, t0, &mut init.bridge);
+        resp.engine.set_carrier("lan2", true, t0, &mut resp.bridge);
+        let ti = init.engine.tick(t0, &mut init.bridge);
+        let tr = resp.engine.tick(t0, &mut resp.bridge);
+        pump_pair(
+            &mut init,
+            "lan1",
+            &mut resp,
+            "lan2",
+            ti.tx_frames,
+            tr.tx_frames,
+            t0,
+        );
+        assert_eq!(resp.engine.port_role("lan2"), Some(PortRole::Trunk));
+
+        let sid = resp.engine.ports["lan2"]
+            .session
+            .as_ref()
+            .unwrap()
+            .session_id;
+        let bad_step1 = LinkFrame::Handshake {
+            session_id: sid.wrapping_add(1),
+            step: 1,
+            sender_wire_id: init.engine.config().identity.wire_id,
+            sender_port: "lan1".to_string(),
+            payload: vec![0xde; 32],
+        }
+        .encode()
+        .unwrap();
+
+        let act = resp
+            .engine
+            .handle_frame("lan2", &bad_step1, t0, &mut resp.bridge);
+        assert!(act.tx_frames.is_empty());
+        assert_eq!(resp.engine.port_role("lan2"), Some(PortRole::Trunk));
+        assert!(resp.engine.ports["lan2"].session.is_some());
+        assert_eq!(
+            resp.bridge.state().get("lan2"),
+            Some(&PortBridgeState::Trunk {
+                vlans: vec![10, 20, 99],
+                mgmt_vlan: 99,
+            })
+        );
+    }
+
+    #[test]
+    fn single_corrupt_transport_frame_does_not_drop_active_trunk() {
+        let sk = SigningKey::from_bytes(&[0xb1; 32]);
+        let t0 = Instant::now();
+        let mut a = make_node(
+            &sk,
+            "ct",
+            &["lan1"],
+            AdoptionPolicy::Open,
+            262_144,
+            None,
+            t0,
+        );
+        let mut b = make_node(
+            &sk,
+            "ct",
+            &["lan2"],
+            AdoptionPolicy::Open,
+            262_144,
+            None,
+            t0,
+        );
+        let blob = wires_blob(&sk, "ct", 1, &[&a, &b]);
+        a.engine.update_wires(&blob, t0, &mut a.bridge).unwrap();
+        b.engine.update_wires(&blob, t0, &mut b.bridge).unwrap();
+
+        a.engine.set_carrier("lan1", true, t0, &mut a.bridge);
+        b.engine.set_carrier("lan2", true, t0, &mut b.bridge);
+        let ta = a.engine.tick(t0, &mut a.bridge);
+        let tb = b.engine.tick(t0, &mut b.bridge);
+        pump_pair(
+            &mut a,
+            "lan1",
+            &mut b,
+            "lan2",
+            ta.tx_frames,
+            tb.tx_frames,
+            t0,
+        );
+        assert_eq!(a.engine.port_role("lan1"), Some(PortRole::Trunk));
+
+        let sid = a.engine.ports["lan1"].session.as_ref().unwrap().session_id;
+        let b_id = b.engine.config().identity.wire_id;
+        let corrupt = LinkFrame::Transport {
+            session_id: sid,
+            sender_wire_id: b_id,
+            ciphertext: vec![0xaa; 32],
+        }
+        .encode()
+        .unwrap();
+
+        // Single corrupt frame drops cleanly without tearing down the trunk.
+        a.engine.handle_frame("lan1", &corrupt, t0, &mut a.bridge);
+        assert_eq!(a.engine.port_role("lan1"), Some(PortRole::Trunk));
+        assert_eq!(
+            a.engine.ports["lan1"]
+                .session
+                .as_ref()
+                .unwrap()
+                .consecutive_decrypt_failures,
+            1
+        );
+
+        // Up to threshold - 1 consecutive failures still keep the trunk alive.
+        for expected in 2..MAX_CONSECUTIVE_DECRYPT_FAILURES {
+            a.engine.handle_frame("lan1", &corrupt, t0, &mut a.bridge);
+            assert_eq!(a.engine.port_role("lan1"), Some(PortRole::Trunk));
+            assert_eq!(
+                a.engine.ports["lan1"]
+                    .session
+                    .as_ref()
+                    .unwrap()
+                    .consecutive_decrypt_failures,
+                expected
+            );
+        }
+
+        // Valid heartbeat exchange resets consecutive failure counter back to 0.
+        let t10 = t0 + Duration::from_secs(10);
+        let ta10 = a.engine.tick(t10, &mut a.bridge);
+        let tb10 = b.engine.tick(t10, &mut b.bridge);
+        pump_pair(
+            &mut a,
+            "lan1",
+            &mut b,
+            "lan2",
+            ta10.tx_frames,
+            tb10.tx_frames,
+            t10,
+        );
+        assert_eq!(a.engine.port_role("lan1"), Some(PortRole::Trunk));
+        assert_eq!(
+            a.engine.ports["lan1"]
+                .session
+                .as_ref()
+                .unwrap()
+                .consecutive_decrypt_failures,
+            0
+        );
+
+        // Reaching MAX_CONSECUTIVE_DECRYPT_FAILURES consecutive bad frames quarantines the port.
+        for _ in 0..MAX_CONSECUTIVE_DECRYPT_FAILURES {
+            a.engine.handle_frame("lan1", &corrupt, t10, &mut a.bridge);
+        }
+        assert_eq!(a.engine.port_role("lan1"), Some(PortRole::Quarantined));
+        assert!(a.engine.ports["lan1"].session.is_none());
+        assert_eq!(
+            a.bridge.state().get("lan1"),
+            Some(&PortBridgeState::Quarantined)
+        );
+    }
+
+    #[test]
+    fn spoofed_handshake_failure_on_port_a_does_not_poison_port_b() {
+        let sk = SigningKey::from_bytes(&[0xb2; 32]);
+        let t0 = Instant::now();
+        let mut a = make_node(
+            &sk,
+            "neg",
+            &["lan1", "lan2"],
+            AdoptionPolicy::Open,
+            262_144,
+            None,
+            t0,
+        );
+        let mut b = make_node(
+            &sk,
+            "neg",
+            &["lan3"],
+            AdoptionPolicy::Open,
+            262_144,
+            None,
+            t0,
+        );
+        if a.engine.config().identity.wire_id > b.engine.config().identity.wire_id {
+            std::mem::swap(&mut a, &mut b);
+            let mut a_ports = a.engine.config().ports.clone();
+            if a_ports.len() < 2 {
+                // Ensure `a` is the dual-port initiator.
+                a_ports = vec!["lan1".to_string(), "lan2".to_string()];
+                let mut cfg = a.engine.config().clone();
+                cfg.ports = a_ports;
+                a.engine.apply_reloaded_config(cfg, t0, &mut a.bridge);
+            }
+        }
+        let b_id = b.engine.config().identity.wire_id;
+        a.engine.set_carrier("lan1", true, t0, &mut a.bridge);
+        a.engine.set_carrier("lan2", true, t0, &mut a.bridge);
+
+        // Poison b_id on port lan1 only.
+        a.engine.record_handshake_failure(
+            "lan1",
+            b_id,
+            None,
+            "spoofed failure",
+            t0,
+            &mut a.bridge,
+            &mut EngineActions::default(),
+        );
+        let ann = b.engine.build_announce().encode();
+
+        // Suppressed on lan1...
+        let act_lan1 = a.engine.handle_frame("lan1", &ann, t0, &mut a.bridge);
+        assert!(act_lan1.tx_frames.is_empty());
+
+        // ...but still initiates normally on lan2.
+        let act_lan2 = a.engine.handle_frame("lan2", &ann, t0, &mut a.bridge);
+        assert_eq!(act_lan2.tx_frames.len(), 1);
+
+        // Per-port negative cache stays bounded at MAX_NEG_CACHE_ENTRIES.
+        for i in 0..(MAX_NEG_CACHE_ENTRIES + 20) {
+            let fake_id = [0xaa, 0xbb, 0, 0, (i >> 8) as u8, i as u8];
+            a.engine.record_handshake_failure(
+                "lan1",
+                fake_id,
+                None,
+                "flood",
+                t0 + Duration::from_millis(i as u64),
+                &mut a.bridge,
+                &mut EngineActions::default(),
+            );
+        }
+        let lan1_entries = a
+            .engine
+            .neg_cache_ids
+            .keys()
+            .filter(|(p, _)| p == "lan1")
+            .count();
+        assert_eq!(lan1_entries, MAX_NEG_CACHE_ENTRIES);
+    }
+
+    #[test]
+    fn rogue_dhcp_flood_caps_tracked_entries_and_quarantine_rate_limits() {
+        let sk = SigningKey::from_bytes(&[0xb3; 32]);
+        let t0 = Instant::now();
+        let mut n = make_node(
+            &sk,
+            "fld",
+            &["lan1", "lan2"],
+            AdoptionPolicy::Open,
+            262_144,
+            None,
+            t0,
+        );
+        let site = site_id8("fld");
+
+        // Promote lan1 to Access so announcements bypass quarantine rate limiting
+        // and directly exercise the rogue_dhcp_reported cap.
+        n.engine.set_carrier("lan1", true, t0, &mut n.bridge);
+        let t2 = t0 + Duration::from_secs(2);
+        n.engine.tick(t2, &mut n.bridge);
+        assert_eq!(n.engine.port_role("lan1"), Some(PortRole::Access));
+
+        for i in 0u16..200 {
+            let wid = [0xde, 0xad, 0x00, 0x01, (i >> 8) as u8, i as u8];
+            let ann = HwAnnounce {
+                flags: FLAG_SERVING_DHCP | FLAG_GATEWAY_ELIGIBLE,
+                wire_id: wid,
+                root_id: wid,
+                site_id: site,
+                path_cost: 0,
+                wires_version: 1,
+                hop_count: 0,
+                path_len: 1,
+                path: [wid, [0; 6], [0; 6], [0; 6]],
+            };
+            n.engine
+                .handle_frame("lan1", &ann.encode(), t2, &mut n.bridge);
+        }
+        assert!(n.engine.rogue_dhcp_reported.len() <= MAX_ROGUE_DHCP_TRACKED);
+        assert_eq!(n.engine.rogue_dhcp_reported.len(), MAX_ROGUE_DHCP_TRACKED);
+        assert!(n.engine.alerts().len() <= MAX_ALERTS);
+
+        // On quarantined port lan2, >10 announcements within 1 s are dropped cheaply.
+        n.engine.set_carrier("lan2", true, t2, &mut n.bridge);
+        assert_eq!(n.engine.port_role("lan2"), Some(PortRole::Quarantined));
+        for i in 0u16..50 {
+            let wid = [0xfe, 0xed, 0x00, 0x02, (i >> 8) as u8, i as u8];
+            let ann = HwAnnounce {
+                flags: FLAG_GATEWAY_ELIGIBLE,
+                wire_id: wid,
+                root_id: wid,
+                site_id: site,
+                path_cost: 0,
+                wires_version: 1,
+                hop_count: 0,
+                path_len: 1,
+                path: [wid, [0; 6], [0; 6], [0; 6]],
+            };
+            n.engine
+                .handle_frame("lan2", &ann.encode(), t2, &mut n.bridge);
+        }
+        let last_seen = n.engine.ports["lan2"]
+            .last_announce
+            .as_ref()
+            .unwrap()
+            .0
+            .wire_id;
+        assert_eq!(
+            last_seen,
+            [
+                0xfe,
+                0xed,
+                0x00,
+                0x02,
+                0x00,
+                (MAX_QUARANTINED_ANNOUNCES_PER_SEC - 1) as u8
+            ]
+        );
+    }
+
+    #[test]
+    fn forged_announce_valid_site_unenrolled_key_denied_trunk() {
+        let sk = SigningKey::from_bytes(&[0xc1; 32]);
+        let t0 = Instant::now();
+        let make_gt = |min_id: [u8; 6], adoption: AdoptionPolicy| loop {
+            let n = make_node(&sk, "forge", &["lan1"], adoption, 262_144, None, t0);
+            if n.engine.config().identity.wire_id > min_id {
+                return n;
+            }
+        };
+        let make_anchor = |adoption: AdoptionPolicy| loop {
+            let n = make_node(&sk, "forge", &["lan1"], adoption, 262_144, None, t0);
+            if n.engine.config().identity.wire_id[0] < 0x40 {
+                return n;
+            }
+        };
+
+        let mut a_open = make_anchor(AdoptionPolicy::Open);
+        let mut a_strict = make_anchor(AdoptionPolicy::Strict);
+        let max_a = a_open
+            .engine
+            .config()
+            .identity
+            .wire_id
+            .max(a_strict.engine.config().identity.wire_id);
+        let legit_b = make_gt(max_a, AdoptionPolicy::Open);
+        let mut eve = make_gt(max_a, AdoptionPolicy::Open);
+        let mut eve2 = make_gt(max_a, AdoptionPolicy::Open);
+
+        let legit_id = legit_b.engine.config().identity.wire_id;
+        assert_ne!(eve.engine.config().identity.wire_id, legit_id);
+        assert_ne!(eve2.engine.config().identity.wire_id, legit_id);
+
+        // Authorized list includes only a_open, a_strict, and legit_b (NOT eve).
+        let blob = wires_blob(&sk, "forge", 1, &[&a_open, &a_strict, &legit_b]);
+        a_open
+            .engine
+            .update_wires(&blob, t0, &mut a_open.bridge)
+            .unwrap();
+        a_strict
+            .engine
+            .update_wires(&blob, t0, &mut a_strict.bridge)
+            .unwrap();
+
+        let forged_ann = HwAnnounce {
+            flags: FLAG_GATEWAY_ELIGIBLE,
+            wire_id: legit_id,
+            root_id: legit_id,
+            site_id: site_id8("forge"),
+            path_cost: 0,
+            wires_version: 1,
+            hop_count: 0,
+            path_len: 1,
+            path: [legit_id, [0; 6], [0; 6], [0; 6]],
+        };
+
+        // Open mode: forged announce + real handshake from eve's unenrolled static key
+        // must NOT grant Trunk — lands isolated on mgmt VLAN only.
+        a_open
+            .engine
+            .set_carrier("lan1", true, t0, &mut a_open.bridge);
+        eve.engine.set_carrier("lan1", true, t0, &mut eve.bridge);
+        let act = a_open
+            .engine
+            .handle_frame("lan1", &forged_ann.encode(), t0, &mut a_open.bridge);
+        assert!(!act.tx_frames.is_empty());
+        pump_pair(
+            &mut a_open,
+            "lan1",
+            &mut eve,
+            "lan1",
+            act.tx_frames,
+            Vec::new(),
+            t0,
+        );
+        assert_eq!(a_open.engine.port_role("lan1"), Some(PortRole::Pending));
+        assert_eq!(
+            a_open.bridge.state().get("lan1"),
+            Some(&PortBridgeState::Pending {
+                mgmt_vlan: 99,
+                isolated: true
+            })
+        );
+
+        // Strict mode: forged announce + unenrolled static key stays completely Quarantined.
+        a_strict
+            .engine
+            .set_carrier("lan1", true, t0, &mut a_strict.bridge);
+        eve2.engine.set_carrier("lan1", true, t0, &mut eve2.bridge);
+        let act_s =
+            a_strict
+                .engine
+                .handle_frame("lan1", &forged_ann.encode(), t0, &mut a_strict.bridge);
+        assert!(!act_s.tx_frames.is_empty());
+        pump_pair(
+            &mut a_strict,
+            "lan1",
+            &mut eve2,
+            "lan1",
+            act_s.tx_frames,
+            Vec::new(),
+            t0,
+        );
+        assert_eq!(a_strict.engine.port_role("lan1"), Some(PortRole::Pending));
+        assert_eq!(
+            a_strict.bridge.state().get("lan1"),
+            Some(&PortBridgeState::Quarantined)
+        );
+    }
+
+    #[test]
+    fn dual_wan_simultaneous_boot_single_serving_dhcp() {
+        let sk = SigningKey::from_bytes(&[0xc2; 32]);
+        let t0 = Instant::now();
+        let mut a = make_node(
+            &sk,
+            "dualwan",
+            &["lan1"],
+            AdoptionPolicy::Open,
+            262_144,
+            None,
+            t0,
+        );
+        let mut b = make_node(
+            &sk,
+            "dualwan",
+            &["lan1"],
+            AdoptionPolicy::Open,
+            262_144,
+            None,
+            t0,
+        );
+        if a.engine.config().identity.wire_id > b.engine.config().identity.wire_id {
+            std::mem::swap(&mut a, &mut b);
+        }
+        let low_id = a.engine.config().identity.wire_id;
+
+        let blob = wires_blob(&sk, "dualwan", 1, &[&a, &b]);
+        a.engine.update_wires(&blob, t0, &mut a.bridge).unwrap();
+        b.engine.update_wires(&blob, t0, &mut b.bridge).unwrap();
+
+        // Both boot simultaneously with link up and WAN present before exchanging frames.
+        a.engine.set_carrier("lan1", true, t0, &mut a.bridge);
+        b.engine.set_carrier("lan1", true, t0, &mut b.bridge);
+        a.engine.set_wan_present(true, t0, &mut a.bridge);
+        b.engine.set_wan_present(true, t0, &mut b.bridge);
+
+        let ta = a.engine.tick(t0, &mut a.bridge);
+        let tb = b.engine.tick(t0, &mut b.bridge);
+        pump_pair(
+            &mut a,
+            "lan1",
+            &mut b,
+            "lan1",
+            ta.tx_frames,
+            tb.tx_frames,
+            t0,
+        );
+        let t1 = t0 + Duration::from_secs(1);
+        let ta1 = a.engine.tick(t1, &mut a.bridge);
+        let tb1 = b.engine.tick(t1, &mut b.bridge);
+        pump_pair(
+            &mut a,
+            "lan1",
+            &mut b,
+            "lan1",
+            ta1.tx_frames,
+            tb1.tx_frames,
+            t1,
+        );
+
+        assert!(a.engine.is_root());
+        assert!(a.engine.serving_dhcp());
+        assert_eq!(a.engine.root_id(), low_id);
+        assert!(!b.engine.is_root());
+        assert!(!b.engine.serving_dhcp());
+        assert_eq!(b.engine.root_id(), low_id);
+        assert_eq!(
+            usize::from(a.engine.serving_dhcp()) + usize::from(b.engine.serving_dhcp()),
+            1
+        );
+    }
+
+    #[test]
+    fn gateway_power_cut_promotes_second_wan_wire() {
+        let sk = SigningKey::from_bytes(&[0xc3; 32]);
+        let t0 = Instant::now();
+        let mut a = make_node(
+            &sk,
+            "gwcut",
+            &["lan1"],
+            AdoptionPolicy::Open,
+            262_144,
+            None,
+            t0,
+        );
+        let mut b = make_node(
+            &sk,
+            "gwcut",
+            &["lan1"],
+            AdoptionPolicy::Open,
+            262_144,
+            None,
+            t0,
+        );
+        if a.engine.config().identity.wire_id > b.engine.config().identity.wire_id {
+            std::mem::swap(&mut a, &mut b);
+        }
+        let low_id = a.engine.config().identity.wire_id;
+        let high_id = b.engine.config().identity.wire_id;
+
+        let blob = wires_blob(&sk, "gwcut", 1, &[&a, &b]);
+        a.engine.update_wires(&blob, t0, &mut a.bridge).unwrap();
+        b.engine.update_wires(&blob, t0, &mut b.bridge).unwrap();
+
+        a.engine.set_wan_present(true, t0, &mut a.bridge);
+        b.engine.set_wan_present(true, t0, &mut b.bridge);
+        a.engine.set_carrier("lan1", true, t0, &mut a.bridge);
+        b.engine.set_carrier("lan1", true, t0, &mut b.bridge);
+        let ta = a.engine.tick(t0, &mut a.bridge);
+        let tb = b.engine.tick(t0, &mut b.bridge);
+        pump_pair(
+            &mut a,
+            "lan1",
+            &mut b,
+            "lan1",
+            ta.tx_frames,
+            tb.tx_frames,
+            t0,
+        );
+        let t1 = t0 + Duration::from_secs(1);
+        let ta1 = a.engine.tick(t1, &mut a.bridge);
+        let tb1 = b.engine.tick(t1, &mut b.bridge);
+        pump_pair(
+            &mut a,
+            "lan1",
+            &mut b,
+            "lan1",
+            ta1.tx_frames,
+            tb1.tx_frames,
+            t1,
+        );
+        assert!(a.engine.is_root() && a.engine.serving_dhcp());
+        assert_eq!(a.engine.root_id(), low_id);
+        assert!(!b.engine.is_root() && !b.engine.serving_dhcp());
+
+        // Power-cut on `low`: carrier drops on `high:lan1` -> exactly one Promote.
+        let t_cut = t0 + Duration::from_secs(5);
+        let cut_act = b.engine.set_carrier("lan1", false, t_cut, &mut b.bridge);
+        assert_eq!(cut_act.gateway_actions, vec![GatewayAction::Promote]);
+        assert!(b.engine.is_root());
+        assert!(b.engine.serving_dhcp());
+        assert_eq!(b.engine.root_id(), high_id);
+        assert_eq!(b.engine.path_cost(), 0);
+
+        // Subsequent ticks must NOT emit duplicate promotions.
+        let follow = b
+            .engine
+            .tick(t_cut + Duration::from_secs(10), &mut b.bridge);
+        assert!(follow.gateway_actions.is_empty());
+        assert!(b.engine.serving_dhcp());
     }
 }

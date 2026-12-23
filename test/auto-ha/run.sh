@@ -310,17 +310,14 @@ report_and_approve_wire() {
 	joiner_idx=$2
 	pub_hex=$3
 	reported_by=$4
-	wstate=$(router_wire_state "$joiner_idx")
-	raft_p=$(node_raft_port "$leader_idx")
 	base=$(node_http "$leader_idx")
 
-	# Simulate headwire-fabric reporting the pending peer via Raft forward.
-	pub_arr=$(od -An -tu1 -v "$wstate/identity/static.pub" | awk '{for (i = 1; i <= NF; i++) printf "%s%s", (n++ ? "," : ""), $i} END {print ""}')
-	code=$(http_post_status "http://127.0.0.1:$raft_p/raft/forward" \
-		"{\"ReportPendingWire\":{\"pubkey\":[$pub_arr],\"reported_by\":\"$reported_by\",\"observed_port\":\"lan1\"}}")
-	[ "$code" = "200" ] || fail "ReportPendingWire for r$joiner_idx returned HTTP $code: $(cat "$P/resp.body")"
-	jq -e '.Ok == "Ok"' < "$P/resp.body" >/dev/null 2>&1 \
-		|| fail "ReportPendingWire for r$joiner_idx failed: $(cat "$P/resp.body")"
+	# Simulate headwire-fabric reporting the pending peer via the HTTP API.
+	code=$(http_post_status "$base/api/wires/pending" \
+		"{\"pubkey\":\"$pub_hex\",\"reported_by\":\"$reported_by\",\"observed_port\":\"lan1\"}")
+	[ "$code" = "200" ] || fail "POST /api/wires/pending for r$joiner_idx returned HTTP $code: $(cat "$P/resp.body")"
+	jq -e '.status == "ok"' < "$P/resp.body" >/dev/null 2>&1 \
+		|| fail "POST /api/wires/pending for r$joiner_idx failed: $(cat "$P/resp.body")"
 
 	fab=$(curl -sf "$base/api/fabric" 2>/dev/null || true)
 	# shellcheck disable=SC2016

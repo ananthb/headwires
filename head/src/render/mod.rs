@@ -189,7 +189,7 @@ pub fn render_with_context(
     );
     files.insert(
         "config/wireless".to_string(),
-        render_wireless(it, w, dev, &full, ctx),
+        render_wireless(it, w, dev, &full, ctx)?,
     );
     if let Some(roaming) = ctx.roaming.filter(|r| r.usteer_enabled) {
         files.insert("config/usteer".to_string(), render_usteer(roaming));
@@ -241,7 +241,7 @@ pub fn render_with_context(
     );
     files.insert(
         "bootstrap/config/wireless".to_string(),
-        render_wireless(it, w, dev, &boot, RenderContext::default()),
+        render_wireless(it, w, dev, &boot, RenderContext::default())?,
     );
     files.insert(
         "bootstrap/config/dhcp".to_string(),
@@ -562,7 +562,7 @@ fn render_wireless(
     dev: &Device,
     s: &Scope,
     ctx: RenderContext<'_>,
-) -> Vec<u8> {
+) -> Result<Vec<u8>> {
     let mut f = UciFile::new();
 
     f.comment("client SSIDs only; backhaul vifs are created by headwire-wifi with");
@@ -572,6 +572,9 @@ fn render_wireless(
     radios.sort_by(|a, b| a.name.cmp(&b.name));
 
     for r in &radios {
+        if !uci::is_valid_section_name(&r.name) {
+            bail!("invalid radio name {:?}: must match [a-zA-Z0-9_-]+", r.name);
+        }
         f.section("wifi-device", &r.name);
         f.option("type", "mac80211");
         f.option("path", &r.path);
@@ -695,7 +698,7 @@ fn render_wireless(
         }
     }
 
-    f.into_bytes()
+    Ok(f.into_bytes())
 }
 
 fn render_usteer(roaming: &crate::rf::WireRoamingConfig) -> Vec<u8> {
@@ -3061,5 +3064,135 @@ mod tests {
             .next()
             .unwrap();
         assert!(!iot_prof.contains("option isolated"));
+    }
+
+    #[test]
+    fn uci_sanitization_and_invalid_radio_name_rejected() {
+        let mut f = UciFile::new();
+        f.section("wifi-device", "bad'name\nwith spaces");
+        f.option("ssid", "hello\nworld\r\0'test");
+        let rendered = String::from_utf8(f.into_bytes()).unwrap();
+        assert_eq!(
+            rendered,
+            "config wifi-device 'bad_name_with_spaces'\n\toption ssid 'helloworld'\\''test'\n"
+        );
+
+        let it = Intent {
+            site: crate::intent::Site {
+                site_id: "sec-site".to_string(),
+                name: "sec".to_string(),
+                domain: "lan".to_string(),
+                country: "US".to_string(),
+                mgmt_vlan: 99,
+                ..Default::default()
+            },
+            wires: vec![Wire {
+                wire_id: "a1b2c3d4e5f6".to_string(),
+                pubkey: "k1".to_string(),
+                wan_port: "eth0".to_string(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        for bad_radio in ["radio0\n", "radio'0", "radio 0", "radio.0", ""] {
+            let dev = Device {
+                radios: vec![Radio {
+                    name: bad_radio.to_string(),
+                    path: "platform/soc/w0".to_string(),
+                    band: "2g".to_string(),
+                }],
+                ..Default::default()
+            };
+            assert!(
+                render(&it, &it.wires[0], &dev, 1).is_err(),
+                "expected invalid radio name {bad_radio:?} to fail render"
+            );
+        }
+
+        // Control-character injection in intent is refused before rendering.
+        let mut bad_it = it.clone();
+        bad_it.ssids.push(Ssid {
+            name: "Evil\noption disabled '1'".to_string(),
+            security: "none".to_string(),
+            ..Default::default()
+        });
+        assert!(render(&bad_it, &bad_it.wires[0], &Device::default(), 1).is_err());
+    }
+
+    #[test]
+    fn test_add_wire_leaves_backhaul_ap_config_unchanged() {
+        let wa = "010203040501";
+        let wb = "010203040502";
+        let mut it = test_intent();
+        it.site.meshing = true;
+        it.wires = vec![Wire {
+            wire_id: wa.to_string(),
+            pubkey: "k1".to_string(),
+            name: "ap-a".to_string(),
+            wan_port: "eth0".to_string(),
+            ..Default::default()
+        }];
+        let dev = test_device();
+        let mut devices = BTreeMap::new();
+        devices.insert(wa.to_string(), dev.clone());
+
+        let plan1 = crate::rf::plan(&it, &devices, &[], None, true);
+        let bh_ch1 = plan1.backhaul_channel.expect("backhaul channel planned");
+        let files1 = render_with_context(
+            &it,
+            &it.wires[0],
+            &dev,
+            1,
+            RenderContext {
+                rf_plan: Some(&plan1),
+                roaming: None,
+            },
+        )
+        .unwrap();
+        let bh_ssid1 = backhaul_ssid(&it.site.site_id);
+
+        // Add a second WIRE to the site and re-plan without forcing churn.
+        it.wires.push(Wire {
+            wire_id: wb.to_string(),
+            pubkey: "k2".to_string(),
+            name: "ap-b".to_string(),
+            ..Default::default()
+        });
+        devices.insert(wb.to_string(), dev.clone());
+
+        let plan2 = crate::rf::plan(&it, &devices, &[], Some(&plan1), false);
+        assert_eq!(plan2.backhaul_channel, Some(bh_ch1));
+        let files2 = render_with_context(
+            &it,
+            &it.wires[0],
+            &dev,
+            2,
+            RenderContext {
+                rf_plan: Some(&plan2),
+                roaming: None,
+            },
+        )
+        .unwrap();
+        let bh_ssid2 = backhaul_ssid(&it.site.site_id);
+
+        assert_eq!(bh_ssid1, bh_ssid2);
+        // Backhaul AP configuration is O(1) DPP / device-local: config/wireless
+        // is byte-identical and config/headwire changes only the generation number.
+        assert_eq!(
+            as_str(&files1, "config/wireless"),
+            as_str(&files2, "config/wireless")
+        );
+        let hw1_body: Vec<&str> = as_str(&files1, "config/headwire")
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("option generation "))
+            .collect();
+        let hw2_body: Vec<&str> = as_str(&files2, "config/headwire")
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("option generation "))
+            .collect();
+        assert_eq!(hw1_body, hw2_body);
+        assert!(as_str(&files2, "config/headwire")
+            .contains(&format!("option backhaul_channel '{bh_ch1}'")));
+        assert!(!as_str(&files2, "config/wireless").contains(&bh_ssid2));
     }
 }

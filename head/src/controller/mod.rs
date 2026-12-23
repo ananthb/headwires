@@ -2431,6 +2431,40 @@ impl Controller {
         push_heads_blob_to_all_inner(&self.inner, ver, blob).await;
     }
 
+    /// Records a discovered pending WIRE in the registry (via Raft when clustered)
+    /// and returns its derived 12-hex `wire_id`.
+    pub async fn report_pending_wire(
+        &self,
+        pubkey: &[u8; 32],
+        reported_by: &str,
+        observed_port: &str,
+    ) -> Result<String> {
+        let wire_id = hex::encode(registry::wire_id(pubkey));
+        match &self.inner.cluster {
+            Some(c) => match c
+                .submit(raft::ClusterCommand::ReportPendingWire {
+                    pubkey: *pubkey,
+                    reported_by: reported_by.to_string(),
+                    observed_port: observed_port.to_string(),
+                })
+                .await
+                .with_context(|| format!("report pending wire {wire_id}"))?
+            {
+                raft::ClusterResponse::Ok => {}
+                raft::ClusterResponse::Error(msg) => {
+                    bail!("report pending wire {wire_id}: {msg}")
+                }
+                other => bail!("unexpected ReportPendingWire response: {other:?}"),
+            },
+            None => {
+                self.registry
+                    .report_pending(pubkey, reported_by, observed_port)
+                    .with_context(|| format!("report pending wire {wire_id}"))?;
+            }
+        }
+        Ok(wire_id)
+    }
+
     /// Enrolls a pending WIRE in the registry (via Raft when clustered) and pushes
     /// the newly signed `wires.signed` list to all currently connected WIREs when
     /// this node is the leader.
@@ -5306,6 +5340,9 @@ pub(crate) mod tests {
             "manifest.json".to_string(),
             b"{\"generation\":1}\n".to_vec(),
         );
+        files.insert("config/network".to_string(), b"net\n".to_vec());
+        files.insert("config/wireless".to_string(), b"wifi\n".to_vec());
+        files.insert("gateway/tailscale.json".to_string(), b"{}\n".to_vec());
 
         let b1 = pack_tarball(&files).expect("pack_tarball 1");
         let b2 = pack_tarball(&files).expect("pack_tarball 2");
@@ -5319,18 +5356,33 @@ pub(crate) mod tests {
         for entry in ar.entries().unwrap() {
             let mut entry = entry.unwrap();
             let hdr = entry.header();
-            assert_eq!(hdr.mode().unwrap(), 0o644);
+            let mode = hdr.mode().unwrap();
             assert_eq!(hdr.uid().unwrap(), 0);
             assert_eq!(hdr.gid().unwrap(), 0);
             assert_eq!(hdr.mtime().unwrap(), 0);
             let name = entry.path().unwrap().to_string_lossy().into_owned();
+            let expected_mode = match name.as_str() {
+                "gateway/tailscale.json" | "config/wireless" | "config/network" => 0o600,
+                _ => 0o644,
+            };
+            assert_eq!(mode, expected_mode, "unexpected mode for {name}");
             let mut data = Vec::new();
             entry.read_to_end(&mut data).unwrap();
             names.push(name.clone());
             got.insert(name, data);
         }
 
-        assert_eq!(names, vec!["a/first", "manifest.json", "z/last"]);
+        assert_eq!(
+            names,
+            vec![
+                "a/first",
+                "config/network",
+                "config/wireless",
+                "gateway/tailscale.json",
+                "manifest.json",
+                "z/last",
+            ]
+        );
         assert_eq!(got, files);
     }
 

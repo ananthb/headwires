@@ -4,6 +4,7 @@ use std::fmt::Debug;
 use std::io::{self, Cursor};
 use std::ops::{Bound, RangeBounds};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
@@ -47,6 +48,7 @@ const META_LAST_PURGED: &str = "last_purged";
 const META_LAST_APPLIED: &str = "last_applied";
 const META_LAST_MEMBERSHIP: &str = "last_membership";
 const META_SNAPSHOT_SEQ: &str = "snapshot_seq";
+const META_KEYS_INITIALIZED: &str = "keys_initialized";
 
 /// Opens `<state_dir>/raft.db` in WAL mode and returns paired log and state-machine stores.
 pub fn open_stores(
@@ -64,6 +66,21 @@ pub fn open_stores(
          PRAGMA synchronous = FULL;",
     )?;
     conn.execute_batch(SCHEMA).context("raft schema")?;
+    let already_initialized = read_meta::<bool>(&conn, META_KEYS_INITIALIZED)
+        .map_err(|e| anyhow::anyhow!("read {META_KEYS_INITIALIZED}: {e}"))?
+        .unwrap_or(false)
+        || conn
+            .query_row("SELECT 1 FROM snapshots WHERE id = 1", [], |r| {
+                r.get::<_, i64>(0)
+            })
+            .optional()
+            .context("check snapshots table")?
+            .is_some();
+    if already_initialized {
+        write_meta(&conn, META_KEYS_INITIALIZED, &true, ErrorSubject::Store)
+            .map_err(|e| anyhow::anyhow!("persist {META_KEYS_INITIALIZED}: {e}"))?;
+    }
+    let keys_initialized = Arc::new(AtomicBool::new(already_initialized));
     let db = Arc::new(Mutex::new(conn));
     Ok((
         LogStore { db: db.clone() },
@@ -74,6 +91,7 @@ pub fn open_stores(
             rf,
             state_dir: state_dir.to_path_buf(),
             applied_tx,
+            keys_initialized,
         },
     ))
 }
@@ -93,6 +111,13 @@ pub struct StateMachineStore {
     rf: Arc<rf::RfStore>,
     state_dir: PathBuf,
     applied_tx: broadcast::Sender<AppliedEvent>,
+    keys_initialized: Arc<AtomicBool>,
+}
+
+impl StateMachineStore {
+    pub(crate) fn keys_initialized(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.keys_initialized)
+    }
 }
 
 impl RaftLogReader<TypeConfig> for LogStore {
@@ -383,24 +408,26 @@ impl RaftStateMachine<TypeConfig> for StateMachineStore {
             let mut new_membership: Option<StoredMembership<u64, HeadNodeMeta>> = None;
             let mut applied_event: Option<AppliedEvent> = None;
 
-            let resp = match entry.payload {
-                EntryPayload::Blank => ClusterResponse::Ok,
+            let (resp, did_init_keys) = match entry.payload {
+                EntryPayload::Blank => (ClusterResponse::Ok, false),
                 EntryPayload::Normal(cmd) => {
-                    let resp = apply_command(
+                    let initialized = self.keys_initialized.load(Ordering::Acquire);
+                    let (resp, did_init_keys) = apply_command(
                         &cmd,
                         &self.registry,
                         &self.intent,
                         &self.rf,
                         &self.state_dir,
+                        initialized,
                     );
                     if !matches!(resp, ClusterResponse::Error(_)) {
                         applied_event = applied_event_for(&cmd, &resp);
                     }
-                    resp
+                    (resp, did_init_keys)
                 }
                 EntryPayload::Membership(mem) => {
                     new_membership = Some(StoredMembership::new(Some(log_id), mem));
-                    ClusterResponse::Ok
+                    (ClusterResponse::Ok, false)
                 }
             };
 
@@ -412,9 +439,21 @@ impl RaftStateMachine<TypeConfig> for StateMachineStore {
             if let Some(mem) = &new_membership {
                 write_meta(&tx, META_LAST_MEMBERSHIP, mem, ErrorSubject::Apply(log_id))?;
             }
+            if did_init_keys {
+                write_meta(
+                    &tx,
+                    META_KEYS_INITIALIZED,
+                    &true,
+                    ErrorSubject::Apply(log_id),
+                )?;
+            }
             tx.commit()
                 .map_err(|e| io_err(ErrorSubject::Apply(log_id), ErrorVerb::Write, e))?;
             drop(conn);
+
+            if did_init_keys {
+                self.keys_initialized.store(true, Ordering::Release);
+            }
 
             if let Some(ev) = applied_event {
                 let _ = self.applied_tx.send(ev);
@@ -492,8 +531,15 @@ impl RaftStateMachine<TypeConfig> for StateMachineStore {
             &meta.last_membership,
             ErrorSubject::StateMachine,
         )?;
+        write_meta(
+            &tx,
+            META_KEYS_INITIALIZED,
+            &true,
+            ErrorSubject::StateMachine,
+        )?;
         tx.commit()
             .map_err(|e| io_err(ErrorSubject::Snapshot(None), ErrorVerb::Write, e))?;
+        self.keys_initialized.store(true, Ordering::Release);
         Ok(())
     }
 
@@ -525,7 +571,8 @@ fn apply_command(
     intent: &intent::Store,
     rf: &rf::RfStore,
     state_dir: &Path,
-) -> ClusterResponse {
+    keys_initialized: bool,
+) -> (ClusterResponse, bool) {
     match cmd {
         ClusterCommand::InitClusterKeys {
             signing_key_seed,
@@ -533,88 +580,117 @@ fn apply_command(
             ft_key,
             initial_state,
         } => {
+            if keys_initialized {
+                return (
+                    ClusterResponse::Error("cluster keys already initialized".to_string()),
+                    false,
+                );
+            }
             if let Err(e) =
                 registry.replace_cluster_keys(*signing_key_seed, dpp_csign_pkcs8_hex, state_dir)
             {
-                return ClusterResponse::Error(e.to_string());
+                return (ClusterResponse::Error(e.to_string()), false);
             }
             if let Err(e) = rf.replace_ft_secret(*ft_key, state_dir) {
-                return ClusterResponse::Error(e.to_string());
+                return (ClusterResponse::Error(e.to_string()), false);
             }
             if let Some(state) = initial_state {
                 if let Err(e) = registry.import_snapshot(&state.registry) {
-                    return ClusterResponse::Error(e.to_string());
+                    return (ClusterResponse::Error(e.to_string()), false);
                 }
                 if let Err(e) = intent.import_snapshot(&state.intent) {
-                    return ClusterResponse::Error(e.to_string());
+                    return (ClusterResponse::Error(e.to_string()), false);
                 }
                 if let Err(e) = rf.import_snapshot(&state.rf_plans) {
-                    return ClusterResponse::Error(e.to_string());
+                    return (ClusterResponse::Error(e.to_string()), false);
                 }
             }
-            ClusterResponse::Ok
+            (ClusterResponse::Ok, true)
         }
         ClusterCommand::ProposeIntent {
             intent: it,
             author,
             comment,
-        } => match intent.propose(it, author, comment) {
-            Ok(gen) => ClusterResponse::IntentGen(gen),
-            Err(e) => ClusterResponse::Error(e.to_string()),
-        },
-        ClusterCommand::RollbackIntent { target_gen, author } => {
+        } => (
+            match intent.propose(it, author, comment) {
+                Ok(gen) => ClusterResponse::IntentGen(gen),
+                Err(e) => ClusterResponse::Error(e.to_string()),
+            },
+            false,
+        ),
+        ClusterCommand::RollbackIntent { target_gen, author } => (
             match intent.rollback(*target_gen, author) {
                 Ok(gen) => ClusterResponse::IntentGen(gen),
                 Err(e) => ClusterResponse::Error(e.to_string()),
-            }
-        }
+            },
+            false,
+        ),
         ClusterCommand::ReportPendingWire {
             pubkey,
             reported_by,
             observed_port,
-        } => match registry.report_pending(pubkey, reported_by, observed_port) {
-            Ok(_) => ClusterResponse::Ok,
-            Err(e) => ClusterResponse::Error(e.to_string()),
-        },
+        } => (
+            match registry.report_pending(pubkey, reported_by, observed_port) {
+                Ok(_) => ClusterResponse::Ok,
+                Err(e) => ClusterResponse::Error(e.to_string()),
+            },
+            false,
+        ),
         ClusterCommand::ApproveWire {
             wire_id,
             approved_by,
-        } => match registry.approve(wire_id, approved_by) {
-            Ok((version, blob)) => ClusterResponse::SignedList { version, blob },
-            Err(e) => ClusterResponse::Error(e.to_string()),
-        },
+        } => (
+            match registry.approve(wire_id, approved_by) {
+                Ok((version, blob)) => ClusterResponse::SignedList { version, blob },
+                Err(e) => ClusterResponse::Error(e.to_string()),
+            },
+            false,
+        ),
         ClusterCommand::RevokeWire {
             wire_id,
             revoked_by,
-        } => match registry.revoke(wire_id, revoked_by) {
-            Ok((version, blob)) => ClusterResponse::SignedList { version, blob },
-            Err(e) => ClusterResponse::Error(e.to_string()),
-        },
-        ClusterCommand::RecordRevokedMac { mac, wire_id } => {
+        } => (
+            match registry.revoke(wire_id, revoked_by) {
+                Ok((version, blob)) => ClusterResponse::SignedList { version, blob },
+                Err(e) => ClusterResponse::Error(e.to_string()),
+            },
+            false,
+        ),
+        ClusterCommand::RecordRevokedMac { mac, wire_id } => (
             match registry.record_revoked_mac(mac, wire_id) {
                 Ok(()) => ClusterResponse::Ok,
                 Err(e) => ClusterResponse::Error(e.to_string()),
-            }
-        }
-        ClusterCommand::SaveRfPlan { plan } => match rf.save_plan(plan) {
-            Ok(version) => ClusterResponse::RfPlanVersion(version),
-            Err(e) => ClusterResponse::Error(e.to_string()),
-        },
+            },
+            false,
+        ),
+        ClusterCommand::SaveRfPlan { plan } => (
+            match rf.save_plan(plan) {
+                Ok(version) => ClusterResponse::RfPlanVersion(version),
+                Err(e) => ClusterResponse::Error(e.to_string()),
+            },
+            false,
+        ),
         ClusterCommand::AddHead {
             pubkey,
             endpoint,
             added_by,
-        } => match registry.add_head(pubkey, endpoint, added_by) {
-            Ok((version, blob)) => ClusterResponse::SignedList { version, blob },
-            Err(e) => ClusterResponse::Error(e.to_string()),
-        },
+        } => (
+            match registry.add_head(pubkey, endpoint, added_by) {
+                Ok((version, blob)) => ClusterResponse::SignedList { version, blob },
+                Err(e) => ClusterResponse::Error(e.to_string()),
+            },
+            false,
+        ),
         ClusterCommand::RemoveHead {
             head_id,
             removed_by,
-        } => match registry.remove_head(head_id, removed_by) {
-            Ok((version, blob)) => ClusterResponse::SignedList { version, blob },
-            Err(e) => ClusterResponse::Error(e.to_string()),
-        },
+        } => (
+            match registry.remove_head(head_id, removed_by) {
+                Ok((version, blob)) => ClusterResponse::SignedList { version, blob },
+                Err(e) => ClusterResponse::Error(e.to_string()),
+            },
+            false,
+        ),
     }
 }
 
