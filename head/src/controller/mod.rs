@@ -2783,9 +2783,18 @@ impl Controller {
     /// Starts a depth-ordered §8 firmware upgrade run across all currently
     /// connected WIREs in the background, returning the persisted initial
     /// [`upgrade::UpgradeRun`] immediately.
-    pub async fn start_upgrade(&self, req: upgrade::UpgradeRequest) -> Result<upgrade::UpgradeRun> {
+    pub async fn start_upgrade(
+        &self,
+        mut req: upgrade::UpgradeRequest,
+    ) -> Result<upgrade::UpgradeRun> {
         if req.target_release.trim().is_empty() {
             bail!("target_release is required");
+        }
+        if self.inner.cluster.is_some() && !self.is_leader() {
+            return Err(raft::NoQuorumError(
+                "upgrades must be started on the cluster leader".to_string(),
+            )
+            .into());
         }
         if let Some((active_id, _)) = self.inner.active_upgrade.lock().unwrap().as_ref() {
             return Err(UpgradeAlreadyRunningError(format!(
@@ -2795,6 +2804,11 @@ impl Controller {
         }
 
         let nodes = gather_upgrade_nodes(&self.inner).await;
+        if req.local_wire_id.is_none() && self.inner.cluster.is_some() {
+            if let Some(leader_node) = nodes.iter().find(|n| n.is_raft_leader) {
+                req.local_wire_id = Some(leader_node.wire_id.clone());
+            }
+        }
         let waves = upgrade::compute_waves(&nodes);
         upgrade::verify_wave_order(&waves, &nodes)?;
 
@@ -2939,6 +2953,12 @@ async fn wait_wire_client_inner(
 }
 
 async fn gather_upgrade_nodes(inner: &Arc<ControllerInner>) -> Vec<upgrade::WireNode> {
+    let cluster_snap = inner.cluster.as_ref().map(|c| {
+        let st = c.status();
+        (st.leader_id, st.nodes)
+    });
+    let wire_head_nodes: HashMap<String, (u64, String)> =
+        inner.wire_head_nodes.lock().unwrap().clone();
     let list: Vec<Arc<WireSession>> = {
         let tables = inner.sessions.lock().unwrap();
         tables.by_wire.values().cloned().collect()
@@ -2947,6 +2967,8 @@ async fn gather_upgrade_nodes(inner: &Arc<ControllerInner>) -> Vec<upgrade::Wire
     let mut join_set = JoinSet::new();
     for ws in list {
         let peer_inner = Arc::clone(inner);
+        let cluster_snap = cluster_snap.clone();
+        let mapped_head_id = wire_head_nodes.get(&ws.wire_id).map(|(nid, _)| *nid);
         join_set.spawn(async move {
             let client = wait_session_ready(&ws).await?;
             let dev = match peer_inner.cached_device_for_wire(&ws.wire_id) {
@@ -2991,6 +3013,20 @@ async fn gather_upgrade_nodes(inner: &Arc<ControllerInner>) -> Vec<upgrade::Wire
                 }
             };
 
+            let (head_node_id, is_head, is_raft_leader) = match cluster_snap.as_ref() {
+                Some((leader_id, cluster_nodes)) => {
+                    match dev
+                        .head_node_id
+                        .or(mapped_head_id)
+                        .filter(|nid| cluster_nodes.contains_key(nid))
+                    {
+                        Some(nid) => (Some(nid), true, *leader_id == Some(nid)),
+                        None => (None, false, false),
+                    }
+                }
+                None => (None, false, false),
+            };
+
             Some(upgrade::WireNode {
                 wire_id: ws.wire_id.clone(),
                 parent_id,
@@ -2999,6 +3035,9 @@ async fn gather_upgrade_nodes(inner: &Arc<ControllerInner>) -> Vec<upgrade::Wire
                 target: dev.target,
                 profile: dev.profile,
                 current_version: dev.firmware_version,
+                head_node_id,
+                is_head,
+                is_raft_leader,
             })
         });
     }
@@ -3213,6 +3252,40 @@ impl upgrade::UpgradeWireOps for Arc<ControllerInner> {
             uplink_finite,
             confirm_pending,
         })
+    }
+
+    async fn check_cluster_quorum(&self) -> Result<()> {
+        if let Some(cluster) = &self.cluster {
+            cluster.check_upgrade_quorum()?;
+        }
+        Ok(())
+    }
+
+    async fn check_head_caught_up(&self, node_id: u64) -> Result<bool> {
+        match &self.cluster {
+            Some(cluster) => Ok(cluster.is_node_caught_up(node_id)),
+            None => Ok(true),
+        }
+    }
+
+    async fn step_down_leader(&self) -> Result<()> {
+        let Some(cluster) = &self.cluster else {
+            return Ok(());
+        };
+        if cluster.status().voters.len() > 1 {
+            if !cluster.has_caught_up_peer_voter() {
+                bail!("cannot step down leader: no caught-up peer voter available");
+            }
+            cluster.step_down().await?;
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+            while cluster.is_leader() || cluster.leader_id().is_none() {
+                if tokio::time::Instant::now() >= deadline {
+                    bail!("timed out waiting for Raft leadership transfer after step-down");
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        }
+        Ok(())
     }
 }
 

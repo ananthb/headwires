@@ -60,6 +60,7 @@ headwires/
     auto-ha/                zero-touch self-assimilating HA E2E suite (3 co-hosted HEAD+WIRE routers, zero `/api/cluster/*` calls)
     bench/                  manual hardware bench drivers (`hw-bench`, `verify-dpp-4addr.sh`)
     cluster/                full Phase 7 HEAD clustering E2E suite (3-node Raft cluster ↔ `ubusd` ↔ unified `headwire`)
+    cluster-upgrade/        cluster rolling upgrade E2E suite (3 co-hosted HEAD+WIRE routers, follower 503 refusal, serial follower waves, graceful leader step-down)
     fabric/                 full Phase 3 wired fabric E2E suite (`head serve` ↔ `headwire` ↔ two `headwire-fabric` daemons on `--sim-bus`)
     interop/                Noise + agent relay + ubus host integration suite
     phase6/                 full Phase 6 cosign-verified depth-ordered upgrade & telemetry E2E suite (3-level chain `gw` → `mid` → `leaf`)
@@ -100,9 +101,10 @@ ever; that is upstream ASU's job.
 | Full Phase 6 upgrades & telemetry E2E suite | `nix develop --command sh test/phase6/run.sh` |
 | Full Phase 7 HEAD clustering E2E suite | `nix develop --command sh test/cluster/run.sh` |
 | Zero-touch auto-HA clustering E2E suite | `nix develop --command sh test/auto-ha/run.sh` |
+| Cluster rolling upgrade E2E suite | `nix develop --command sh test/cluster-upgrade/run.sh` |
 | OpenWrt `.apk` packaging | `nix run .#sdk -- feed/sdk-build.sh` |
 | HEAD embedded web app | `./head/scripts/build-frontend.sh` |
-| Shell lint | `shellcheck test/safety/run.sh test/interop/run.sh test/serve/run.sh test/fabric/run.sh test/wifi/run.sh test/rf/run.sh test/phase6/run.sh test/cluster/run.sh test/auto-ha/run.sh test/bench/verify-dpp-4addr.sh feed/sdk-build.sh deploy/feed/build-feed.sh site/scripts/build-frontend.sh head/scripts/build-frontend.sh feed/head/files/headwire-head.init feed/headwire/files/headwire-apply feed/headwire-fabric/files/headwire-promote feed/headwire-fabric/files/headwire-demote feed/headwire-fabric/files/headwire-degrade` |
+| Shell lint | `shellcheck test/safety/run.sh test/interop/run.sh test/serve/run.sh test/fabric/run.sh test/wifi/run.sh test/rf/run.sh test/phase6/run.sh test/cluster/run.sh test/auto-ha/run.sh test/cluster-upgrade/run.sh test/bench/verify-dpp-4addr.sh feed/sdk-build.sh deploy/feed/build-feed.sh site/scripts/build-frontend.sh head/scripts/build-frontend.sh feed/head/files/headwire-head.init feed/headwire/files/headwire-apply feed/headwire-fabric/files/headwire-promote feed/headwire-fabric/files/headwire-demote feed/headwire-fabric/files/headwire-degrade` |
 
 ## Hard invariants
 
@@ -317,7 +319,8 @@ assumption and leave it unmarked.
     `POST /api/cluster/remove-member`, and `POST /api/cluster/step-down`; CLI
     flags: `--node-id`, `--raft-listen`, `--raft-advertise`,
     `--http-advertise`, `--mgmt-advertise`, and `--raft-bootstrap`.
-  Verified on host by `test/cluster/run.sh` and `test/auto-ha/run.sh`.
+  Verified on host by `test/cluster/run.sh`, `test/auto-ha/run.sh`, and
+  `test/cluster-upgrade/run.sh`.
 - **Hardware:** OpenWrt 25.12.5 SDK `.apk` packaging (`feed/sdk-build.sh`)
   targets `mediatek/filogic` (packaging `headwire`, `headwire-fabric`,
   `headwire-wifi`, `headwire-base`, and co-hosted `head`); bench is three

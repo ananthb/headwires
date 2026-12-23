@@ -1747,17 +1747,19 @@ HTTP routes: `GET /api/upgrades`, `GET /api/upgrades/:run_id`,
 and `head upgrade plan [--nodes <path>]`.
 
 **Upgrading the HEAD cluster** follows the same rule for the same reason: never
-all at once. Followers first, one at a time, each rejoining and catching up
-before the next is taken. The leader goes last and steps down first, so
-leadership moves on a schedule rather than on a timeout. A three-node cluster
-therefore keeps quorum throughout, and an upgrade that breaks a node is caught
-while the other two still form a majority.
-
-A HEAD co-hosted on a WIRE (§7.3) is upgraded as a WIRE — it is in a wave like
-any other, and the wave ordering already puts the gateway last. Where the HEAD
-sits in that order is a scheduling question the orchestrator has to answer
-explicitly rather than inherit, since the node running the orchestrator going
-down mid-run is a distinctive way to lose a run.
+all at once. Co-hosted HEADs (§7.3) are scheduled after all non-HEAD WIREs, with
+follower HEADs placed strictly one per wave (`head_role: "follower"`) ordered
+deepest-first. Every HEAD wave is preceded by a quorum margin pre-flight check
+(`caught_up_voters - 1 >= quorum`, where `quorum = voters.len() / 2 + 1`), and
+each follower wave completes only once both the WIRE health gate and Raft log
+catch-up (`is_node_caught_up`) hold continuously. The Raft leader HEAD runs in
+the final wave by itself (`head_role: "leader"`), gracefully calling `step_down`
+to an already-upgraded caught-up peer voter before flashing (`self_upgrading`),
+so leadership moves on a schedule rather than on a timeout. Cluster upgrade runs
+must be started on the leader; follower `POST /api/upgrades/start` requests
+return HTTP `503`. A three-node cluster therefore keeps quorum throughout, and
+an upgrade that breaks a node is caught while the other two still form a
+majority.
 
 ---
 

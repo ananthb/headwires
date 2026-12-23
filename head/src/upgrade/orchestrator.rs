@@ -88,6 +88,18 @@ pub trait UpgradeWireOps: Send + Sync {
     ) -> impl Future<Output = Result<()>> + Send;
 
     fn check_wire_health(&self, wire_id: &str) -> impl Future<Output = Result<WireHealth>> + Send;
+
+    fn check_cluster_quorum(&self) -> impl Future<Output = Result<()>> + Send {
+        async { Ok(()) }
+    }
+
+    fn check_head_caught_up(&self, _node_id: u64) -> impl Future<Output = Result<bool>> + Send {
+        async { Ok(true) }
+    }
+
+    fn step_down_leader(&self) -> impl Future<Output = Result<()>> + Send {
+        async { Ok(()) }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -566,7 +578,10 @@ pub async fn execute_prepared_upgrade_run_with_poll<W: UpgradeWireOps>(
         poll_interval
     };
 
-    // 3. Execute waves strictly deepest-first, gateway last.
+    let node_by_id: HashMap<&str, &WireNode> =
+        nodes.iter().map(|n| (n.wire_id.as_str(), n)).collect();
+
+    // 3. Execute waves strictly deepest-first, gateway/HEADs last.
     for wave in waves {
         if *abort_rx.borrow() {
             let rem = remaining_wire_ids(waves, wave.wave);
@@ -574,6 +589,32 @@ pub async fn execute_prepared_upgrade_run_with_poll<W: UpgradeWireOps>(
         }
 
         store.update_run_state(run_id, "running", wave.wave, None, false)?;
+
+        if wave.head_role.is_some() {
+            if let Err(e) = ops.check_cluster_quorum().await {
+                let reason = format!("cluster quorum pre-flight failed: {e:#}");
+                return halt_run(
+                    store,
+                    run_id,
+                    wave.wave,
+                    wave.wire_ids.first().map(String::as_str),
+                    &reason,
+                );
+            }
+        }
+
+        if wave.head_role.as_deref() == Some("leader") {
+            if let Err(e) = ops.step_down_leader().await {
+                let reason = format!("leader step-down failed: {e:#}");
+                return halt_run(
+                    store,
+                    run_id,
+                    wave.wave,
+                    wave.wire_ids.first().map(String::as_str),
+                    &reason,
+                );
+            }
+        }
 
         // Stage & flash every WIRE in this wave.
         for wid in &wave.wire_ids {
@@ -635,7 +676,7 @@ pub async fn execute_prepared_upgrade_run_with_poll<W: UpgradeWireOps>(
 
             for wid in &wave.wire_ids {
                 let health_res = ops.check_wire_health(wid).await;
-                let (healthy, seq_opt, reason) = match health_res {
+                let (mut healthy, seq_opt, mut reason) = match health_res {
                     Ok(h) if !h.connected => (false, None, "wire disconnected".to_string()),
                     Ok(h)
                         if !version_matches(h.firmware_version.as_deref(), &req.target_release) =>
@@ -662,6 +703,15 @@ pub async fn execute_prepared_upgrade_run_with_poll<W: UpgradeWireOps>(
                     Ok(h) => (true, Some(h.session_seq), String::new()),
                     Err(e) => (false, None, format!("health check error: {e:#}")),
                 };
+
+                if healthy && wave.head_role.as_deref() == Some("follower") {
+                    if let Some(nid) = node_by_id.get(wid.as_str()).and_then(|n| n.head_node_id) {
+                        if !ops.check_head_caught_up(nid).await.unwrap_or(false) {
+                            healthy = false;
+                            reason = format!("HEAD node {nid} has not rejoined Raft and caught up");
+                        }
+                    }
+                }
 
                 if healthy {
                     let seq = seq_opt.expect("healthy wire has session_seq");
@@ -774,9 +824,14 @@ mod tests {
 
     struct MockWireOps {
         flashed: Mutex<Vec<String>>,
+        events: Mutex<Vec<String>>,
         health_script: Mutex<HashMap<String, Vec<Result<WireHealth>>>>,
         default_health: Mutex<HashMap<String, WireHealth>>,
         fail_flash: Mutex<HashMap<String, String>>,
+        quorum_error: Mutex<Option<String>>,
+        caught_up_script: Mutex<HashMap<u64, Vec<bool>>>,
+        default_caught_up: Mutex<HashMap<u64, bool>>,
+        step_down_error: Mutex<Option<String>>,
         abort_on_flash: Option<(String, watch::Sender<bool>)>,
     }
 
@@ -784,9 +839,14 @@ mod tests {
         fn new() -> Self {
             Self {
                 flashed: Mutex::new(Vec::new()),
+                events: Mutex::new(Vec::new()),
                 health_script: Mutex::new(HashMap::new()),
                 default_health: Mutex::new(HashMap::new()),
                 fail_flash: Mutex::new(HashMap::new()),
+                quorum_error: Mutex::new(None),
+                caught_up_script: Mutex::new(HashMap::new()),
+                default_caught_up: Mutex::new(HashMap::new()),
+                step_down_error: Mutex::new(None),
                 abort_on_flash: None,
             }
         }
@@ -812,8 +872,31 @@ mod tests {
                 .insert(wire_id.to_string(), msg.to_string());
         }
 
+        fn set_quorum_error(&self, msg: &str) {
+            *self.quorum_error.lock().unwrap() = Some(msg.to_string());
+        }
+
+        fn set_caught_up_sequence(&self, node_id: u64, seq: Vec<bool>) {
+            self.caught_up_script.lock().unwrap().insert(node_id, seq);
+        }
+
+        fn set_default_caught_up(&self, node_id: u64, caught_up: bool) {
+            self.default_caught_up
+                .lock()
+                .unwrap()
+                .insert(node_id, caught_up);
+        }
+
+        fn set_step_down_error(&self, msg: &str) {
+            *self.step_down_error.lock().unwrap() = Some(msg.to_string());
+        }
+
         fn flashed(&self) -> Vec<String> {
             self.flashed.lock().unwrap().clone()
+        }
+
+        fn events(&self) -> Vec<String> {
+            self.events.lock().unwrap().clone()
         }
     }
 
@@ -829,6 +912,7 @@ mod tests {
                 bail!("{msg}");
             }
             self.flashed.lock().unwrap().push(wire_id.to_string());
+            self.events.lock().unwrap().push(format!("flash:{wire_id}"));
             if let Some((ref target, ref tx)) = self.abort_on_flash {
                 if target == wire_id {
                     let _ = tx.send(true);
@@ -857,6 +941,48 @@ mod tests {
                 .get(wire_id)
                 .cloned()
                 .ok_or_else(|| anyhow!("no health configured for {wire_id}"))
+        }
+
+        async fn check_cluster_quorum(&self) -> Result<()> {
+            self.events.lock().unwrap().push("quorum".to_string());
+            if let Some(msg) = self.quorum_error.lock().unwrap().clone() {
+                bail!("{msg}");
+            }
+            Ok(())
+        }
+
+        async fn check_head_caught_up(&self, node_id: u64) -> Result<bool> {
+            let scripted = {
+                let mut map = self.caught_up_script.lock().unwrap();
+                map.get_mut(&node_id).and_then(|v| {
+                    if v.is_empty() {
+                        None
+                    } else {
+                        Some(v.remove(0))
+                    }
+                })
+            };
+            let ok = scripted.unwrap_or_else(|| {
+                self.default_caught_up
+                    .lock()
+                    .unwrap()
+                    .get(&node_id)
+                    .copied()
+                    .unwrap_or(true)
+            });
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("caught_up:{node_id}:{ok}"));
+            Ok(ok)
+        }
+
+        async fn step_down_leader(&self) -> Result<()> {
+            self.events.lock().unwrap().push("step_down".to_string());
+            if let Some(msg) = self.step_down_error.lock().unwrap().clone() {
+                bail!("{msg}");
+            }
+            Ok(())
         }
     }
 
@@ -899,6 +1025,9 @@ mod tests {
                 target: Some("mediatek/filogic".into()),
                 profile: Some("glinet_gl-mt3000".into()),
                 current_version: Some("25.12.5".into()),
+                head_node_id: None,
+                is_head: false,
+                is_raft_leader: false,
             },
             WireNode {
                 wire_id: "mid".into(),
@@ -908,6 +1037,9 @@ mod tests {
                 target: Some("mediatek/filogic".into()),
                 profile: Some("glinet_gl-mt3000".into()),
                 current_version: Some("25.12.5".into()),
+                head_node_id: None,
+                is_head: false,
+                is_raft_leader: false,
             },
             WireNode {
                 wire_id: "leaf".into(),
@@ -917,6 +1049,74 @@ mod tests {
                 target: Some("mediatek/filogic".into()),
                 profile: Some("glinet_gl-mt3000".into()),
                 current_version: Some("25.12.5".into()),
+                head_node_id: None,
+                is_head: false,
+                is_raft_leader: false,
+            },
+        ]
+    }
+
+    fn three_head_cluster_nodes() -> Vec<WireNode> {
+        vec![
+            WireNode {
+                wire_id: "head-1".into(),
+                parent_id: None,
+                is_root: true,
+                hop_count: 0,
+                target: Some("mediatek/filogic".into()),
+                profile: Some("glinet_gl-mt3000".into()),
+                current_version: Some("25.12.5".into()),
+                head_node_id: Some(1),
+                is_head: true,
+                is_raft_leader: true,
+            },
+            WireNode {
+                wire_id: "head-2".into(),
+                parent_id: Some("head-1".into()),
+                is_root: false,
+                hop_count: 1,
+                target: Some("mediatek/filogic".into()),
+                profile: Some("glinet_gl-mt3000".into()),
+                current_version: Some("25.12.5".into()),
+                head_node_id: Some(2),
+                is_head: true,
+                is_raft_leader: false,
+            },
+            WireNode {
+                wire_id: "head-3".into(),
+                parent_id: Some("head-1".into()),
+                is_root: false,
+                hop_count: 1,
+                target: Some("mediatek/filogic".into()),
+                profile: Some("glinet_gl-mt3000".into()),
+                current_version: Some("25.12.5".into()),
+                head_node_id: Some(3),
+                is_head: true,
+                is_raft_leader: false,
+            },
+            WireNode {
+                wire_id: "leaf-a".into(),
+                parent_id: Some("head-2".into()),
+                is_root: false,
+                hop_count: 2,
+                target: Some("mediatek/filogic".into()),
+                profile: Some("glinet_gl-mt3000".into()),
+                current_version: Some("25.12.5".into()),
+                head_node_id: None,
+                is_head: false,
+                is_raft_leader: false,
+            },
+            WireNode {
+                wire_id: "leaf-b".into(),
+                parent_id: Some("head-3".into()),
+                is_root: false,
+                hop_count: 2,
+                target: Some("mediatek/filogic".into()),
+                profile: Some("glinet_gl-mt3000".into()),
+                current_version: Some("25.12.5".into()),
+                head_node_id: None,
+                is_head: false,
+                is_raft_leader: false,
             },
         ]
     }
@@ -1086,6 +1286,9 @@ mod tests {
             target: Some("mediatek/filogic".into()),
             profile: Some("glinet_gl-mt3000".into()),
             current_version: Some("25.12.5".into()),
+            head_node_id: None,
+            is_head: false,
+            is_raft_leader: false,
         }];
 
         let mut local_images = BTreeMap::new();
@@ -1164,6 +1367,7 @@ mod tests {
         let (tx, mut rx) = watch::channel(false);
         let ops = Arc::new(MockWireOps {
             flashed: Mutex::new(Vec::new()),
+            events: Mutex::new(Vec::new()),
             health_script: Mutex::new(HashMap::new()),
             default_health: Mutex::new(HashMap::from([
                 ("leaf".into(), healthy("25.12.6", 1)),
@@ -1171,6 +1375,10 @@ mod tests {
                 ("gw".into(), healthy("25.12.6", 3)),
             ])),
             fail_flash: Mutex::new(HashMap::new()),
+            quorum_error: Mutex::new(None),
+            caught_up_script: Mutex::new(HashMap::new()),
+            default_caught_up: Mutex::new(HashMap::new()),
+            step_down_error: Mutex::new(None),
             abort_on_flash: Some(("leaf".into(), tx)),
         });
 
@@ -1191,5 +1399,263 @@ mod tests {
         assert_eq!(ops.flashed(), vec!["leaf"]);
         let mid = run.wires.iter().find(|w| w.wire_id == "mid").unwrap();
         assert_eq!(mid.state, "aborted");
+    }
+
+    #[tokio::test]
+    async fn cluster_three_head_rolling_upgrade_happy_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = UpgradeStore::open(dir.path()).unwrap();
+        let (img, pub_pem) = make_signed_fixture(dir.path());
+        let nodes = three_head_cluster_nodes();
+
+        let mut local_images = BTreeMap::new();
+        local_images.insert("default".to_string(), img);
+        let req = UpgradeRequest {
+            target_release: "25.12.6".into(),
+            asu_url: None,
+            packages: vec![],
+            cosign_pub_pem: Some(pub_pem),
+            health_gate_secs: Some(0),
+            reconnect_timeout_secs: Some(2),
+            local_images,
+            local_wire_id: Some("head-1".into()),
+        };
+
+        let ops = MockWireOps::new();
+        ops.set_default_health("leaf-a", healthy("25.12.6", 1));
+        ops.set_default_health("leaf-b", healthy("25.12.6", 2));
+        ops.set_default_health("head-2", healthy("25.12.6", 3));
+        ops.set_default_health("head-3", healthy("25.12.6", 4));
+        ops.set_default_health("head-1", healthy("25.12.6", 5));
+        ops.set_caught_up_sequence(2, vec![false, true]);
+        ops.set_caught_up_sequence(3, vec![false, true]);
+
+        let (_tx, mut rx) = watch::channel(false);
+        let run = execute_upgrade_run_with_poll(
+            &store,
+            &dir.path().join("cache"),
+            &ops,
+            "run-cluster-ok",
+            &nodes,
+            &req,
+            &mut rx,
+            Duration::from_millis(10),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(run.state, "completed");
+        assert!(run.wires.iter().all(|w| w.state == "completed"));
+        assert_eq!(
+            ops.events(),
+            vec![
+                "flash:leaf-a",
+                "flash:leaf-b",
+                "quorum",
+                "flash:head-2",
+                "caught_up:2:false",
+                "caught_up:2:true",
+                "quorum",
+                "flash:head-3",
+                "caught_up:3:false",
+                "caught_up:3:true",
+                "quorum",
+                "step_down",
+                "flash:head-1",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn cluster_follower_not_caught_up_halts_before_next_head() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = UpgradeStore::open(dir.path()).unwrap();
+        let (img, pub_pem) = make_signed_fixture(dir.path());
+        let nodes = three_head_cluster_nodes();
+
+        let mut local_images = BTreeMap::new();
+        local_images.insert("default".to_string(), img);
+        let req = UpgradeRequest {
+            target_release: "25.12.6".into(),
+            asu_url: None,
+            packages: vec![],
+            cosign_pub_pem: Some(pub_pem),
+            health_gate_secs: Some(0),
+            reconnect_timeout_secs: Some(1),
+            local_images,
+            local_wire_id: Some("head-1".into()),
+        };
+
+        let ops = MockWireOps::new();
+        ops.set_default_health("leaf-a", healthy("25.12.6", 1));
+        ops.set_default_health("leaf-b", healthy("25.12.6", 2));
+        ops.set_default_health("head-2", healthy("25.12.6", 3));
+        ops.set_default_health("head-3", healthy("25.12.6", 4));
+        ops.set_default_health("head-1", healthy("25.12.6", 5));
+        ops.set_default_caught_up(2, false);
+
+        let (_tx, mut rx) = watch::channel(false);
+        let run = execute_upgrade_run_with_poll(
+            &store,
+            &dir.path().join("cache"),
+            &ops,
+            "run-follower-stuck",
+            &nodes,
+            &req,
+            &mut rx,
+            Duration::from_millis(50),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(run.state, "halted");
+        assert!(run
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("has not rejoined Raft and caught up"));
+        assert_eq!(ops.flashed(), vec!["leaf-a", "leaf-b", "head-2"]);
+        assert!(!ops.events().iter().any(|e| e == "step_down"));
+        assert_eq!(
+            run.wires
+                .iter()
+                .find(|w| w.wire_id == "head-2")
+                .unwrap()
+                .state,
+            "failed"
+        );
+        assert_eq!(
+            run.wires
+                .iter()
+                .find(|w| w.wire_id == "head-3")
+                .unwrap()
+                .state,
+            "pending"
+        );
+        assert_eq!(
+            run.wires
+                .iter()
+                .find(|w| w.wire_id == "head-1")
+                .unwrap()
+                .state,
+            "pending"
+        );
+    }
+
+    #[tokio::test]
+    async fn cluster_degraded_quorum_halts_before_touching_any_head() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = UpgradeStore::open(dir.path()).unwrap();
+        let (img, pub_pem) = make_signed_fixture(dir.path());
+        let nodes = three_head_cluster_nodes();
+
+        let mut local_images = BTreeMap::new();
+        local_images.insert("default".to_string(), img);
+        let req = UpgradeRequest {
+            target_release: "25.12.6".into(),
+            asu_url: None,
+            packages: vec![],
+            cosign_pub_pem: Some(pub_pem),
+            health_gate_secs: Some(0),
+            reconnect_timeout_secs: Some(2),
+            local_images,
+            local_wire_id: Some("head-1".into()),
+        };
+
+        let ops = MockWireOps::new();
+        ops.set_default_health("leaf-a", healthy("25.12.6", 1));
+        ops.set_default_health("leaf-b", healthy("25.12.6", 2));
+        ops.set_default_health("head-2", healthy("25.12.6", 3));
+        ops.set_default_health("head-3", healthy("25.12.6", 4));
+        ops.set_default_health("head-1", healthy("25.12.6", 5));
+        ops.set_quorum_error("2/3 voters caught up");
+
+        let (_tx, mut rx) = watch::channel(false);
+        let run = execute_upgrade_run_with_poll(
+            &store,
+            &dir.path().join("cache"),
+            &ops,
+            "run-degraded-quorum",
+            &nodes,
+            &req,
+            &mut rx,
+            Duration::from_millis(10),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(run.state, "halted");
+        assert!(run
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("cluster quorum pre-flight failed"));
+        assert_eq!(ops.flashed(), vec!["leaf-a", "leaf-b"]);
+        assert!(!ops.events().iter().any(|e| e == "step_down"));
+        for wid in ["head-2", "head-3", "head-1"] {
+            assert_eq!(
+                run.wires.iter().find(|w| w.wire_id == wid).unwrap().state,
+                if wid == "head-2" { "failed" } else { "pending" }
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn cluster_step_down_failure_halts_without_flashing_leader() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = UpgradeStore::open(dir.path()).unwrap();
+        let (img, pub_pem) = make_signed_fixture(dir.path());
+        let nodes = three_head_cluster_nodes();
+
+        let mut local_images = BTreeMap::new();
+        local_images.insert("default".to_string(), img);
+        let req = UpgradeRequest {
+            target_release: "25.12.6".into(),
+            asu_url: None,
+            packages: vec![],
+            cosign_pub_pem: Some(pub_pem),
+            health_gate_secs: Some(0),
+            reconnect_timeout_secs: Some(2),
+            local_images,
+            local_wire_id: Some("head-1".into()),
+        };
+
+        let ops = MockWireOps::new();
+        ops.set_default_health("leaf-a", healthy("25.12.6", 1));
+        ops.set_default_health("leaf-b", healthy("25.12.6", 2));
+        ops.set_default_health("head-2", healthy("25.12.6", 3));
+        ops.set_default_health("head-3", healthy("25.12.6", 4));
+        ops.set_default_health("head-1", healthy("25.12.6", 5));
+        ops.set_step_down_error("no caught-up peer voter");
+
+        let (_tx, mut rx) = watch::channel(false);
+        let run = execute_upgrade_run_with_poll(
+            &store,
+            &dir.path().join("cache"),
+            &ops,
+            "run-step-down-fail",
+            &nodes,
+            &req,
+            &mut rx,
+            Duration::from_millis(10),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(run.state, "halted");
+        assert!(run
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("leader step-down failed"));
+        assert_eq!(ops.flashed(), vec!["leaf-a", "leaf-b", "head-2", "head-3"]);
+        assert_eq!(
+            run.wires
+                .iter()
+                .find(|w| w.wire_id == "head-1")
+                .unwrap()
+                .state,
+            "failed"
+        );
     }
 }
