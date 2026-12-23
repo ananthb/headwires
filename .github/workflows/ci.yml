@@ -27,7 +27,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: shellcheck test/safety/run.sh test/interop/run.sh test/serve/run.sh test/fabric/run.sh test/wifi/run.sh test/rf/run.sh test/phase6/run.sh test/cluster/run.sh test/auto-ha/run.sh test/cluster-upgrade/run.sh test/bench/verify-dpp-4addr.sh feed/sdk-build.sh deploy/feed/build-feed.sh site/scripts/build-frontend.sh head/scripts/build-frontend.sh feed/head/files/headwire-head.init feed/headwire/files/headwire-apply feed/headwire-fabric/files/headwire-promote feed/headwire-fabric/files/headwire-demote feed/headwire-fabric/files/headwire-degrade
+      - run: shellcheck test/safety/run.sh test/interop/run.sh test/serve/run.sh test/fabric/run.sh test/wifi/run.sh test/rf/run.sh test/phase6/run.sh test/cluster/run.sh test/auto-ha/run.sh test/cluster-upgrade/run.sh test/harness/run.sh test/harness/rig.sh test/bench/verify-dpp-4addr.sh feed/sdk-build.sh deploy/feed/build-feed.sh site/scripts/build-frontend.sh head/scripts/build-frontend.sh feed/head/files/headwire-head.init feed/headwire/files/headwire-apply feed/headwire-fabric/files/headwire-promote feed/headwire-fabric/files/headwire-demote feed/headwire-fabric/files/headwire-degrade
 
   cross-device:
     name: Cross-compile device binaries (aarch64 musl)
@@ -50,7 +50,7 @@ jobs:
           file target/aarch64-unknown-linux-musl/release-device/headwire target/aarch64-unknown-linux-musl/release-device/headwire-fabric target/aarch64-unknown-linux-musl/release-device/headwire-wifi
 
   host-e2e:
-    name: Host E2E (ubusd + interop, serve, safety, fabric, wifi, rf, phase6, cluster, auto-ha, cluster-upgrade)
+    name: Host E2E (ubusd + interop, serve, safety, fabric, wifi, rf, phase6, cluster, auto-ha, cluster-upgrade, harness)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -108,3 +108,5 @@ jobs:
         run: sh test/auto-ha/run.sh
       - name: Run cluster rolling upgrade test
         run: sh test/cluster-upgrade/run.sh
+      - name: Run Phase 8 failure-injection & security harness
+        run: sh test/harness/run.sh --driver sim --metrics /tmp/harness-metrics.json

@@ -5,8 +5,9 @@
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use axum::extract::{Path, Query, State};
-use axum::http::{header, StatusCode};
+use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
+use axum::http::{header, HeaderValue, StatusCode};
+use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -150,6 +151,15 @@ struct CellularUpdateRequest {
     apn: Option<String>,
     mtu: Option<u16>,
     metric: Option<u32>,
+}
+
+const MAX_HTTP_BODY_BYTES: usize = 256 * 1024;
+
+#[derive(Debug, Deserialize)]
+struct WirePendingRequest {
+    pubkey: String,
+    reported_by: Option<String>,
+    observed_port: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -296,6 +306,7 @@ pub fn router(ctrl: Arc<Controller>) -> Router {
         .route("/api/uplinks/cellular", post(cellular_update))
         .route("/api/fabric", get(fabric_status))
         .route("/api/backhaul", get(backhaul_status))
+        .route("/api/wires/pending", post(wire_pending))
         .route("/api/wires/approve", post(wire_approve))
         .route("/api/wires/revoke", post(wire_revoke))
         .route("/api/fabric/arm-port", post(fabric_arm_port))
@@ -315,7 +326,25 @@ pub fn router(ctrl: Arc<Controller>) -> Router {
         .route("/api/cluster/promote-voters", post(cluster_promote_voters))
         .route("/api/cluster/remove-member", post(cluster_remove_member))
         .route("/api/cluster/step-down", post(cluster_step_down))
+        .layer(DefaultBodyLimit::max(MAX_HTTP_BODY_BYTES))
+        .layer(middleware::from_fn(add_security_headers))
         .with_state(ctrl)
+}
+
+async fn add_security_headers(req: Request, next: Next) -> Response {
+    let mut resp = next.run(req).await;
+    let headers = resp.headers_mut();
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("default-src 'self'"),
+    );
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp
 }
 
 /// Listens on `listen_addr` and serves the local HTTP UI/API until `shutdown`
@@ -591,6 +620,37 @@ async fn fabric_status(State(ctrl): State<Arc<Controller>>) -> Result<impl IntoR
         .await
         .map_err(|e| ApiError::from_anyhow(e, StatusCode::INTERNAL_SERVER_ERROR))?;
     Ok(Json(snap))
+}
+
+async fn wire_pending(
+    State(ctrl): State<Arc<Controller>>,
+    Json(req): Json<WirePendingRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let pub_raw = hex::decode(req.pubkey.trim())
+        .map_err(|e| ApiError(StatusCode::BAD_REQUEST, format!("invalid pubkey hex: {e}")))?;
+    let pubkey: [u8; 32] = pub_raw.try_into().map_err(|_| {
+        ApiError(
+            StatusCode::BAD_REQUEST,
+            "pubkey must be 32 bytes (64 hex chars)".to_string(),
+        )
+    })?;
+    let reported_by = req
+        .reported_by
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("local-ui");
+    let observed_port = req
+        .observed_port
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("api");
+    let wire_id = ctrl
+        .report_pending_wire(&pubkey, reported_by, observed_port)
+        .await
+        .map_err(|e| ApiError::from_anyhow(e, StatusCode::BAD_REQUEST))?;
+    Ok(Json(json!({ "wire_id": wire_id, "status": "ok" })))
 }
 
 async fn wire_approve(
@@ -3697,6 +3757,113 @@ mod tests {
 
         let _ = http_shutdown.send(true);
         http_server.await.unwrap();
+        ctrl.close();
+    }
+
+    #[tokio::test]
+    async fn http_security_headers_body_limit_and_wire_pending() {
+        let dir = TempDir::new().unwrap();
+        let ctrl = Arc::new(
+            Controller::open(Config {
+                state_dir: dir.path().to_path_buf(),
+                site_id: "http-hardening".to_string(),
+                device: None,
+                device_for: None,
+                disable_discovery: true,
+                cluster: None,
+            })
+            .await
+            .unwrap(),
+        );
+        let (base, shutdown_tx, server) = spawn_http(Arc::clone(&ctrl)).await;
+        let client = reqwest::Client::new();
+
+        for path in ["/", "/api/status"] {
+            let resp = client.get(format!("{base}{path}")).send().await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "GET {path}");
+            let h = resp.headers();
+            assert_eq!(
+                h.get("x-content-type-options")
+                    .and_then(|v| v.to_str().ok()),
+                Some("nosniff")
+            );
+            assert_eq!(
+                h.get("x-frame-options").and_then(|v| v.to_str().ok()),
+                Some("DENY")
+            );
+            assert_eq!(
+                h.get("content-security-policy")
+                    .and_then(|v| v.to_str().ok()),
+                Some("default-src 'self'")
+            );
+            assert_eq!(
+                h.get("cache-control").and_then(|v| v.to_str().ok()),
+                Some("no-store")
+            );
+        }
+
+        // Payload over 256 KiB is rejected with 413 Payload Too Large and still carries security headers.
+        let oversized = format!(
+            r#"{{"wire_id":"{}"}}"#,
+            "a".repeat(MAX_HTTP_BODY_BYTES + 1024)
+        );
+        let resp = client
+            .post(format!("{base}/api/wires/approve"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(oversized)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(
+            resp.headers()
+                .get("x-content-type-options")
+                .and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
+
+        // POST /api/wires/pending validates hex pubkey and registers pending WIRE.
+        let bad = client
+            .post(format!("{base}/api/wires/pending"))
+            .json(&json!({ "pubkey": "not-hex" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+
+        let dev_key = gateway::generate_keypair();
+        let pub_hex = hex::encode(dev_key.public);
+        let ok = client
+            .post(format!("{base}/api/wires/pending"))
+            .json(&json!({
+                "pubkey": pub_hex,
+                "reported_by": "neighbor",
+                "observed_port": "lan1"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok.status(), StatusCode::OK);
+        let body: Value = ok.json().await.unwrap();
+        let wid = body["wire_id"].as_str().unwrap();
+        assert_eq!(wid.len(), 12);
+
+        let fab: Value = client
+            .get(format!("{base}/api/fabric"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(fab["pending"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["wire_id"] == wid && p["pubkey"] == pub_hex));
+
+        let _ = shutdown_tx.send(true);
+        server.await.unwrap();
         ctrl.close();
     }
 }

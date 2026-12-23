@@ -699,6 +699,13 @@ impl WiresStore {
             return Self::default();
         };
         match verify_wires_bytes(&raw, head_verify, site8, 0) {
+            Ok((_, 0)) => {
+                eprintln!(
+                    "headwire-fabric: ignoring invalid {}: version must be > 0",
+                    path.display()
+                );
+                Self::default()
+            }
             Ok((list, version)) => {
                 let entries = list.into_iter().map(|e| (e.wire_id, e.pub_key)).collect();
                 Self {
@@ -740,6 +747,9 @@ impl WiresStore {
             return Ok(None);
         }
         let (list, version) = verify_wires_bytes(blob, head_verify, site8, self.version)?;
+        if version == 0 {
+            bail!("wires.signed version must be > 0");
+        }
         let entries = list.into_iter().map(|e| (e.wire_id, e.pub_key)).collect();
         Ok(Some((version, entries)))
     }
@@ -1115,6 +1125,37 @@ config bridge-vlan
         fs::write(&path, b"corrupt").unwrap();
         let bad = WiresStore::load(&path, &vk, site);
         assert_eq!(bad.version, 0);
+    }
+
+    #[test]
+    fn wires_store_rejects_version_zero() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wires.signed");
+        let sk = SigningKey::from_bytes(&[0x32; 32]);
+        let vk = sk.verifying_key().to_bytes();
+        let site = site_id8("store-v0");
+
+        let kp_pk = [0xcc; 32];
+        let wid = wire_id(&kp_pk);
+        let e = WireEntry {
+            wire_id: wid,
+            flags: 0,
+            pub_key: kp_pk,
+        };
+
+        let v0 = sign(&sk, serialize_wires(site, 0, std::slice::from_ref(&e)));
+
+        // Loading a signed version-0 blob from disk fails closed.
+        fs::write(&path, &v0).unwrap();
+        let loaded = WiresStore::load(&path, &vk, site);
+        assert_eq!(loaded.version, 0);
+        assert!(loaded.entries.is_empty());
+
+        // verify_candidate / verify_persist_commit rejects version 0 even when held version is 0.
+        let mut store = WiresStore::default();
+        let err = store.verify_candidate(&v0, &vk, site).unwrap_err();
+        assert!(format!("{err:#}").contains("version must be > 0"));
+        assert!(store.verify_persist_commit(&v0, &vk, site, &path).is_err());
     }
 
     #[test]

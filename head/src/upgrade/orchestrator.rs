@@ -10,12 +10,13 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, OpenOptions};
 use std::future::Future;
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
 use headwire_proto::cosign::{
     parse_cosign_pub_pem, verify_cosign_bundle_file, DEFAULT_COSIGN_PUB_PEM,
+    MAX_COSIGN_BUNDLE_BYTES,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -220,7 +221,7 @@ async fn fetch_or_load_asu_bundle(
         path_escape(&meta.result.bin_dir),
         path_escape(image_name)
     );
-    let resp = client
+    let mut resp = client
         .http
         .get(&url)
         .send()
@@ -230,17 +231,41 @@ async fn fetch_or_load_asu_bundle(
     if status != 200 {
         bail!("fetch cosign bundle {url}: HTTP {status}");
     }
-    let bytes = resp
-        .bytes()
+    if let Some(len) = resp.content_length() {
+        if len > MAX_COSIGN_BUNDLE_BYTES as u64 {
+            bail!(
+                "cosign bundle from {url} too large: {len} bytes (max {MAX_COSIGN_BUNDLE_BYTES})"
+            );
+        }
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
         .await
         .with_context(|| format!("read cosign bundle {url}"))?
-        .to_vec();
+    {
+        if bytes.len().saturating_add(chunk.len()) > MAX_COSIGN_BUNDLE_BYTES {
+            bail!("cosign bundle from {url} exceeds max size ({MAX_COSIGN_BUNDLE_BYTES} bytes)");
+        }
+        bytes.extend_from_slice(&chunk);
+    }
     if bytes.is_empty() {
         bail!("empty cosign bundle from {url}");
     }
 
     write_file_atomic_0600(&sidecar, &bytes)?;
     Ok(bytes)
+}
+
+fn validate_local_file_path(path: &Path, label: &str) -> Result<fs::Metadata> {
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        bail!("{label} path {} must not contain '..'", path.display());
+    }
+    let meta = fs::metadata(path).with_context(|| format!("stat {label} {}", path.display()))?;
+    if !meta.is_file() {
+        bail!("{label} path {} must be a regular file", path.display());
+    }
+    Ok(meta)
 }
 
 async fn resolve_images(
@@ -271,6 +296,16 @@ async fn resolve_images(
             .or_else(|| req.local_images.get("default"));
 
         let img = if let Some(local_img) = local {
+            validate_local_file_path(&local_img.path, "local image")?;
+            let bundle_meta =
+                validate_local_file_path(&local_img.bundle_path, "local cosign bundle")?;
+            if bundle_meta.len() > MAX_COSIGN_BUNDLE_BYTES as u64 {
+                bail!(
+                    "local cosign bundle {} too large: {} bytes (max {MAX_COSIGN_BUNDLE_BYTES})",
+                    local_img.bundle_path.display(),
+                    bundle_meta.len()
+                );
+            }
             let bundle_bytes = fs::read(&local_img.bundle_path).with_context(|| {
                 format!(
                     "missing or invalid cosign signature for {}: read {}",
@@ -1656,6 +1691,125 @@ mod tests {
                 .unwrap()
                 .state,
             "failed"
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_images_rejects_parent_dir_and_non_regular_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let (valid_img, _pub_pem) = make_signed_fixture(dir.path());
+        let node = vec![WireNode {
+            wire_id: "leaf-a".into(),
+            parent_id: None,
+            is_root: false,
+            hop_count: 1,
+            target: None,
+            profile: None,
+            current_version: None,
+            head_node_id: None,
+            is_head: false,
+            is_raft_leader: false,
+        }];
+
+        // Reject `..` traversal in image path and bundle path.
+        for (path, bundle_path) in [
+            (
+                dir.path().join("sub/../img.bin"),
+                valid_img.bundle_path.clone(),
+            ),
+            (valid_img.path.clone(), dir.path().join("sub/../b.json")),
+        ] {
+            let mut local_images = BTreeMap::new();
+            local_images.insert(
+                "default".to_string(),
+                LocalUpgradeImage {
+                    path,
+                    sha256: valid_img.sha256.clone(),
+                    bundle_path,
+                },
+            );
+            let req = UpgradeRequest {
+                target_release: "25.12.6".into(),
+                asu_url: None,
+                packages: vec![],
+                cosign_pub_pem: None,
+                health_gate_secs: Some(0),
+                reconnect_timeout_secs: Some(1),
+                local_images,
+                local_wire_id: None,
+            };
+            let err = resolve_images(dir.path(), &node, &req).await.unwrap_err();
+            assert!(
+                err.to_string().contains("must not contain '..'"),
+                "unexpected error: {err}"
+            );
+        }
+
+        // Reject directory (non-regular file).
+        let mut local_images = BTreeMap::new();
+        local_images.insert(
+            "default".to_string(),
+            LocalUpgradeImage {
+                path: dir.path().to_path_buf(),
+                sha256: valid_img.sha256.clone(),
+                bundle_path: valid_img.bundle_path.clone(),
+            },
+        );
+        let req = UpgradeRequest {
+            target_release: "25.12.6".into(),
+            asu_url: None,
+            packages: vec![],
+            cosign_pub_pem: None,
+            health_gate_secs: Some(0),
+            reconnect_timeout_secs: Some(1),
+            local_images,
+            local_wire_id: None,
+        };
+        let err = resolve_images(dir.path(), &node, &req).await.unwrap_err();
+        assert!(
+            err.to_string().contains("must be a regular file"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn fetch_or_load_asu_bundle_caps_oversized_response() {
+        use tokio::io::AsyncWriteExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::new(dir.path());
+        let build_req = BuildRequest {
+            version: "25.12.6".into(),
+            target: "mediatek/filogic".into(),
+            profile: "test".into(),
+            packages: vec![],
+        };
+        let key = asu::cache_key(&build_req);
+        fs::write(
+            dir.path().join(format!("{key}.json")),
+            r#"{"result":{"bin_dir":"bin","images":[]}}"#,
+        )
+        .unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let oversized_len = MAX_COSIGN_BUNDLE_BYTES + 1;
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {oversized_len}\r\nConnection: close\r\n\r\n"
+            );
+            let _ = sock.write_all(header.as_bytes()).await;
+        });
+
+        let client = Client::new(format!("http://{addr}"));
+        let image_path = dir.path().join("fw.bin");
+        let err = fetch_or_load_asu_bundle(&client, &cache, &build_req, &image_path, "fw.bin")
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("too large"),
+            "unexpected error: {err}"
         );
     }
 }

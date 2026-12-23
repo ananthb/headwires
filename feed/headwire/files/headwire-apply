@@ -22,7 +22,9 @@ set -u
 for existing in "$TARGET"/*; do
 	[ -f "$existing" ] || continue
 	name=$(basename "$existing")
-	[ -f "$RUNNING/config/$name" ] || rm -f "$existing"
+	if [ ! -f "$RUNNING/config/$name" ] || [ -L "$RUNNING/config/$name" ]; then
+		rm -f "$existing"
+	fi
 done
 
 # Only regular files directly in config/ are copied. The tarball is unpacked
@@ -31,6 +33,7 @@ done
 # rather than installed.
 for src in "$RUNNING"/config/*; do
 	[ -f "$src" ] || continue
+	[ ! -L "$src" ] || continue
 	cp "$src" "$TARGET/$(basename "$src")" || {
 		echo "headwire-apply: copy of $src failed" >&2
 		exit 1
@@ -43,18 +46,26 @@ done
 GATEWAY_DST=/etc/headwire/gateway
 rm -rf "$GATEWAY_DST"
 if [ -d "$RUNNING/gateway" ]; then
-	mkdir -p "$GATEWAY_DST"
+	mkdir -p "$(dirname "$GATEWAY_DST")" || {
+		echo "headwire-apply: mkdir parent of $GATEWAY_DST failed" >&2
+		exit 1
+	}
+	mkdir -m 0700 "$GATEWAY_DST" || {
+		echo "headwire-apply: mkdir $GATEWAY_DST failed" >&2
+		exit 1
+	}
 	for src in "$RUNNING"/gateway/*; do
 		[ -f "$src" ] || continue
+		[ ! -L "$src" ] || continue
 		cp "$src" "$GATEWAY_DST/$(basename "$src")" || {
 			echo "headwire-apply: copy of $src failed" >&2
 			exit 1
 		}
 	done
 
-	if [ -f "$RUNNING/gateway/active" ]; then
+	if [ -f "$RUNNING/gateway/active" ] && [ ! -L "$RUNNING/gateway/active" ]; then
 		for gw_uci in firewall dhcp; do
-			if [ -f "$RUNNING/gateway/$gw_uci" ]; then
+			if [ -f "$RUNNING/gateway/$gw_uci" ] && [ ! -L "$RUNNING/gateway/$gw_uci" ]; then
 				cp "$RUNNING/gateway/$gw_uci" "$TARGET/$gw_uci" || {
 					echo "headwire-apply: copy of $RUNNING/gateway/$gw_uci failed" >&2
 					exit 1
@@ -64,7 +75,7 @@ if [ -d "$RUNNING/gateway" ]; then
 	fi
 
 	for gw_uci in mwan3 sqm https-dns-proxy; do
-		if [ -f "$RUNNING/gateway/$gw_uci" ]; then
+		if [ -f "$RUNNING/gateway/$gw_uci" ] && [ ! -L "$RUNNING/gateway/$gw_uci" ]; then
 			cp "$RUNNING/gateway/$gw_uci" "$TARGET/$gw_uci" || {
 				echo "headwire-apply: copy of $RUNNING/gateway/$gw_uci failed" >&2
 				exit 1

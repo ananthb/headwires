@@ -20,11 +20,14 @@ use headwire_fabric::engine::{
     DnsAction, EngineActions, FabricEngine, FabricTimings, GatewayAction, WirelessStatus,
 };
 use headwire_fabric::transport::{AfPacketTransport, L2Transport, SimTransport};
+use headwire_proto::fabric::MAX_WIRES_BLOB_LEN;
 use headwire_proto::ubus::{
     ArgSpec, BlobMsgType, Incoming, InvokeRequest, MethodSpec, UbusConn, STATUS_INVALID_ARGUMENT,
     STATUS_METHOD_NOT_FOUND, STATUS_OK, STATUS_UNKNOWN_ERROR,
 };
 use serde_json::{json, Map, Value};
+
+const MAX_WIRES_BLOB_B64_LEN: usize = MAX_WIRES_BLOB_LEN.div_ceil(3) * 4;
 
 const UBUS_RECONNECT_INTERVAL: Duration = Duration::from_millis(500);
 const SIM_POLL_CAP: Duration = Duration::from_millis(100);
@@ -336,10 +339,21 @@ fn handle_invoke<B: BridgeControl>(
                 conn.reply_status(req, STATUS_INVALID_ARGUMENT)?;
                 return Ok(deferred);
             };
-            let Ok(blob) = B64_STANDARD.decode(b64.trim()) else {
+            let trimmed = b64.trim();
+            if trimmed.is_empty() || trimmed.len() > MAX_WIRES_BLOB_B64_LEN {
+                eprintln!("headwire-fabric: update_wires rejected: invalid blob_b64 size");
+                conn.reply_status(req, STATUS_INVALID_ARGUMENT)?;
+                return Ok(deferred);
+            }
+            let Ok(blob) = B64_STANDARD.decode(trimmed) else {
                 conn.reply_status(req, STATUS_INVALID_ARGUMENT)?;
                 return Ok(deferred);
             };
+            if blob.len() > MAX_WIRES_BLOB_LEN {
+                eprintln!("headwire-fabric: update_wires rejected: blob exceeds maximum size");
+                conn.reply_status(req, STATUS_INVALID_ARGUMENT)?;
+                return Ok(deferred);
+            }
             let verified = engine.wires().verify_candidate(
                 &blob,
                 &engine.config().head_verify,

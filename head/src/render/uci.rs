@@ -24,7 +24,7 @@ impl UciFile {
         if name.is_empty() {
             let _ = writeln!(self.buf, "config {}", typ);
         } else {
-            let _ = writeln!(self.buf, "config {} '{}'", typ, name);
+            let _ = writeln!(self.buf, "config {} '{}'", typ, sanitize_section_name(name));
         }
     }
 
@@ -49,8 +49,31 @@ impl UciFile {
     }
 }
 
+pub(crate) fn is_valid_section_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn sanitize_section_name(name: &str) -> String {
+    name.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
 /// Single-quotes a value for UCI. Passphrases are user data and may contain
-/// anything; a single quote inside becomes `'\''` exactly as in shell.
+/// anything; a single quote inside becomes `'\''` exactly as in shell, and
+/// `\r`, `\n`, and `\0` are stripped defensively to prevent line injection.
 fn quote(v: &str) -> String {
-    format!("'{}'", v.replace('\'', r"'\''"))
+    let sanitized: String = v
+        .chars()
+        .filter(|&c| !matches!(c, '\r' | '\n' | '\0'))
+        .collect();
+    format!("'{}'", sanitized.replace('\'', r"'\''"))
 }

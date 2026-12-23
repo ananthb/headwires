@@ -9,7 +9,7 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{bail, Context, Result};
@@ -405,6 +405,46 @@ pub fn resolve_bundle_bytes(image_path: &Path, bundle_b64: Option<&str>) -> Resu
     }
 }
 
+fn validate_image_path(path: &Path) -> Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let raw = path.as_os_str().as_bytes();
+    if raw.is_empty() {
+        bail!("image path must not be empty");
+    }
+    if raw.starts_with(b"-") {
+        bail!("image path must not start with '-'");
+    }
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        bail!("image path must not contain '..'");
+    }
+    let meta = fs::symlink_metadata(path).with_context(|| format!("lstat {}", path.display()))?;
+    if !meta.file_type().is_file() {
+        bail!("image path {} is not a regular file", path.display());
+    }
+    Ok(())
+}
+
+fn remove_if_symlink(path: &Path) -> std::io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => fs::remove_file(path),
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+fn open_part_file_nofollow(path: &Path) -> std::io::Result<File> {
+    remove_if_symlink(path)?;
+    OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+}
+
 fn write_bundle_sidecar_atomic(image_path: &Path, bundle_bytes: &[u8]) -> Result<PathBuf> {
     let sidecar = bundle_sidecar_path(image_path);
     let mut tmp_os = sidecar.as_os_str().to_os_string();
@@ -412,13 +452,8 @@ fn write_bundle_sidecar_atomic(image_path: &Path, bundle_bytes: &[u8]) -> Result
     let tmp = PathBuf::from(tmp_os);
 
     let write_res = (|| -> Result<()> {
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&tmp)
-            .with_context(|| format!("open {}", tmp.display()))?;
+        let mut f =
+            open_part_file_nofollow(&tmp).with_context(|| format!("open {}", tmp.display()))?;
         f.write_all(bundle_bytes)
             .with_context(|| format!("write {}", tmp.display()))?;
         f.sync_all()
@@ -458,6 +493,7 @@ pub fn verify_image_with_cosign(
     sha256_hex: &str,
     bundle_b64: Option<&str>,
 ) -> Result<(String, FwMetadata, CosignVerified)> {
+    validate_image_path(image_path)?;
     let (expected_sha256, expected_lower) = parse_sha256_hex(sha256_hex)?;
     let bundle_bytes = resolve_bundle_bytes(image_path, bundle_b64)?;
     let pub_pem = load_cosign_pub_pem(paths)
@@ -498,6 +534,11 @@ pub fn run_sysupgrade(
 
     if let Err(e) = verify_image_with_cosign(paths, image_path, sha256_hex, bundle_b64) {
         eprintln!("headwire: upgrade verification failed: {e:#}");
+        return Err(STATUS_INVALID_ARGUMENT);
+    }
+
+    if let Err(e) = validate_image_path(image_path) {
+        eprintln!("headwire: upgrade image path rejected before sysupgrade: {e:#}");
         return Err(STATUS_INVALID_ARGUMENT);
     }
 
@@ -563,13 +604,7 @@ pub fn stage_begin(
         }
     }
 
-    let file = match OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&paths.upgrade_stage_part)
-    {
+    let file = match open_part_file_nofollow(&paths.upgrade_stage_part) {
         Ok(f) => f,
         Err(e) => {
             eprintln!(
@@ -1318,6 +1353,75 @@ mod tests {
         assert_eq!(
             stage_chunk(&mut staging, 7, &B64_STANDARD.encode(b"more")),
             Err(STATUS_INVALID_ARGUMENT)
+        );
+    }
+
+    #[test]
+    fn rejects_flag_injection_parent_dir_and_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let (dir, paths, log_file) = setup_stage_env();
+        let sk = install_test_cosign_key(&paths);
+        let meta_json = r#"{
+            "metadata_version": 1,
+            "supported_devices": ["glinet,gl-mt3000"],
+            "version": {"version": "25.12.7"}
+        }"#;
+        let (real_img, sha) = build_fake_sysupgrade(dir.path(), "real.bin", meta_json, true);
+        let (bundle, bundle_b64) = sign_fixture(&sk, &real_img);
+
+        // Leading '-' path rejected (prevents sysupgrade flag injection).
+        let flag_path = Path::new("-n");
+        assert!(verify_image_with_cosign(&paths, flag_path, &sha, Some(&bundle_b64)).is_err());
+        assert_eq!(
+            run_sysupgrade(&paths, false, flag_path, &sha, true, Some(&bundle_b64)),
+            Err(STATUS_INVALID_ARGUMENT)
+        );
+
+        // '..' path traversal rejected even when resolving to a valid file.
+        let sub = dir.path().join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        let traversal = sub.join("../real.bin");
+        assert!(verify_image_with_cosign(&paths, &traversal, &sha, Some(&bundle_b64)).is_err());
+        assert_eq!(
+            run_sysupgrade(&paths, false, &traversal, &sha, true, Some(&bundle_b64)),
+            Err(STATUS_INVALID_ARGUMENT)
+        );
+
+        // Symlink image target rejected by both verify_image_with_cosign and run_sysupgrade.
+        let link_img = dir.path().join("link.bin");
+        symlink(&real_img, &link_img).unwrap();
+        fs::write(bundle_sidecar_path(&link_img), bundle.as_bytes()).unwrap();
+        assert!(verify_image_with_cosign(&paths, &link_img, &sha, None).is_err());
+        assert_eq!(
+            run_sysupgrade(&paths, false, &link_img, &sha, true, None),
+            Err(STATUS_INVALID_ARGUMENT)
+        );
+        assert!(!log_file.exists());
+
+        // Pre-existing symlink at stage .part path is unlinked instead of followed.
+        let victim = dir.path().join("victim.txt");
+        fs::write(&victim, b"do-not-overwrite").unwrap();
+        fs::create_dir_all(paths.upgrade_stage_part.parent().unwrap()).unwrap();
+        symlink(&victim, &paths.upgrade_stage_part).unwrap();
+
+        let mut staging = UpgradeStagingState::default();
+        stage_begin(&paths, false, &mut staging, &sha, 64).unwrap();
+        stage_chunk(&mut staging, 0, &B64_STANDARD.encode(b"staged-data")).unwrap();
+        assert_eq!(fs::read(&victim).unwrap(), b"do-not-overwrite");
+        let part_meta = fs::symlink_metadata(&paths.upgrade_stage_part).unwrap();
+        assert!(part_meta.file_type().is_file());
+        stage_abort(&paths, &mut staging);
+
+        // Pre-existing symlink at bundle sidecar .part path is unlinked instead of followed.
+        let sidecar_tmp =
+            PathBuf::from(format!("{}.part", bundle_sidecar_path(&real_img).display()));
+        symlink(&victim, &sidecar_tmp).unwrap();
+        write_bundle_sidecar_atomic(&real_img, bundle.as_bytes()).unwrap();
+        assert_eq!(fs::read(&victim).unwrap(), b"do-not-overwrite");
+        assert_eq!(
+            fs::read(bundle_sidecar_path(&real_img)).unwrap(),
+            bundle.as_bytes()
         );
     }
 }
