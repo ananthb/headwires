@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
-use rand::RngCore;
+use rand::TryRng;
 use serde_json::{json, Map};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, UnixListener, UnixStream};
@@ -265,7 +265,9 @@ struct TempDir(PathBuf);
 impl TempDir {
     fn new(prefix: &str) -> Result<Self> {
         let mut rnd = [0u8; 8];
-        rand::rngs::OsRng.fill_bytes(&mut rnd);
+        rand::rngs::SysRng
+            .try_fill_bytes(&mut rnd)
+            .expect("OS RNG unavailable");
         let path = std::env::temp_dir().join(format!(
             "{prefix}{}-{}",
             std::process::id(),

@@ -5284,7 +5284,7 @@ pub(crate) mod tests {
     use std::time::Duration;
 
     use flate2::read::GzDecoder;
-    use rand::RngCore;
+    use rand::TryRng;
     use serde_json::json;
     use tempfile::TempDir;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -5390,7 +5390,9 @@ pub(crate) mod tests {
     fn test_bootstrap_json() {
         let head_key = gateway::generate_keypair();
         let mut seed = [0u8; 32];
-        rand::rngs::OsRng.fill_bytes(&mut seed);
+        rand::rngs::SysRng
+            .try_fill_bytes(&mut seed)
+            .expect("OS RNG unavailable");
         let signing = ed25519_dalek::SigningKey::from_bytes(&seed);
         let verify = signing.verifying_key();
 

@@ -11,7 +11,7 @@ use std::io::{Read, Write};
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
-use rand::RngCore;
+use rand::TryRng;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::id::site_id8;
@@ -68,7 +68,9 @@ impl fmt::Debug for Keypair {
 /// Generate a fresh random X25519 static keypair using OS entropy.
 pub fn generate_keypair() -> Keypair {
     let mut private = [0u8; 32];
-    rand::rngs::OsRng.fill_bytes(&mut private);
+    rand::rngs::SysRng
+        .try_fill_bytes(&mut private)
+        .expect("OS RNG unavailable");
     keypair_from_private(private)
 }
 
@@ -148,7 +150,9 @@ pub fn dial_sync<S: Read + Write>(
     let pro = prologue(site_id);
     let mut hs = snow::Builder::new(params)
         .local_private_key(&static_key.private)
+        .context("set Noise local private key")?
         .prologue(&pro)
+        .context("set Noise prologue")?
         .build_initiator()
         .context("build Noise initiator")?;
 
@@ -221,7 +225,9 @@ mod tests {
             let pro = prologue(site);
             let mut hs = snow::Builder::new(params)
                 .local_private_key(&head_priv)
+                .unwrap()
                 .prologue(&pro)
+                .unwrap()
                 .build_responder()
                 .unwrap();
             let mut buf = vec![0u8; MAX_NOISE_MSG];
@@ -253,7 +259,9 @@ mod tests {
             let pro = prologue(site);
             let mut hs = snow::Builder::new(params)
                 .local_private_key(&head_priv)
+                .unwrap()
                 .prologue(&pro)
+                .unwrap()
                 .build_responder()
                 .unwrap();
             let mut buf = vec![0u8; MAX_NOISE_MSG];

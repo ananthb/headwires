@@ -18,7 +18,7 @@ use anyhow::{bail, Context, Result};
 use chrono::{SecondsFormat, Utc};
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use headwire_proto::dpp::{sign_connector, DppKeypair};
-use rand::RngCore;
+use rand::TryRng;
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
 
@@ -884,7 +884,9 @@ fn load_or_create_key(path: &Path) -> Result<SigningKey> {
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             let mut seed = [0u8; 32];
-            rand::rngs::OsRng.fill_bytes(&mut seed);
+            rand::rngs::SysRng
+                .try_fill_bytes(&mut seed)
+                .expect("OS RNG unavailable");
             write_file_0600(path, &seed)?;
             Ok(SigningKey::from_bytes(&seed))
         }
@@ -1001,7 +1003,9 @@ mod tests {
 
     fn pubkey() -> [u8; 32] {
         let mut k = [0u8; 32];
-        rand::rngs::OsRng.fill_bytes(&mut k);
+        rand::rngs::SysRng
+            .try_fill_bytes(&mut k)
+            .expect("OS RNG unavailable");
         k
     }
 

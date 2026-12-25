@@ -804,7 +804,9 @@ impl FabricHandshake {
         let pro = fabric_prologue(site_id8, local_id, local_port, peer_id, peer_port);
         let state = snow::Builder::new(params)
             .local_private_key(&local_key.private)
+            .context("set fabric Noise local private key")?
             .prologue(&pro)
+            .context("set fabric Noise prologue")?
             .build_initiator()
             .context("build fabric Noise initiator")?;
         Ok(Self {
@@ -828,7 +830,9 @@ impl FabricHandshake {
         let pro = fabric_prologue(site_id8, local_id, local_port, peer_id, peer_port);
         let state = snow::Builder::new(params)
             .local_private_key(&local_key.private)
+            .context("set fabric Noise local private key")?
             .prologue(&pro)
+            .context("set fabric Noise prologue")?
             .build_responder()
             .context("build fabric Noise responder")?;
         Ok(Self {

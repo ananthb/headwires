@@ -9,7 +9,7 @@ use std::sync::Mutex;
 
 use anyhow::{bail, Context, Result};
 use chrono::{SecondsFormat, Utc};
-use rand::RngCore;
+use rand::TryRng;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, ZeroizeOnDrop};
@@ -263,7 +263,9 @@ fn load_or_create_ft_key(path: &Path) -> Result<FtMasterKey> {
         }
         Err(e) if e.kind() == ErrorKind::NotFound => {
             let mut key = FtMasterKey([0u8; 32]);
-            rand::rngs::OsRng.fill_bytes(&mut key.0);
+            rand::rngs::SysRng
+                .try_fill_bytes(&mut key.0)
+                .expect("OS RNG unavailable");
             write_ft_key_atomic(path, &key.0)?;
             Ok(key)
         }

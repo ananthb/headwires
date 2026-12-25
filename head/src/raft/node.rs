@@ -675,7 +675,7 @@ mod tests {
     use crate::intent::{Intent, Site};
     use crate::raft::types::InvalidClusterSizeError;
     use crate::registry::{site_id8, verify_heads, verify_wires, wire_id};
-    use rand::RngCore;
+    use rand::TryRng;
     use tempfile::TempDir;
 
     struct TestNode {
@@ -699,7 +699,9 @@ mod tests {
         let http_addr = free_addr().await;
         let mgmt_addr = format!("127.0.0.1:{}", 17700 + node_id);
         let mut pubkey = [0u8; 32];
-        rand::rngs::OsRng.fill_bytes(&mut pubkey);
+        rand::rngs::SysRng
+            .try_fill_bytes(&mut pubkey)
+            .expect("OS RNG unavailable");
 
         let registry = Arc::new(Registry::open(dir.path(), site_id).unwrap());
         let intent = Arc::new(intent::Store::open(&dir.path().join("intent.db")).unwrap());
@@ -1012,7 +1014,9 @@ mod tests {
         assert!(matches!(gen, ClusterResponse::IntentGen(1)));
 
         let mut wire_pk = [0u8; 32];
-        rand::rngs::OsRng.fill_bytes(&mut wire_pk);
+        rand::rngs::SysRng
+            .try_fill_bytes(&mut wire_pk)
+            .expect("OS RNG unavailable");
         let wid = hex::encode(wire_id(&wire_pk));
         assert!(matches!(
             n3.node
@@ -1169,7 +1173,9 @@ mod tests {
         let joiner_addr = joiner.node.cfg.raft_advertise.clone();
         let leader_seed = leader.registry.signing_key_seed();
         let mut wrong_seed = [0u8; 32];
-        rand::rngs::OsRng.fill_bytes(&mut wrong_seed);
+        rand::rngs::SysRng
+            .try_fill_bytes(&mut wrong_seed)
+            .expect("OS RNG unavailable");
 
         let all_endpoints = [
             "/raft/vote",

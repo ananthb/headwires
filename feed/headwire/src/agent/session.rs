@@ -97,7 +97,9 @@ pub fn dial_any_pin<S: Read + Write>(
     let pro = prologue(site_id);
     let mut hs = snow::Builder::new(params)
         .local_private_key(&static_key.private)
+        .context("set Noise local private key")?
         .prologue(&pro)
+        .context("set Noise prologue")?
         .build_initiator()
         .context("build Noise initiator")?;
 
@@ -413,7 +415,9 @@ mod tests {
             let pro = prologue(site);
             let mut hs = snow::Builder::new(params)
                 .local_private_key(&head2_priv)
+                .unwrap()
                 .prologue(&pro)
+                .unwrap()
                 .build_responder()
                 .unwrap();
             let mut buf = vec![0u8; MAX_NOISE_MSG];
@@ -437,7 +441,9 @@ mod tests {
             let pro = prologue(site);
             let mut hs = snow::Builder::new(params)
                 .local_private_key(&rogue_priv)
+                .unwrap()
                 .prologue(&pro)
+                .unwrap()
                 .build_responder()
                 .unwrap();
             let mut buf = vec![0u8; MAX_NOISE_MSG];
@@ -470,7 +476,9 @@ mod tests {
             let pro = prologue(&site);
             let mut hs = snow::Builder::new(params)
                 .local_private_key(&head_priv)
+                .unwrap()
                 .prologue(&pro)
+                .unwrap()
                 .build_responder()
                 .unwrap();
             let mut buf = vec![0u8; MAX_NOISE_MSG];
