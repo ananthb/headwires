@@ -56,7 +56,9 @@ pub(crate) async fn respond<S: AsyncRead + AsyncWrite + Unpin>(
     let pro = prologue(site_id);
     let mut hs = snow::Builder::new(params)
         .local_private_key(&static_key.private)
+        .context("set Noise local private key")?
         .prologue(&pro)
+        .context("set Noise prologue")?
         .build_responder()
         .context("build Noise responder")?;
 
@@ -113,7 +115,9 @@ pub async fn dial<S: AsyncRead + AsyncWrite + Unpin>(
     let pro = prologue(site_id);
     let mut hs = snow::Builder::new(params)
         .local_private_key(&static_key.private)
+        .context("set Noise local private key")?
         .prologue(&pro)
+        .context("set Noise prologue")?
         .build_initiator()
         .context("build Noise initiator")?;
 

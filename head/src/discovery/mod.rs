@@ -193,7 +193,7 @@ fn browse_blocking(site: [u8; 8], timeout: Duration) -> Result<Vec<Candidate>> {
                 let mut v6 = Vec::new();
                 let mut v4 = Vec::new();
                 for addr in info.get_addresses() {
-                    let ip: IpAddr = *addr;
+                    let ip: IpAddr = addr.to_ip_addr();
                     match ip {
                         IpAddr::V6(_) => v6.push(SocketAddr::new(ip, port).to_string()),
                         IpAddr::V4(_) => v4.push(SocketAddr::new(ip, port).to_string()),

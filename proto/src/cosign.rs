@@ -15,9 +15,9 @@ use base64::Engine;
 use p384::ecdsa::signature::hazmat::{PrehashSigner, PrehashVerifier};
 use p384::ecdsa::Signature;
 pub use p384::ecdsa::{SigningKey, VerifyingKey};
+use p384::elliptic_curve::rand_core::OsRng;
 use p384::pkcs8::{DecodePublicKey, EncodePublicKey, LineEnding};
 use p384::{PublicKey, SecretKey};
-use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256, Sha384};
 

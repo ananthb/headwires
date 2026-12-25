@@ -318,7 +318,7 @@ pub fn router(ctrl: Arc<Controller>) -> Router {
         .route("/api/alerts", get(alerts_list))
         .route("/api/alerts/ack", post(alerts_ack))
         .route("/api/upgrades", get(upgrades_list))
-        .route("/api/upgrades/:run_id", get(upgrades_get))
+        .route("/api/upgrades/{run_id}", get(upgrades_get))
         .route("/api/upgrades/start", post(upgrades_start))
         .route("/api/upgrades/abort", post(upgrades_abort))
         .route("/api/cluster", get(cluster_status))
