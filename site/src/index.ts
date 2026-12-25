@@ -822,6 +822,40 @@ function isCachedBuildFresh(
   return true;
 }
 
+function headwiresFilename(name: string): string {
+  if (name.startsWith("openwrt-")) {
+    return `headwires-${name.slice("openwrt-".length)}`;
+  }
+  if (name.startsWith("headwires-")) {
+    return name;
+  }
+  return `headwires-${name}`;
+}
+
+function rewriteDownloadUrlFilename(url: string, newFilename: string): string {
+  const qIdx = url.indexOf("?");
+  const pathname = qIdx >= 0 ? url.slice(0, qIdx) : url;
+  const query = qIdx >= 0 ? url.slice(qIdx) : "";
+  const slashIdx = pathname.lastIndexOf("/");
+  if (slashIdx < 0) return url;
+  return `${pathname.slice(0, slashIdx + 1)}${newFilename}${query}`;
+}
+
+function normalizeCachedMeta(meta: CachedBuildMeta): CachedBuildMeta {
+  const filename = headwiresFilename(meta.filename);
+  const download_url = rewriteDownloadUrlFilename(meta.download_url, filename);
+  const bundle_url =
+    typeof meta.bundle_url === "string" && meta.bundle_url.length > 0
+      ? rewriteDownloadUrlFilename(meta.bundle_url, `${filename}.sigstore.json`)
+      : meta.bundle_url;
+  return {
+    ...meta,
+    filename,
+    download_url,
+    ...(bundle_url !== undefined ? { bundle_url } : {}),
+  };
+}
+
 async function ingestAsuBuild(
   env: Env,
   target: string,
@@ -913,14 +947,15 @@ async function ingestAsuBuild(
     profile,
     features,
   );
+  const publicFilename = headwiresFilename(img.name);
   const meta: CachedBuildMeta = {
-    download_url: `/downloads/${OPENWRT_RELEASE}/${target}/${profileSegment}/${img.name}?v=${actualSha256.slice(0, 12)}`,
+    download_url: `/downloads/${OPENWRT_RELEASE}/${target}/${profileSegment}/${publicFilename}?v=${actualSha256.slice(0, 12)}`,
     ...(bundleText !== null
       ? {
-          bundle_url: `/downloads/${OPENWRT_RELEASE}/${target}/${profileSegment}/${img.name}.sigstore.json?v=${actualSha256.slice(0, 12)}`,
+          bundle_url: `/downloads/${OPENWRT_RELEASE}/${target}/${profileSegment}/${publicFilename}.sigstore.json?v=${actualSha256.slice(0, 12)}`,
         }
       : {}),
-    filename: img.name,
+    filename: publicFilename,
     sha256: actualSha256,
     size: buf.byteLength,
     stock_openwrt_url: `${DOWNLOADS_BASE}/targets/${target}/`,
@@ -1021,7 +1056,9 @@ async function handleBuildStart(request: Request, env: Env): Promise<Response> {
 
   if (cachedMetaObj) {
     try {
-      const cachedMeta = (await cachedMetaObj.json()) as CachedBuildMeta;
+      const cachedMeta = normalizeCachedMeta(
+        (await cachedMetaObj.json()) as CachedBuildMeta,
+      );
       if (isCachedBuildFresh(cachedMeta, feedRev, env)) {
         return jsonResponse({
           status: "ready",
@@ -1178,7 +1215,9 @@ async function handleBuildPoll(
   ]);
   if (cachedMetaObj && feedRev) {
     try {
-      const cachedMeta = (await cachedMetaObj.json()) as CachedBuildMeta;
+      const cachedMeta = normalizeCachedMeta(
+        (await cachedMetaObj.json()) as CachedBuildMeta,
+      );
       if (isCachedBuildFresh(cachedMeta, feedRev, env)) {
         return jsonResponse({
           status: "ready",
@@ -1357,16 +1396,17 @@ async function handleCachedBuilds(
       const obj = await env.IMAGES.get(key);
       if (!obj) return null;
       try {
-        const meta = (await obj.json()) as CachedBuildMeta;
+        const rawMeta = (await obj.json()) as CachedBuildMeta;
         if (
-          !isCachedBuildFresh(meta, currentFeedRev, env) ||
-          typeof meta.download_url !== "string" ||
-          typeof meta.filename !== "string" ||
-          typeof meta.sha256 !== "string" ||
-          typeof meta.size !== "number"
+          !isCachedBuildFresh(rawMeta, currentFeedRev, env) ||
+          typeof rawMeta.download_url !== "string" ||
+          typeof rawMeta.filename !== "string" ||
+          typeof rawMeta.sha256 !== "string" ||
+          typeof rawMeta.size !== "number"
         ) {
           return null;
         }
+        const meta = normalizeCachedMeta(rawMeta);
         const features = Array.isArray(meta.features)
           ? normalizeFeatures(meta.features)
           : parseFeaturesFromSegment(segment, profile);
