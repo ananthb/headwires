@@ -2183,7 +2183,7 @@ viewBuildProgress info =
                 Nothing ->
                     text ""
             , p [ class "build-hint" ]
-                [ text "Typically 30–90 s (first build for a target can take 2–3 min); cached builds are instant." ]
+                [ text "Typically 30–90s; cached builds are instant." ]
             ]
         ]
 
