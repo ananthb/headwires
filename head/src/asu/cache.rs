@@ -111,7 +111,7 @@ impl Cache {
         self.ensure_dir()?;
 
         let key = cache_key(req);
-        let final_path = self.path(&key, &format!("-{}", sanitize(&img.name)));
+        let final_path = self.path(&key, &format!("-{}", headwires_filename(&img.name)));
         let tmp_path = self.temp_path();
 
         let copy_res = (|| -> Result<()> {
@@ -209,7 +209,7 @@ impl Client {
 
         cache.ensure_dir()?;
         let key = cache_key(req);
-        let final_path = cache.path(&key, &format!("-{}", sanitize(&img.name)));
+        let final_path = cache.path(&key, &format!("-{}", headwires_filename(&img.name)));
         let tmp_path = cache.temp_path();
 
         let dl_res = async {
@@ -235,6 +235,19 @@ impl Client {
             path: final_path,
             image: img,
         })
+    }
+}
+
+/// Renames an upstream OpenWrt image filename (`openwrt-...`) to `headwires-...`
+/// after sanitizing path characters.
+pub fn headwires_filename(name: &str) -> String {
+    let clean = sanitize(name);
+    if let Some(rest) = clean.strip_prefix("openwrt-") {
+        format!("headwires-{rest}")
+    } else if clean.starts_with("headwires-") {
+        clean
+    } else {
+        format!("headwires-{clean}")
     }
 }
 
@@ -301,6 +314,15 @@ mod tests {
 
         let mut payload = io::Cursor::new(b"firmware-bytes");
         let stored = cache.store(&req, &res, &img, &mut payload).unwrap();
+        assert!(
+            stored
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .ends_with("-headwires-sysupgrade.bin"),
+            "expected headwires-prefixed filename, got {}",
+            stored.display()
+        );
         assert_eq!(cache.lookup(&req), Some(stored.clone()));
         assert_eq!(
             cache.lookup_with_meta(&req),
@@ -315,5 +337,23 @@ mod tests {
         fs::remove_file(&stored).unwrap();
         assert!(cache.lookup(&req).is_none());
         assert!(cache.lookup_with_meta(&req).is_none());
+    }
+
+    #[test]
+    fn headwires_filename_rebrands_openwrt_prefix() {
+        assert_eq!(
+            headwires_filename(
+                "openwrt-25.12.5-mediatek-filogic-glinet_gl-mt3000-squashfs-sysupgrade.bin"
+            ),
+            "headwires-25.12.5-mediatek-filogic-glinet_gl-mt3000-squashfs-sysupgrade.bin"
+        );
+        assert_eq!(
+            headwires_filename("headwires-25.12.5-sysupgrade.bin"),
+            "headwires-25.12.5-sysupgrade.bin"
+        );
+        assert_eq!(
+            headwires_filename("custom-image.bin"),
+            "headwires-custom-image.bin"
+        );
     }
 }

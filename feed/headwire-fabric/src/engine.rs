@@ -4308,8 +4308,11 @@ mod tests {
             None,
             t0,
         );
+        let mut init_port = "lan1";
+        let mut resp_port = "lan2";
         if init.engine.config().identity.wire_id > resp.engine.config().identity.wire_id {
             std::mem::swap(&mut init, &mut resp);
+            std::mem::swap(&mut init_port, &mut resp_port);
         }
         let blob = wires_blob(&sk, "hs1", 1, &[&init, &resp]);
         init.engine
@@ -4319,22 +4322,24 @@ mod tests {
             .update_wires(&blob, t0, &mut resp.bridge)
             .unwrap();
 
-        init.engine.set_carrier("lan1", true, t0, &mut init.bridge);
-        resp.engine.set_carrier("lan2", true, t0, &mut resp.bridge);
+        init.engine
+            .set_carrier(init_port, true, t0, &mut init.bridge);
+        resp.engine
+            .set_carrier(resp_port, true, t0, &mut resp.bridge);
         let ti = init.engine.tick(t0, &mut init.bridge);
         let tr = resp.engine.tick(t0, &mut resp.bridge);
         pump_pair(
             &mut init,
-            "lan1",
+            init_port,
             &mut resp,
-            "lan2",
+            resp_port,
             ti.tx_frames,
             tr.tx_frames,
             t0,
         );
-        assert_eq!(resp.engine.port_role("lan2"), Some(PortRole::Trunk));
+        assert_eq!(resp.engine.port_role(resp_port), Some(PortRole::Trunk));
 
-        let sid = resp.engine.ports["lan2"]
+        let sid = resp.engine.ports[resp_port]
             .session
             .as_ref()
             .unwrap()
@@ -4343,7 +4348,7 @@ mod tests {
             session_id: sid.wrapping_add(1),
             step: 1,
             sender_wire_id: init.engine.config().identity.wire_id,
-            sender_port: "lan1".to_string(),
+            sender_port: init_port.to_string(),
             payload: vec![0xde; 32],
         }
         .encode()
@@ -4351,12 +4356,12 @@ mod tests {
 
         let act = resp
             .engine
-            .handle_frame("lan2", &bad_step1, t0, &mut resp.bridge);
+            .handle_frame(resp_port, &bad_step1, t0, &mut resp.bridge);
         assert!(act.tx_frames.is_empty());
-        assert_eq!(resp.engine.port_role("lan2"), Some(PortRole::Trunk));
-        assert!(resp.engine.ports["lan2"].session.is_some());
+        assert_eq!(resp.engine.port_role(resp_port), Some(PortRole::Trunk));
+        assert!(resp.engine.ports[resp_port].session.is_some());
         assert_eq!(
-            resp.bridge.state().get("lan2"),
+            resp.bridge.state().get(resp_port),
             Some(&PortBridgeState::Trunk {
                 vlans: vec![10, 20, 99],
                 mgmt_vlan: 99,
