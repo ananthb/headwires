@@ -17,6 +17,8 @@ export interface Env {
 
 const OPENWRT_RELEASE = "25.12.6";
 const OPENWRT_BRANCH = "25.12";
+// Bump whenever the ASU build payload changes in a way that invalidates cached R2 images.
+const BUILD_SCHEMA_VERSION = 2;
 const UPSTREAM_ASU_OVERVIEW = "https://sysupgrade.openwrt.org/json/v1/overview.json";
 const DEFAULT_ASU_BASE = "https://asu.headwires.net";
 const DOWNLOADS_BASE = `https://downloads.openwrt.org/releases/${OPENWRT_RELEASE}`;
@@ -37,6 +39,7 @@ const HEADWIRES_PACKAGES = [
   "-uhttpd",
   "-rpcd",
   "-wpad-basic-mbedtls",
+  "-odhcpd-ipv6only",
   "wpad-openssl",
   "ustp",
   "lldpd",
@@ -150,6 +153,7 @@ interface CachedBuildMeta {
   built_at: string;
   features?: string[];
   feed_rev?: string;
+  build_schema?: number;
 }
 
 const FEED_PATH_RE = /^\/feed\/(aarch64|armv7|x86_64)\/([A-Za-z0-9._-]+)$/;
@@ -813,6 +817,7 @@ function isCachedBuildFresh(
   env: Env,
 ): boolean {
   if (!meta || meta.feed_rev !== feedRev) return false;
+  if (meta.build_schema !== BUILD_SCHEMA_VERSION) return false;
   if (
     env.COSIGN_SIGN_TOKEN &&
     !(typeof meta.bundle_url === "string" && meta.bundle_url.length > 0)
@@ -962,6 +967,7 @@ async function ingestAsuBuild(
     built_at: new Date().toISOString(),
     features,
     feed_rev: feedRev,
+    build_schema: BUILD_SCHEMA_VERSION,
   };
 
   const puts: Promise<unknown>[] = [
@@ -1091,7 +1097,11 @@ async function handleBuildStart(request: Request, env: Env): Promise<Response> {
     version: OPENWRT_RELEASE,
     target,
     profile,
-    diff_packages: true,
+    // Keep diff_packages: false so OpenWrt ImageBuilder preserves the profile's
+    // DEFAULT_PACKAGES and DEVICE_PACKAGES and only applies our additions/removals.
+    // (In openwrt/asu, diff_packages: true auto-negates every default package not
+    // explicitly listed in `packages`.)
+    diff_packages: false,
     packages,
     repositories: {
       headwires: `https://headwires.net/feed/${device.arch}/v/${feedRev}/packages.adb`,
