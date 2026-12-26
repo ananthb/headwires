@@ -78,7 +78,7 @@ jobs:
           done
 
       - name: Upload feed artifact (${{ matrix.arch }})
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: headwires-feed-${{ matrix.arch }}
           path: dist/feed/${{ matrix.arch }}
