@@ -1977,6 +1977,14 @@ viewDetailRow label content =
         ]
 
 
+viewDetailRowTop : String -> List (Html Msg) -> Html Msg
+viewDetailRowTop label content =
+    div [ class "detail-row detail-row-top" ]
+        [ span [ class "detail-key mono" ] [ text label ]
+        , div [ class "detail-val" ] content
+        ]
+
+
 viewSelectedBar : Model -> Html Msg
 viewSelectedBar model =
     case model.selected of
@@ -2301,47 +2309,54 @@ viewBuildRows model maybeReady =
                         text ""
                 ]
             , viewDetailRow "SHA-256"
-                [ div [ class "sha-stack" ]
-                    [ div [ class "sha-row" ]
-                        [ code [ class "sha-value mono" ] [ text res.sha256 ]
-                        , button
-                            [ type_ "button"
-                            , class "copy-link"
-                            , onClick (CopyValue CopiedSha256 res.sha256)
-                            ]
-                            [ text
-                                (if model.copied == Just CopiedSha256 then
-                                    "Copied"
-
-                                 else
-                                    "Copy"
-                                )
-                            ]
+                [ div [ class "sha-row" ]
+                    [ code [ class "sha-value mono" ] [ text res.sha256 ]
+                    , button
+                        [ type_ "button"
+                        , class "copy-link"
+                        , onClick (CopyValue CopiedSha256 res.sha256)
                         ]
-                    , case res.bundleUrl of
-                        Just _ ->
-                            div [ class "verify-row" ]
-                                [ code [ class "verify-cmd mono" ] [ text cmd ]
-                                , button
-                                    [ type_ "button"
-                                    , class "copy-link"
-                                    , onClick (CopyValue CopiedVerify cmd)
-                                    ]
-                                    [ text
-                                        (if model.copied == Just CopiedVerify then
-                                            "Copied"
+                        [ text
+                            (if model.copied == Just CopiedSha256 then
+                                "Copied"
 
-                                         else
-                                            "Copy verify"
-                                        )
-                                    ]
-                                ]
-
-                        Nothing ->
-                            text ""
+                             else
+                                "Copy"
+                            )
+                        ]
                     ]
                 ]
             ]
+                ++ (case res.bundleUrl of
+                        Just _ ->
+                            [ viewDetailRowTop "Verify"
+                                [ button
+                                    [ type_ "button"
+                                    , classList
+                                        [ ( "cmd-block", True )
+                                        , ( "mono", True )
+                                        , ( "is-copied", model.copied == Just CopiedVerify )
+                                        ]
+                                    , Html.Attributes.title "Click to copy verification command"
+                                    , onClick (CopyValue CopiedVerify cmd)
+                                    ]
+                                    [ span [ class "cmd-text" ] [ text cmd ]
+                                    , span [ class "cmd-copy" ]
+                                        [ text
+                                            (if model.copied == Just CopiedVerify then
+                                                "Copied"
+
+                                             else
+                                                "Copy"
+                                            )
+                                        ]
+                                    ]
+                                ]
+                            ]
+
+                        Nothing ->
+                            []
+                   )
 
         Nothing ->
             case model.buildState of

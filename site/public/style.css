@@ -1,5 +1,7 @@
 :root {
   --bg: #0b0b0a;
+  --surface: #151513;
+  --surface-hover: #1c1c19;
   --fg: #f3f3ef;
   --muted: #8a8a84;
   --line: #262623;
@@ -166,7 +168,7 @@ a {
   padding: 0.9rem 0 0;
   border-top: 1px solid var(--line-2);
   border-bottom: 1px solid var(--line-2);
-  max-height: 42vh;
+  max-height: 56vh;
   overflow-y: auto;
 }
 
@@ -237,6 +239,14 @@ a {
   align-items: baseline;
   padding: 0.55rem 0;
   border-top: 1px solid var(--line);
+}
+
+.detail-row-top {
+  align-items: start;
+}
+
+.detail-row-top .detail-key {
+  padding-top: 0.42rem;
 }
 
 .detail-key {
@@ -663,16 +673,10 @@ a {
   gap: 0.4rem;
 }
 
-.sha-stack {
-  display: flex;
-  flex-direction: column;
-  gap: 0.35rem;
-}
-
 .sha-row {
   display: flex;
-  flex-wrap: wrap;
   align-items: baseline;
+  justify-content: space-between;
   gap: 0.4rem 0.75rem;
   font-size: 0.75rem;
 }
@@ -680,19 +684,57 @@ a {
 .sha-value {
   color: var(--fg);
   word-break: break-all;
+  min-width: 0;
 }
 
-.verify-row {
+.cmd-block {
   display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
-  gap: 0.35rem 0.75rem;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 0.75rem;
+  width: 100%;
+  padding: 0.45rem 0.65rem;
+  background: var(--surface);
+  border: 1px solid var(--line-2);
+  border-radius: 0;
   font-size: 0.72rem;
+  line-height: 1.45;
+  color: var(--fg);
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 120ms ease, border-color 120ms ease;
 }
 
-.verify-cmd {
+.cmd-block:hover,
+.cmd-block:focus-visible {
+  background: var(--surface-hover);
+  border-color: var(--accent);
+  outline: none;
+}
+
+.cmd-block.is-copied {
+  border-color: var(--accent);
+}
+
+.cmd-text {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  color: var(--fg);
+}
+
+.cmd-copy {
+  flex-shrink: 0;
+  font-family: var(--sans);
+  font-size: 0.72rem;
   color: var(--muted);
-  word-break: break-all;
+  white-space: nowrap;
+  transition: color 120ms ease;
+}
+
+.cmd-block:hover .cmd-copy,
+.cmd-block.is-copied .cmd-copy {
+  color: var(--accent);
 }
 
 .copy-link {
@@ -736,7 +778,8 @@ a {
 }
 
 .device-list {
-  flex: 1;
+  flex: 0 1 auto;
+  max-height: 100%;
   min-height: 0;
   overflow-y: auto;
   overflow-x: hidden;
@@ -777,6 +820,10 @@ a {
   text-align: left;
   cursor: pointer;
   transition: border-color 120ms ease, color 120ms ease;
+}
+
+.device-row:last-child {
+  border-bottom: 0;
 }
 
 .device-row:hover .device-model {
@@ -893,10 +940,22 @@ a {
   color: #ffffff;
 }
 
-.inline-cmd {
+.steps code.mono {
+  padding: 0.08rem 0.32rem;
+  background: var(--surface);
+  border: 1px solid var(--line);
   font-size: 0.8rem;
+}
+
+.inline-cmd {
+  display: inline-block;
+  padding: 0.1rem 0.4rem;
+  background: var(--surface);
+  border: 1px solid var(--line-2);
+  font-size: 0.78rem;
   color: var(--accent);
-  word-break: break-all;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .verify-note {
