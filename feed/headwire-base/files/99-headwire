@@ -26,8 +26,10 @@ chmod 0700 /etc/headwire/config
 
 # No inbound listener anywhere on the WIRE (§6.2). The agent dials out, so
 # rpcd's HTTP transport has nothing to serve and no reason to be listening.
-[ -f /etc/config/rpcd ] && uci -q delete rpcd.@rpcd[0].socket
+if [ -f /etc/config/rpcd ]; then
+	uci -q delete rpcd.@rpcd[0].socket || true
+fi
 
-uci commit
+uci commit || true
 
 exit 0

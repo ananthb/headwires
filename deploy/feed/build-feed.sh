@@ -306,5 +306,20 @@ cp "${FEED_BIN_DIR}/packages.adb" "${ARCH_OUT}/packages.adb"
 cp "${FEED_BIN_DIR}"/*.apk "${ARCH_OUT}/"
 cp "${KEY_PUB}" "${ARCH_OUT}/key.pub"
 
+# Sanity-check that every binary package actually carries a compiled binary
+# (an empty skeleton .apk is ~1 KB; real static Rust packages are >> 50 KB).
+for bin_pkg in headwire headwire-fabric headwire-wifi headwire-head; do
+  apk_file="$(find "${ARCH_OUT}" -maxdepth 1 -type f -name "${bin_pkg}-[0-9]*.apk" | head -n 1 || true)"
+  if [[ -z "${apk_file}" ]]; then
+    echo "error: expected built package for ${bin_pkg} in ${ARCH_OUT}" >&2
+    exit 1
+  fi
+  apk_size="$(wc -c < "${apk_file}")"
+  if [[ "${apk_size}" -lt 51200 ]]; then
+    echo "error: ${apk_file} is suspiciously small (${apk_size} bytes); binary missing?" >&2
+    exit 1
+  fi
+done
+
 echo "==> [${ARCH}] Published feed artifacts to ${ARCH_OUT}:"
 ls -lh "${ARCH_OUT}"
