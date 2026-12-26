@@ -17,8 +17,8 @@ export interface Env {
 
 const OPENWRT_RELEASE = "25.12.6";
 const OPENWRT_BRANCH = "25.12";
-// Bump whenever the ASU build payload changes in a way that invalidates cached R2 images.
-const BUILD_SCHEMA_VERSION = 2;
+// Bump whenever the ASU build payload or feed package set changes in a way that invalidates cached R2 images.
+const BUILD_SCHEMA_VERSION = 3;
 const UPSTREAM_ASU_OVERVIEW = "https://sysupgrade.openwrt.org/json/v1/overview.json";
 const DEFAULT_ASU_BASE = "https://asu.headwires.net";
 const DOWNLOADS_BASE = `https://downloads.openwrt.org/releases/${OPENWRT_RELEASE}`;
