@@ -2,9 +2,18 @@ name: Build Package Feed
 
 on:
   workflow_dispatch:
+  release:
+    types: [published]
   push:
-    tags:
-      - "v*"
+    branches:
+      - main
+    paths:
+      - "feed/**"
+      - "head/**"
+      - "crates/**"
+      - "deploy/feed/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
 
 permissions:
   contents: read
