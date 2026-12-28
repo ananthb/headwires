@@ -25,5 +25,5 @@ serde_json = "1"
 zeroize = { version = "1", features = ["derive"] }
 
 [dev-dependencies]
-ed25519-dalek = { version = "2", features = ["rand_core", "zeroize"] }
+ed25519-dalek = { version = "3", features = ["rand_core", "zeroize"] }
 tempfile = "3"

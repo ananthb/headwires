@@ -24,7 +24,7 @@ base64 = "0.23"
 blake2 = "0.11"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 clap = { version = "4", features = ["derive"] }
-ed25519-dalek = { version = "2", features = ["rand_core", "zeroize"] }
+ed25519-dalek = { version = "3", features = ["rand_core", "zeroize"] }
 flate2 = "1"
 headwire-proto = { path = "../proto" }
 hex = "0.4"
